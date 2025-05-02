@@ -1,0 +1,37 @@
+package api
+
+import (
+	"context"
+	"testing"
+)
+
+func TestStartStopServer(t *testing.T) {
+	a := NewAPI()
+	err := a.StartServer(context.Background(), "127.0.0.1", 59995, false)
+	if err != nil {
+		t.Fatalf("Failed to start API server: %v", err)
+	}
+	err = a.StopServer()
+	if err != nil {
+		t.Fatalf("Failed to stop API server: %v", err)
+	}
+}
+
+func TestDoubleStartServer(t *testing.T) {
+	a := NewAPI()
+	err := a.StartServer(context.Background(), "127.0.0.1", 59994, false)
+	if err != nil {
+		t.Fatalf("Failed to start API server: %v", err)
+	}
+	defer a.StopServer()
+	if err := a.StartServer(context.Background(), "127.0.0.1", 59994, false); err == nil {
+		t.Error("Expected error on double start")
+	}
+}
+
+func TestStopServerWithoutStart(t *testing.T) {
+	a := NewAPI()
+	if err := a.StopServer(); err == nil {
+		t.Error("Expected error when stopping server that was never started")
+	}
+}
