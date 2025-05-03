@@ -161,58 +161,53 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer cancel()
 
 	buffer := make([]byte, 64*1024)
-
+	observe := func(n int) {
+		if n > 0 {
+			if bytesReceived == 0 {
+				firstByteTime = time.Now()
+			}
+			bytesReceived += int64(n)
+		}
+	}
+	finish := func() {
+		result := common.TestResult{Type: testParams.Type, Size: testParams.Size, Parallel: testParams.Parallel, StartTime: startTime, EndTime: time.Now(), Duration: time.Since(startTime).Seconds(), BytesReceived: bytesReceived}
+		if !firstByteTime.IsZero() {
+			result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000
+		}
+		if err := json.NewEncoder(conn).Encode(result); err != nil {
+			log.Printf("Error sending result: %v", err)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			if s.verbose {
-				log.Printf("TCP test completed, received %d bytes from %s", bytesReceived, clientAddr)
-			}
 
-			result := common.TestResult{
-				Type:          testParams.Type,
-				Size:          testParams.Size,
-				Parallel:      testParams.Parallel,
-				StartTime:     startTime,
-				EndTime:       time.Now(),
-				Duration:      time.Since(startTime).Seconds(),
-				BytesReceived: bytesReceived,
+			graceEnd := time.Now().Add(5 * time.Second)
+			for time.Now().Before(graceEnd) {
+				conn.SetReadDeadline(graceEnd)
+				n, err := conn.Read(buffer)
+				observe(n)
+				if err != nil {
+					break
+				}
 			}
-
-			if !firstByteTime.IsZero() {
-				result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000
-			}
-
-			if err := json.NewEncoder(conn).Encode(result); err != nil {
-				log.Printf("Error sending result: %v", err)
-			}
+			finish()
 			return
-
 		default:
 			conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-
 			n, err := conn.Read(buffer)
-			if err != nil {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					continue
-				}
-
-				if err == io.EOF {
-					if s.verbose {
-						log.Printf("Client %s closed connection, received %d bytes", clientAddr, bytesReceived)
-					}
-					return
-				}
-
-				log.Printf("Error reading from TCP connection: %v", err)
+			observe(n)
+			// A client can close its write side and still read the result frame.
+			if err == io.EOF {
+				finish()
 				return
 			}
-
-			if bytesReceived == 0 && n > 0 {
-				firstByteTime = time.Now()
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				return
 			}
-
-			bytesReceived += int64(n)
 		}
 	}
 }

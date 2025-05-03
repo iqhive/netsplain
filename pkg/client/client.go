@@ -107,7 +107,11 @@ func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bu
 	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
 
 	if len(throughputs) > 0 {
-		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
+		rate := common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
+		totalResult.MinThroughput = rate
+		totalResult.MeanThroughput = rate
+		totalResult.MedianThroughput = rate
+		totalResult.MaxThroughput = rate
 	}
 
 	if len(latencies) > 0 {
@@ -167,6 +171,7 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 		return nil, fmt.Errorf("server not ready: %s", ack["status"])
 	}
 
+	conn.SetWriteDeadline(time.Now().Add(time.Duration(duration)*time.Second + 5*time.Second))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
@@ -179,6 +184,10 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
 			}
 
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				return nil, err
+			}
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)
