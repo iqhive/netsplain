@@ -60,7 +60,11 @@ func printBanner() {
 func runServer(cfg *config.Config) {
 	fmt.Printf("Starting NetSplain server on %s:%d\n", cfg.ServerAddress, cfg.ServerPort)
 
-	s := server.NewServer(cfg.ServerAddress, cfg.ServerPort, cfg.Verbose)
+	if cfg.UseTLS {
+		fmt.Println("TLS encryption enabled")
+	}
+
+	s := server.NewServer(cfg.ServerAddress, cfg.ServerPort, cfg.Verbose, cfg.UseTLS, cfg.TLSCertFile, cfg.TLSKeyFile)
 	if err := s.Start(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
@@ -76,7 +80,15 @@ func runServer(cfg *config.Config) {
 func runClient(cfg *config.Config) {
 	fmt.Printf("NetSplain client connecting to %s:%d\n", cfg.ClientTarget, cfg.ClientPort)
 
-	c := client.NewClient(cfg.ClientTarget, cfg.ClientPort, cfg.Verbose)
+	if cfg.UseTLS {
+		fmt.Println("TLS encryption enabled")
+	}
+
+	if cfg.UseIPv6 {
+		fmt.Println("IPv6 support enabled - will test both IPv4 and IPv6 addresses when hostname is provided")
+	}
+
+	c := client.NewClient(cfg.ClientTarget, cfg.ClientPort, cfg.Verbose, cfg.UseTLS, cfg.UseIPv6)
 
 	summary := common.TestSummary{
 		ServerAddress: cfg.ClientTarget,

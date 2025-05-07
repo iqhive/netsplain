@@ -13,7 +13,7 @@ import (
 )
 
 func TestTCPDrainsFinalPayload(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false)
+	s := NewServer("127.0.0.1", 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestTCPDrainsFinalPayload(t *testing.T) {
 	if err := c.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
 		t.Fatalf("set TCP deadline: %v", err)
 	}
-	if err := json.NewEncoder(c).Encode(map[string]interface{}{"type": "tcp", "size": "large", "duration": 1}); err != nil {
+	if err := json.NewEncoder(c).Encode(map[string]interface{}{"type": "tcp", "size": "large", "duration": 1, "upload-eof": true}); err != nil {
 		t.Fatalf("send upload request: %v", err)
 	}
 	var ack map[string]string
@@ -55,13 +55,13 @@ func TestTCPDrainsFinalPayload(t *testing.T) {
 }
 
 func TestParallelTCPAggregate(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false)
+	s := NewServer("127.0.0.1", 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
 	defer s.Stop()
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
-	c := client.NewClient("127.0.0.1", port, false)
+	c := client.NewClient("127.0.0.1", port, false, false, true)
 	result, err := c.RunTCPTest(common.LargeTest, 2, 1, 128)
 	if err != nil {
 		t.Fatalf("measure TCP throughput: %v", err)

@@ -24,12 +24,12 @@ func NewAPI() *API {
 	return &API{}
 }
 
-func (a *API) StartServer(ctx context.Context, address string, port int, verbose bool) error {
+func (a *API) StartServer(ctx context.Context, address string, port int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
 	if a.server != nil {
 		return fmt.Errorf("server already running")
 	}
 
-	a.server = server.NewServer(address, port, verbose)
+	a.server = server.NewServer(address, port, verbose, useTLS, tlsCertFile, tlsKeyFile)
 	return a.server.Start()
 }
 
@@ -44,24 +44,24 @@ func (a *API) StopServer() error {
 	return err
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose)
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
 	return a.client.RunTCPTest(size, parallel, duration, bufferSize)
 }
 
-func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, duration int, bandwidth int, verbose bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose)
+func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
 	return a.client.RunUDPTest(size, duration, bandwidth)
 }
 
 // DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
-func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverPort int, verbose bool) (int, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose)
+func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
+	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
 	return a.client.DiscoverMTU()
 }
 
-func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool) (*common.TestSummary, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose)
+func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
+	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
 
 	summary := &common.TestSummary{
 		ServerAddress: serverAddr,
@@ -131,9 +131,12 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			Address string `json:"address"`
-			Port    int    `json:"port"`
-			Verbose bool   `json:"verbose"`
+			Address     string `json:"address"`
+			Port        int    `json:"port"`
+			Verbose     bool   `json:"verbose"`
+			UseTLS      bool   `json:"use_tls"`
+			TLSCertFile string `json:"tls_cert_file"`
+			TLSKeyFile  string `json:"tls_key_file"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -141,7 +144,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		if err := a.StartServer(r.Context(), params.Address, params.Port, params.Verbose); err != nil {
+		if err := a.StartServer(r.Context(), params.Address, params.Port, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -179,6 +182,8 @@ func (a *API) HTTPHandler() http.Handler {
 			Duration   int             `json:"duration"`
 			BufferSize int             `json:"buffer_size"`
 			Verbose    bool            `json:"verbose"`
+			UseTLS     bool            `json:"use_tls"`
+			UseIPv6    bool            `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -195,6 +200,8 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Duration,
 			params.BufferSize,
 			params.Verbose,
+			params.UseTLS,
+			params.UseIPv6,
 		)
 
 		if err != nil {
@@ -219,6 +226,8 @@ func (a *API) HTTPHandler() http.Handler {
 			Duration   int             `json:"duration"`
 			Bandwidth  int             `json:"bandwidth"`
 			Verbose    bool            `json:"verbose"`
+			UseTLS     bool            `json:"use_tls"`
+			UseIPv6    bool            `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -234,6 +243,8 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Duration,
 			params.Bandwidth,
 			params.Verbose,
+			params.UseTLS,
+			params.UseIPv6,
 		)
 
 		if err != nil {
@@ -255,6 +266,8 @@ func (a *API) HTTPHandler() http.Handler {
 			ServerAddr string `json:"server_addr"`
 			ServerPort int    `json:"server_port"`
 			Verbose    bool   `json:"verbose"`
+			UseTLS     bool   `json:"use_tls"`
+			UseIPv6    bool   `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -267,6 +280,8 @@ func (a *API) HTTPHandler() http.Handler {
 			params.ServerAddr,
 			params.ServerPort,
 			params.Verbose,
+			params.UseTLS,
+			params.UseIPv6,
 		)
 
 		if err != nil {
@@ -295,6 +310,8 @@ func (a *API) HTTPHandler() http.Handler {
 			TCPBufferSize int    `json:"tcp_buffer_size"`
 			UDPBandwidth  int    `json:"udp_bandwidth"`
 			Verbose       bool   `json:"verbose"`
+			UseTLS        bool   `json:"use_tls"`
+			UseIPv6       bool   `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -314,6 +331,8 @@ func (a *API) HTTPHandler() http.Handler {
 			params.TCPBufferSize,
 			params.UDPBandwidth,
 			params.Verbose,
+			params.UseTLS,
+			params.UseIPv6,
 		)
 
 		if err != nil {

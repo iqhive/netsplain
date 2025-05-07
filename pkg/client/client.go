@@ -3,6 +3,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -20,22 +21,98 @@ type Client struct {
 	serverAddr string
 	serverPort int
 	verbose    bool
+	useTLS     bool
+	useIPv6    bool
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
-func NewClient(serverAddr string, serverPort int, verbose bool) *Client {
+func NewClient(serverAddr string, serverPort int, verbose bool, useTLS bool, useIPv6 bool) *Client {
 	return &Client{
 		serverAddr: serverAddr,
 		serverPort: serverPort,
 		verbose:    verbose,
+		useTLS:     useTLS,
+		useIPv6:    useIPv6,
 	}
+}
+
+func (c *Client) resolveAddresses(host string) ([]string, error) {
+	if net.ParseIP(host) != nil {
+		return []string{host}, nil
+	}
+
+	if !c.useIPv6 {
+		return []string{host}, nil
+	}
+
+	addrs, err := net.LookupHost(host)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve hostname %s: %w", host, err)
+	}
+
+	var ipv4Addrs, ipv6Addrs []string
+	for _, addr := range addrs {
+		ip := net.ParseIP(addr)
+		if ip == nil {
+			continue
+		}
+		switch {
+		case ip.To4() != nil:
+			ipv4Addrs = append(ipv4Addrs, addr)
+
+		default:
+			ipv6Addrs = append(ipv6Addrs, addr)
+		}
+	}
+
+	return append(ipv4Addrs, ipv6Addrs...), nil
 }
 
 // RunTCPTest measures TCP transfer performance for the requested test settings.
 func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bufferSize int) (*common.TestResult, error) {
-	if parallel < 1 || duration < 1 || bufferSize < 0 {
-		return nil, fmt.Errorf("invalid parallelism, duration or buffer size")
+	addresses, err := c.resolveAddresses(c.serverAddr)
+	if err != nil {
+		return nil, err
 	}
+
+	var combinedResult *common.TestResult
+
+	for _, addr := range addresses {
+		originalAddr := c.serverAddr
+		c.serverAddr = addr
+
+		result, err := c.runTCPTestSingleAddress(size, parallel, duration, bufferSize)
+
+		c.serverAddr = originalAddr
+
+		if err != nil {
+			if c.verbose {
+				log.Printf("Error testing address %s: %v", addr, err)
+			}
+			continue
+		}
+
+		switch {
+		case combinedResult == nil:
+			combinedResult = result
+
+		default:
+
+			// Keep the higher-throughput result when both address families succeed.
+			if result.MeanThroughput > combinedResult.MeanThroughput {
+				combinedResult = result
+			}
+		}
+	}
+
+	if combinedResult == nil {
+		return nil, fmt.Errorf("failed to run TCP test on any resolved address")
+	}
+
+	return combinedResult, nil
+}
+
+func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int) (*common.TestResult, error) {
 	var wg sync.WaitGroup
 	results := make(chan *common.TestResult, parallel)
 	errors := make(chan error, parallel)
@@ -107,11 +184,7 @@ func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bu
 	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
 
 	if len(throughputs) > 0 {
-		rate := common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
-		totalResult.MinThroughput = rate
-		totalResult.MeanThroughput = rate
-		totalResult.MedianThroughput = rate
-		totalResult.MaxThroughput = rate
+		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
 	}
 
 	if len(latencies) > 0 {
@@ -122,12 +195,26 @@ func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bu
 		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
 	}
 
+	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
 	return &totalResult, nil
 }
 
 func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte) (*common.TestResult, error) {
 	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
-	conn, err := net.Dial("tcp", serverAddr)
+	var conn net.Conn
+	var err error
+
+	switch {
+	case c.useTLS:
+		tlsConfig := &tls.Config{
+			InsecureSkipVerify: true,
+		}
+		conn, err = tls.Dial("tcp", serverAddr, tlsConfig)
+
+	default:
+		conn, err = net.Dial("tcp", serverAddr)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
@@ -139,23 +226,25 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 
 	if bufferSize > 0 {
 		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
-		if err := conn.(*net.TCPConn).SetWriteBuffer(bufSizeBytes); err != nil {
+		if err := tcpSocket(conn).SetWriteBuffer(bufSizeBytes); err != nil {
 			log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
 		}
 	}
 
 	testParams := struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Parallel int             `json:"parallel"`
-		Duration int             `json:"duration"`
-		Buffer   int             `json:"buffer_size"`
+		Type      common.TestType `json:"type"`
+		Size      common.TestSize `json:"size"`
+		Parallel  int             `json:"parallel"`
+		Duration  int             `json:"duration"`
+		Buffer    int             `json:"buffer_size"`
+		UploadEOF bool            `json:"upload-eof,omitempty"`
 	}{
-		Type:     testType,
-		Size:     size,
-		Parallel: parallel,
-		Duration: duration,
-		Buffer:   bufferSize,
+		UploadEOF: true,
+		Type:      testType,
+		Size:      size,
+		Parallel:  parallel,
+		Duration:  duration,
+		Buffer:    bufferSize,
 	}
 
 	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
@@ -171,7 +260,6 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 		return nil, fmt.Errorf("server not ready: %s", ack["status"])
 	}
 
-	conn.SetWriteDeadline(time.Now().Add(time.Duration(duration)*time.Second + 5*time.Second))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
@@ -184,10 +272,15 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
 			}
 
-			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
-				return nil, err
+			if ack["upload-eof"] == "true" {
+				// Send EOF on the upload side while keeping the result stream readable.
+				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
+					if err := cw.CloseWrite(); err != nil {
+						return nil, err
+					}
+				}
 			}
-			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)
@@ -213,9 +306,49 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 
 // RunUDPTest measures UDP transfer and packet-delivery performance.
 func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (*common.TestResult, error) {
-	if duration < 1 || bandwidth < 1 {
-		return nil, fmt.Errorf("duration and bandwidth must be positive")
+	addresses, err := c.resolveAddresses(c.serverAddr)
+	if err != nil {
+		return nil, err
 	}
+
+	var combinedResult *common.TestResult
+
+	for _, addr := range addresses {
+		originalAddr := c.serverAddr
+		c.serverAddr = addr
+
+		result, err := c.runUDPTestSingleAddress(size, duration, bandwidth)
+
+		c.serverAddr = originalAddr
+
+		if err != nil {
+			if c.verbose {
+				log.Printf("Error testing UDP on address %s: %v", addr, err)
+			}
+			continue
+		}
+
+		switch {
+		case combinedResult == nil:
+			combinedResult = result
+
+		default:
+
+			// Keep the higher-throughput result when both address families succeed.
+			if result.MeanThroughput > combinedResult.MeanThroughput {
+				combinedResult = result
+			}
+		}
+	}
+
+	if combinedResult == nil {
+		return nil, fmt.Errorf("failed to run UDP test on any resolved address")
+	}
+
+	return combinedResult, nil
+}
+
+func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, bandwidth int) (*common.TestResult, error) {
 	var packetSize int
 	switch size {
 	case common.SmallTest:
@@ -229,12 +362,23 @@ func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (
 	}
 
 	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
-	udpAddr, err := net.ResolveUDPAddr("udp", serverAddr)
+
+	var network string
+	ip := net.ParseIP(c.serverAddr)
+	switch {
+	case ip != nil && ip.To4() == nil:
+		network = "udp6"
+
+	default:
+		network = "udp4"
+	}
+
+	udpAddr, err := net.ResolveUDPAddr(network, serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve server address: %w", err)
 	}
 
-	conn, err := net.DialUDP("udp", nil, udpAddr)
+	conn, err := net.DialUDP(network, nil, udpAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
@@ -326,6 +470,50 @@ func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (
 
 // DiscoverMTU runs the path-MTU probe sequence.
 func (c *Client) DiscoverMTU() (int, error) {
+	addresses, err := c.resolveAddresses(c.serverAddr)
+	if err != nil {
+		return 0, err
+	}
+
+	var maxMTU int
+	var lastErr error
+
+	for _, addr := range addresses {
+		originalAddr := c.serverAddr
+		c.serverAddr = addr
+
+		mtu, err := c.discoverMTUSingleAddress()
+
+		c.serverAddr = originalAddr
+
+		if err != nil {
+			lastErr = err
+			if c.verbose {
+				log.Printf("Error discovering MTU on address %s: %v", addr, err)
+			}
+			continue
+		}
+
+		// Use the smallest MTU across the resolved paths.
+		if maxMTU == 0 || mtu < maxMTU {
+			maxMTU = mtu
+		}
+	}
+
+	if maxMTU == 0 {
+		if lastErr != nil {
+			return 0, lastErr
+		}
+		return 0, fmt.Errorf("failed to discover MTU on any resolved address")
+	}
+
+	if maxMTU < 576 {
+		return 0, fmt.Errorf("server did not acknowledge any MTU probe")
+	}
+	return maxMTU, nil
+}
+
+func (c *Client) discoverMTUSingleAddress() (int, error) {
 	minMTU := 576
 	maxMTU := 9000
 
@@ -358,12 +546,23 @@ func (c *Client) DiscoverMTU() (int, error) {
 
 func (c *Client) testMTU(mtuSize int) (bool, error) {
 	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
-	udpAddr, err := net.ResolveUDPAddr("udp", serverAddr)
+
+	var network string
+	ip := net.ParseIP(c.serverAddr)
+	switch {
+	case ip != nil && ip.To4() == nil:
+		network = "udp6"
+
+	default:
+		network = "udp4"
+	}
+
+	udpAddr, err := net.ResolveUDPAddr(network, serverAddr)
 	if err != nil {
 		return false, fmt.Errorf("failed to resolve server address: %w", err)
 	}
 
-	conn, err := net.DialUDP("udp", nil, udpAddr)
+	conn, err := net.DialUDP(network, nil, udpAddr)
 	if err != nil {
 		return false, fmt.Errorf("failed to connect to server: %w", err)
 	}
@@ -380,7 +579,7 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 
 	_, err = conn.Write(packet)
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("failed to send MTU test packet: %w", err)
 	}
 
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -388,7 +587,7 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	n, _, err := conn.ReadFromUDP(responseBuffer)
 
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("failed to receive MTU test response: %w", err)
 	}
 
 	if n >= 4 {
@@ -397,4 +596,18 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	}
 
 	return false, nil
+}
+
+func (c *Client) createTLSConnection(addr string, port int) (net.Conn, error) {
+	serverAddr := net.JoinHostPort(addr, fmt.Sprint(port))
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: true,
+	}
+
+	conn, err := tls.Dial("tcp", serverAddr, tlsConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to establish TLS connection to %s: %w", serverAddr, err)
+	}
+
+	return conn, nil
 }

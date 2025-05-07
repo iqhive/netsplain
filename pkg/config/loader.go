@@ -20,6 +20,7 @@ func (cfg *Config) load(args []string) error {
 		TCPBufferSize: 128,
 		UDPPacketSize: 1470,
 		UDPBandwidth:  1000,
+		UseIPv6:       true,
 	}
 	data, err := os.ReadFile("netsplain.json")
 	if err == nil {
@@ -44,6 +45,10 @@ func (cfg *Config) load(args []string) error {
 	flags.IntVar(&values.UDPPacketSize, "udp_packet", values.UDPPacketSize, "UDP packet size in bytes")
 	flags.IntVar(&values.UDPBandwidth, "udp_bandwidth", values.UDPBandwidth, "UDP target bandwidth in Mbps")
 	flags.BoolVar(&values.MTUDiscovery, "mtu_discovery", values.MTUDiscovery, "Run MTU discovery")
+	flags.BoolVar(&values.UseTLS, "use_tls", values.UseTLS, "Use TLS for encrypted tests")
+	flags.StringVar(&values.TLSCertFile, "tls_cert", values.TLSCertFile, "Path to TLS certificate file")
+	flags.StringVar(&values.TLSKeyFile, "tls_key", values.TLSKeyFile, "Path to TLS key file")
+	flags.BoolVar(&values.UseIPv6, "use_ipv6", values.UseIPv6, "Test IPv6 addresses when hostname is provided")
 	flags.BoolVar(&values.JSONOutput, "json", values.JSONOutput, "Output results in JSON format")
 	flags.BoolVar(&values.Verbose, "verbose", values.Verbose, "Verbose output")
 

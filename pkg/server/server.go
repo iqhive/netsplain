@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -27,14 +28,20 @@ type Server struct {
 	done        chan struct{}
 	mu          sync.Mutex
 	verbose     bool
+	useTLS      bool
+	tlsCertFile string
+	tlsKeyFile  string
 }
 
 // NewServer constructs the configured measurement server.
-func NewServer(address string, port int, verbose bool) *Server {
+func NewServer(address string, port int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
 	return &Server{
-		address: address,
-		port:    port,
-		verbose: verbose,
+		address:     address,
+		port:        port,
+		verbose:     verbose,
+		useTLS:      useTLS,
+		tlsCertFile: tlsCertFile,
+		tlsKeyFile:  tlsKeyFile,
 	}
 }
 
@@ -47,22 +54,67 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server already running")
 	}
 
-	tcpAddr := fmt.Sprintf("%s:%d", s.address, s.port)
-	listener, err := net.Listen("tcp", tcpAddr)
-	if err != nil {
-		return fmt.Errorf("failed to start TCP listener: %w", err)
+	tcpAddr := net.JoinHostPort(s.address, fmt.Sprint(s.port))
+	var listener net.Listener
+	var err error
+
+	switch {
+	case s.useTLS:
+		if s.tlsCertFile == "" || s.tlsKeyFile == "" {
+			return fmt.Errorf("TLS cert and key files must be provided when TLS is enabled")
+		}
+
+		cert, err := tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
+		if err != nil {
+			return fmt.Errorf("failed to load TLS certificates: %w", err)
+		}
+
+		tlsConfig := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+
+		listener, err = tls.Listen("tcp", tcpAddr, tlsConfig)
+		if err != nil {
+			return fmt.Errorf("failed to start TLS listener: %w", err)
+		}
+
+	default:
+		listener, err = net.Listen("tcp", tcpAddr)
+		if err != nil {
+			return fmt.Errorf("failed to start TCP listener: %w", err)
+		}
 	}
 	s.tcpListener = listener
 	s.port = listener.Addr().(*net.TCPAddr).Port
 	tcpAddr = listener.Addr().String()
 
-	udpAddr, err := net.ResolveUDPAddr("udp", tcpAddr)
+	var udpNetwork string
+	switch {
+	case s.address == "0.0.0.0":
+		udpNetwork = "udp"
+
+	case s.address == "::" || s.address == "::0":
+		udpNetwork = "udp6"
+
+	default:
+		ip := net.ParseIP(s.address)
+		switch {
+		case ip != nil && ip.To4() == nil:
+			udpNetwork = "udp6"
+
+		default:
+			udpNetwork = "udp4"
+		}
+	}
+
+	udpAddr, err := net.ResolveUDPAddr(udpNetwork, tcpAddr)
 	if err != nil {
 		s.tcpListener.Close()
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
 	}
 
-	udpConn, err := net.ListenUDP("udp", udpAddr)
+	udpConn, err := net.ListenUDP(udpNetwork, udpAddr)
 	if err != nil {
 		s.tcpListener.Close()
 		return fmt.Errorf("failed to start UDP listener: %w", err)
@@ -128,11 +180,12 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	}
 
 	var testParams struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Parallel int             `json:"parallel"`
-		Duration int             `json:"duration"`
-		Buffer   int             `json:"buffer_size"`
+		Type      common.TestType `json:"type"`
+		Size      common.TestSize `json:"size"`
+		Parallel  int             `json:"parallel"`
+		Duration  int             `json:"duration"`
+		Buffer    int             `json:"buffer_size"`
+		UploadEOF bool            `json:"upload-eof,omitempty"`
 	}
 
 	decoder := json.NewDecoder(conn)
@@ -141,14 +194,14 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		return
 	}
 
-	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready"}); err != nil {
+	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready", "upload-eof": fmt.Sprint(testParams.UploadEOF)}); err != nil {
 		log.Printf("Error sending acknowledgment: %v", err)
 		return
 	}
 
 	if testParams.Buffer > 0 {
 		bufSize := testParams.Buffer * 1024
-		if err := conn.(*net.TCPConn).SetReadBuffer(bufSize); err != nil {
+		if err := tcpSocket(conn).SetReadBuffer(bufSize); err != nil {
 			log.Printf("Error setting read buffer size: %v", err)
 		}
 	}
@@ -161,53 +214,86 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer cancel()
 
 	buffer := make([]byte, 64*1024)
-	observe := func(n int) {
-		if n > 0 {
-			if bytesReceived == 0 {
-				firstByteTime = time.Now()
-			}
-			bytesReceived += int64(n)
-		}
-	}
+
 	finish := func() {
-		result := common.TestResult{Type: testParams.Type, Size: testParams.Size, Parallel: testParams.Parallel, StartTime: startTime, EndTime: time.Now(), Duration: time.Since(startTime).Seconds(), BytesReceived: bytesReceived}
+		if s.verbose {
+			log.Printf("TCP test completed, received %d bytes from %s", bytesReceived, clientAddr)
+		}
+
+		result := common.TestResult{
+			Type:          testParams.Type,
+			Size:          testParams.Size,
+			Parallel:      testParams.Parallel,
+			StartTime:     startTime,
+			EndTime:       time.Now(),
+			Duration:      time.Since(startTime).Seconds(),
+			BytesReceived: bytesReceived,
+		}
+
 		if !firstByteTime.IsZero() {
 			result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000
 		}
+
 		if err := json.NewEncoder(conn).Encode(result); err != nil {
 			log.Printf("Error sending result: %v", err)
 		}
+		return
+
 	}
+
 	for {
 		select {
 		case <-ctx.Done():
-
 			graceEnd := time.Now().Add(5 * time.Second)
 			for time.Now().Before(graceEnd) {
-				conn.SetReadDeadline(graceEnd)
+				deadline := graceEnd
+				if !testParams.UploadEOF {
+					quiet := time.Now().Add(100 * time.Millisecond)
+					if quiet.Before(deadline) {
+						deadline = quiet
+					}
+				}
+				_ = conn.SetReadDeadline(deadline)
 				n, err := conn.Read(buffer)
-				observe(n)
+				if n > 0 {
+					if bytesReceived == 0 {
+						firstByteTime = time.Now()
+					}
+					bytesReceived += int64(n)
+				}
 				if err != nil {
 					break
 				}
 			}
 			finish()
 			return
+
 		default:
 			conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+
 			n, err := conn.Read(buffer)
-			observe(n)
-			// A client can close its write side and still read the result frame.
-			if err == io.EOF {
-				finish()
-				return
-			}
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 					continue
 				}
+
+				if err == io.EOF {
+					if s.verbose {
+						log.Printf("Client %s closed connection, received %d bytes", clientAddr, bytesReceived)
+					}
+					finish()
+					return
+				}
+
+				log.Printf("Error reading from TCP connection: %v", err)
 				return
 			}
+
+			if bytesReceived == 0 && n > 0 {
+				firstByteTime = time.Now()
+			}
+
+			bytesReceived += int64(n)
 		}
 	}
 }
@@ -311,9 +397,6 @@ func (s *Server) handleUDPPackets() {
 		}
 
 		if flags&1 != 0 {
-			// Exclude the control datagram from the throughput and loss totals.
-			session.bytesReceived -= int64(n)
-			session.packetsReceived--
 			result := common.TestResult{
 				Type:            common.UDPTest,
 				StartTime:       session.startTime,
