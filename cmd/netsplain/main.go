@@ -82,7 +82,7 @@ func runServer(cfg *config.Config) {
 
 func runClient(cfg *config.Config) {
 	if cfg.Client == "" {
-		fmt.Println("\nError: --client <server:port> is required to run in client mode.\n")
+		fmt.Println("\nError: --client <server:port> is required to run in client mode.")
 		fmt.Println("Usage:")
 		fmt.Println("  netsplain --client <server:port> [options]")
 		fmt.Println("For more options, use --help")
