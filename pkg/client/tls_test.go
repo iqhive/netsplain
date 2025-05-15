@@ -48,8 +48,8 @@ func generateSelfSignedCert(t *testing.T) (certFile, keyFile string) {
 		t.Fatalf("Failed to create certificate: %v", err)
 	}
 
-	certFile = t.TempDir() + "/client_cert.pem"
-	keyFile = t.TempDir() + "/client_key.pem"
+	certFile = os.TempDir() + "/client_cert.pem"
+	keyFile = os.TempDir() + "/client_key.pem"
 
 	certOut, err := os.Create(certFile)
 	if err != nil {

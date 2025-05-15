@@ -14,41 +14,52 @@ It measures both TCP and UDP performance, and provides performance metrics such 
 
 - **TLS** encrypts TCP measurements when enabled.
 - **IPv6** targets are supported alongside IPv4.
-- **TCP Throughput Testing**
+- **TCP Throughput Testing** (Status: complete)
   - Measures throughput for small (1KB), medium (64KB), and large (1MB) transfers
   - Supports single and multi-threaded (parallel) connections
   - Reports min/mean/median/max throughput
   - Reports time-to-first-byte and latency metrics
   - Configurable test duration and buffer size
-- **UDP Throughput Testing**
+- **UDP Throughput Testing** (Status: complete)
   - Measures throughput for small (128B), medium (512B), and large (1470B) packet sizes
   - Reports min/mean/median/max throughput
   - Reports packet/frame loss, delay, and corruption statistics
   - Configurable bandwidth and packet size
-- **MTU Discovery**
+- **QUIC Protocol Tests** (Status: complete)
+  - Measures throughput for small, medium, and large transfers
+  - Reports latency and jitter metrics (min/mean/median/max)
+  - Reports 95th and 99th percentile jitter statistics
+  - Configurable test duration
+- **MTU Discovery** (Status: complete)
   - Performs two-way MTU discovery using binary search
   - Reports discovered path MTU
-- **Result Reporting**
+- **Advanced Latency/Jitter Analysis** (Status: complete)
+  - Collects detailed latency statistics
+  - Calculates jitter (latency variation) metrics
+  - Reports percentile values (95th, 99th) for critical analysis
+- **Result Reporting** (Status: complete)
   - Human-readable CLI output
   - JSON output for automation or further processing
-- **Server/Client Modes**
+  - JSON file export with customizable filename
+- **Server/Client Modes** (Status: complete)
   - Server listens for incoming test requests
   - Client initiates tests to a specified server
-- **REST API**
+- **REST API** (Status: complete)
   - Start/stop server via API
   - Run TCP, UDP, MTU, or full test suites via HTTP endpoints
   - Retrieve results in JSON
-- **Configuration**
+- **Configuration** (Status: complete)
   - All options configurable via CLI flags or config file (`netsplain.json`)
   - Verbose mode for detailed logs
+- **CI Build and Test Integration** (Status: complete)
+  - Automated build pipeline for Linux, Windows, and macOS
+  - Automated testing
 
 ## Roadmap Features
 
-- Web UI Dashboard for real-time visualization and control
-- Automated scheduled testing and result storage
-- Result export/import (CSV, InfluxDB, Prometheus, etc.)
-- Advanced latency/jitter analysis (percentiles, histograms)
-- Custom test profiles (save/load configurations)
-- Distributed/clustered testing (mesh, multi-hop)
-- Authentication & access control for API
-- CI/CD integration plugins/scripts
+- Web UI Dashboard for real-time visualization and control (Status: planned)
+- Automated scheduled testing and result storage (Status: planned)
+- Additional result export formats (CSV, InfluxDB, Prometheus) (Status: planned)
+- Custom test profiles (save/load configurations) (Status: planned)
+- Distributed/clustered testing (mesh, multi-hop) (Status: planned)
+- Authentication & access control for API (Status: planned)

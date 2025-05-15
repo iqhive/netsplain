@@ -13,14 +13,14 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("enter test directory: %v", err)
 	}
 	defer os.Chdir(old)
-	if err := os.WriteFile(filepath.Join(dir, "netsplain.json"), []byte(`{"duration":3,"parallel":8,"tcp":false,"target":"localhost"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "netsplain.json"), []byte(`{"duration":3,"parallel":8,"tcp":false,"client":"localhost"}`), 0600); err != nil {
 		t.Fatalf("write configuration fixture: %v", err)
 	}
 	c := &Config{}
 	if err := c.load([]string{"--duration=5", "--udp"}); err != nil {
 		t.Fatalf("load test configuration: %v", err)
 	}
-	if c.Parallel != 8 || c.TCPTest || c.Duration != 5 || c.ClientTarget != "localhost" || !c.UDPTest || c.ServerPort != 5201 {
+	if c.Parallel != 8 || c.TCPTest || c.Duration != 5 || c.Client != "localhost" || !c.UDPTest || c.ServerPort != 5201 {
 		t.Fatal("defaults or overrides lost")
 	}
 	if err := (&Config{}).load([]string{"--duration=bad"}); err == nil {

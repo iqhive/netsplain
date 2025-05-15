@@ -3,13 +3,14 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -86,7 +87,7 @@ func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bu
 		c.serverAddr = originalAddr
 
 		if err != nil {
-			if c.verbose {
+			if c.verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
 				log.Printf("Error testing address %s: %v", addr, err)
 			}
 			continue
@@ -130,7 +131,9 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 	}
 
 	data := make([]byte, dataSize)
-	rand.Read(data)
+	if _, err := rand.Read(data); err != nil {
+		log.Printf("Error generating random data: %v", err)
+	}
 
 	for i := 0; i < parallel; i++ {
 		wg.Add(1)
@@ -200,7 +203,7 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 }
 
 func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte) (*common.TestResult, error) {
-	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
 	var conn net.Conn
 	var err error
 
@@ -322,7 +325,7 @@ func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (
 		c.serverAddr = originalAddr
 
 		if err != nil {
-			if c.verbose {
+			if c.verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
 				log.Printf("Error testing UDP on address %s: %v", addr, err)
 			}
 			continue
@@ -361,7 +364,7 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 		return nil, fmt.Errorf("invalid test size: %s", size)
 	}
 
-	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
 
 	var network string
 	ip := net.ParseIP(c.serverAddr)
@@ -390,7 +393,9 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 
 	packet := make([]byte, packetSize)
 
-	rand.Read(packet[8:])
+	if _, err := rand.Read(packet[8:]); err != nil {
+		log.Printf("Error generating random data: %v", err)
+	}
 
 	bitsPerSecond := bandwidth * 1000000 // Convert Mbps to bps
 	bitsPerPacket := packetSize * 8
@@ -428,7 +433,9 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 				return nil, fmt.Errorf("failed to send control packet: %w", err)
 			}
 
-			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				log.Printf("Error setting read deadline: %v", err)
+			}
 			resultBuffer := make([]byte, 4096)
 			n, _, err := conn.ReadFromUDP(resultBuffer)
 			if err != nil {
@@ -488,7 +495,7 @@ func (c *Client) DiscoverMTU() (int, error) {
 
 		if err != nil {
 			lastErr = err
-			if c.verbose {
+			if c.verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
 				log.Printf("Error discovering MTU on address %s: %v", addr, err)
 			}
 			continue
@@ -545,7 +552,7 @@ func (c *Client) discoverMTUSingleAddress() (int, error) {
 }
 
 func (c *Client) testMTU(mtuSize int) (bool, error) {
-	serverAddr := net.JoinHostPort(c.serverAddr, fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
 
 	var network string
 	ip := net.ParseIP(c.serverAddr)
@@ -571,7 +578,9 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	packetSize := mtuSize - 28
 	packet := make([]byte, packetSize)
 
-	rand.Read(packet)
+	if _, err := rand.Read(packet); err != nil {
+		log.Printf("Error generating random data: %v", err)
+	}
 
 	binary.BigEndian.PutUint32(packet[0:4], 0)
 	// Flag 2 asks the receiver to acknowledge an MTU probe.
@@ -582,7 +591,9 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 		return false, fmt.Errorf("failed to send MTU test packet: %w", err)
 	}
 
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		log.Printf("Error setting read deadline: %v", err)
+	}
 	responseBuffer := make([]byte, 64)
 	n, _, err := conn.ReadFromUDP(responseBuffer)
 
@@ -598,16 +609,15 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	return false, nil
 }
 
-func (c *Client) createTLSConnection(addr string, port int) (net.Conn, error) {
-	serverAddr := net.JoinHostPort(addr, fmt.Sprint(port))
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-	}
+func isIPv4Address(addr string) bool {
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.To4() != nil
+}
 
-	conn, err := tls.Dial("tcp", serverAddr, tlsConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to establish TLS connection to %s: %w", serverAddr, err)
-	}
-
-	return conn, nil
+func isIPv6ConnectionError(err error) bool {
+	errorMsg := err.Error()
+	return strings.Contains(errorMsg, "network is unreachable") ||
+		strings.Contains(errorMsg, "no route to host") ||
+		strings.Contains(errorMsg, "cannot assign requested address") ||
+		strings.Contains(errorMsg, "address family not supported by protocol")
 }

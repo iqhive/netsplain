@@ -23,6 +23,10 @@ const (
 	LargeTest  TestSize = "large"
 )
 
+const (
+	QUICTest TestType = "quic"
+)
+
 // TestResult records the observations from one measurement.
 type TestResult struct {
 	Type          TestType  `json:"type"`
@@ -43,6 +47,13 @@ type TestResult struct {
 	MeanLatency   float64 `json:"mean_latency_ms,omitempty"`
 	MedianLatency float64 `json:"median_latency_ms,omitempty"`
 	MaxLatency    float64 `json:"max_latency_ms,omitempty"`
+
+	MinJitter    float64 `json:"min_jitter_ms,omitempty"`
+	MeanJitter   float64 `json:"mean_jitter_ms,omitempty"`
+	MedianJitter float64 `json:"median_jitter_ms,omitempty"`
+	MaxJitter    float64 `json:"max_jitter_ms,omitempty"`
+	JitterP95    float64 `json:"jitter_p95_ms,omitempty"`
+	JitterP99    float64 `json:"jitter_p99_ms,omitempty"`
 
 	TimeToFirstByte float64 `json:"time_to_first_byte_ms,omitempty"`
 

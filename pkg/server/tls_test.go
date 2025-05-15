@@ -111,3 +111,20 @@ func TestTLSServer(t *testing.T) {
 		t.Fatal("TLS connection not established")
 	}
 }
+
+func TestQUICWithTLS(t *testing.T) {
+	server := NewServer("127.0.0.1", 0, true, false, "", "")
+	if err := server.Start(); err != nil {
+		t.Fatalf("Failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	if server.quicListener == nil {
+		t.Fatal("QUIC listener not initialized")
+	}
+
+	addr := server.quicListener.Addr().String()
+	if addr == "" {
+		t.Fatal("QUIC listener has empty address")
+	}
+}

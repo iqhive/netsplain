@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -150,7 +151,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "server started"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": "server started"}); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/server/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +168,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "server stopped"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": "server stopped"}); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/test/tcp", func(w http.ResponseWriter, r *http.Request) {
@@ -210,7 +215,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(result)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/test/udp", func(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +260,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(result)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/test/mtu", func(w http.ResponseWriter, r *http.Request) {
@@ -290,7 +299,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]int{"mtu": mtu})
+		if err := json.NewEncoder(w).Encode(map[string]int{"mtu": mtu}); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/test/full", func(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +352,9 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(summary)
+		if err := json.NewEncoder(w).Encode(summary); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
 	})
 
 	return mux

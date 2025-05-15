@@ -1,4 +1,3 @@
-// Package server accepts measurement sessions and reports receiver-side results.
 package server
 
 import (
@@ -12,25 +11,27 @@ import (
 	"log"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/quic-go/quic-go"
 )
 
 // Server owns measurement listeners and their session state.
 type Server struct {
-	address     string
-	port        int
-	tcpListener net.Listener
-	udpConn     *net.UDPConn
-	running     bool
-	done        chan struct{}
-	mu          sync.Mutex
-	verbose     bool
-	useTLS      bool
-	tlsCertFile string
-	tlsKeyFile  string
+	address      string
+	port         int
+	tcpListener  net.Listener
+	udpConn      *net.UDPConn
+	quicListener quic.Listener
+	running      bool
+	mu           sync.Mutex
+	verbose      bool
+	useTLS       bool
+	tlsCertFile  string
+	tlsKeyFile   string
 }
 
 // NewServer constructs the configured measurement server.
@@ -54,7 +55,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server already running")
 	}
 
-	tcpAddr := net.JoinHostPort(s.address, fmt.Sprint(s.port))
+	tcpAddr := net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.port))
 	var listener net.Listener
 	var err error
 
@@ -86,19 +87,25 @@ func (s *Server) Start() error {
 		}
 	}
 	s.tcpListener = listener
-	s.port = listener.Addr().(*net.TCPAddr).Port
-	tcpAddr = listener.Addr().String()
 
 	var udpNetwork string
+	var ipAddress string
 	switch {
+	case len(s.address) > 2 && s.address[0] == '[' && s.address[len(s.address)-1] == ']':
+		ipAddress = s.address[1 : len(s.address)-1]
+		udpNetwork = "udp6"
+
 	case s.address == "0.0.0.0":
+		ipAddress = s.address
 		udpNetwork = "udp"
 
 	case s.address == "::" || s.address == "::0":
+		ipAddress = s.address
 		udpNetwork = "udp6"
 
 	default:
-		ip := net.ParseIP(s.address)
+		ipAddress = s.address
+		ip := net.ParseIP(ipAddress)
 		switch {
 		case ip != nil && ip.To4() == nil:
 			udpNetwork = "udp6"
@@ -108,7 +115,16 @@ func (s *Server) Start() error {
 		}
 	}
 
-	udpAddr, err := net.ResolveUDPAddr(udpNetwork, tcpAddr)
+	var udpAddrStr string
+	switch {
+	case len(s.address) > 2 && s.address[0] == '[' && s.address[len(s.address)-1] == ']':
+		udpAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.port)
+
+	default:
+		udpAddrStr = tcpAddr
+	}
+
+	udpAddr, err := net.ResolveUDPAddr(udpNetwork, udpAddrStr)
 	if err != nil {
 		s.tcpListener.Close()
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
@@ -121,11 +137,15 @@ func (s *Server) Start() error {
 	}
 	s.udpConn = udpConn
 
+	if err := s.handleQUICConnections(); err != nil {
+		s.tcpListener.Close()
+		s.udpConn.Close()
+		return fmt.Errorf("failed to start QUIC listener: %w", err)
+	}
+
 	s.running = true
-	s.done = make(chan struct{})
 
 	go s.handleTCPConnections()
-
 	go s.handleUDPPackets()
 
 	log.Printf("NetSplain server started on %s:%d", s.address, s.port)
@@ -141,14 +161,16 @@ func (s *Server) Stop() error {
 		return nil
 	}
 
-	s.running = false
-	close(s.done)
 	if s.tcpListener != nil {
 		s.tcpListener.Close()
 	}
 
 	if s.udpConn != nil {
 		s.udpConn.Close()
+	}
+
+	if s.quicListener != nil {
+		s.quicListener.Close()
 	}
 
 	s.running = false
@@ -175,9 +197,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer conn.Close()
 
 	clientAddr := conn.RemoteAddr().String()
-	if s.verbose {
-		log.Printf("New TCP connection from %s", clientAddr)
-	}
+	log.Printf("New TCP connection from %s", clientAddr)
 
 	var testParams struct {
 		Type      common.TestType `json:"type"`
@@ -193,6 +213,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		log.Printf("Error decoding test parameters: %v", err)
 		return
 	}
+
+	log.Printf("TCP test started: Type=%s, Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB",
+		testParams.Type, testParams.Size, testParams.Parallel, testParams.Duration, testParams.Buffer)
 
 	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready", "upload-eof": fmt.Sprint(testParams.UploadEOF)}); err != nil {
 		log.Printf("Error sending acknowledgment: %v", err)
@@ -216,17 +239,20 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	buffer := make([]byte, 64*1024)
 
 	finish := func() {
-		if s.verbose {
-			log.Printf("TCP test completed, received %d bytes from %s", bytesReceived, clientAddr)
-		}
+		endTime := time.Now()
+		duration := time.Since(startTime).Seconds()
+		throughput := float64(bytesReceived) / duration / 1024 / 1024
+
+		log.Printf("TCP test completed: Type=%s, Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%.2f MB/s",
+			testParams.Type, testParams.Size, testParams.Parallel, duration, float64(bytesReceived)/1024/1024, throughput)
 
 		result := common.TestResult{
 			Type:          testParams.Type,
 			Size:          testParams.Size,
 			Parallel:      testParams.Parallel,
 			StartTime:     startTime,
-			EndTime:       time.Now(),
-			Duration:      time.Since(startTime).Seconds(),
+			EndTime:       endTime,
+			Duration:      duration,
 			BytesReceived: bytesReceived,
 		}
 
@@ -269,7 +295,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			return
 
 		default:
-			conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				log.Printf("Error setting read deadline: %v", err)
+			}
 
 			n, err := conn.Read(buffer)
 			if err != nil {
@@ -314,11 +342,7 @@ func (s *Server) handleUDPPackets() {
 
 	go func() {
 		for {
-			select {
-			case <-s.done:
-				return
-			case <-time.After(5 * time.Second):
-			}
+			time.Sleep(5 * time.Second)
 
 			sessionsMu.Lock()
 			now := time.Now()
@@ -336,7 +360,9 @@ func (s *Server) handleUDPPackets() {
 
 	buffer := make([]byte, 65536)
 	for {
-		s.udpConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if err := s.udpConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+			log.Printf("Error setting UDP read deadline: %v", err)
+		}
 		n, addr, err := s.udpConn.ReadFromUDP(buffer)
 
 		if err != nil {
@@ -377,9 +403,7 @@ func (s *Server) handleUDPPackets() {
 			}
 			sessions[clientID] = session
 
-			if s.verbose {
-				log.Printf("New UDP session from %s", addr.String())
-			}
+			log.Printf("New UDP session from %s", addr.String())
 
 		default:
 			session.lastPacketTime = time.Now()
@@ -397,6 +421,9 @@ func (s *Server) handleUDPPackets() {
 		}
 
 		if flags&1 != 0 {
+			// Exclude the control datagram from the throughput and loss totals.
+			session.bytesReceived -= int64(n)
+			session.packetsReceived--
 			result := common.TestResult{
 				Type:            common.UDPTest,
 				StartTime:       session.startTime,
@@ -429,9 +456,14 @@ func (s *Server) handleUDPPackets() {
 			}
 
 			delete(sessions, clientID)
-			if s.verbose {
-				log.Printf("UDP test completed for %s", addr.String())
+			packetLossStr := "N/A"
+			if result.PacketLoss > 0 {
+				packetLossStr = fmt.Sprintf("%.2f%%", result.PacketLoss)
 			}
+
+			log.Printf("UDP test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s",
+				addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
+				result.PacketsReceived, result.Corrupted, packetLossStr)
 		}
 
 		sessionsMu.Unlock()

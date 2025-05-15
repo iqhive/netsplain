@@ -1,0 +1,208 @@
+package client
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math/rand"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/quic-go/quic-go"
+)
+
+func (c *Client) RunQUICTest(size common.TestSize, duration int) (*common.TestResult, error) {
+	addresses, err := c.resolveAddresses(c.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	var combinedResult *common.TestResult
+
+	for _, addr := range addresses {
+		originalAddr := c.serverAddr
+		c.serverAddr = addr
+
+		result, err := c.runQUICTestSingleAddress(size, duration)
+
+		c.serverAddr = originalAddr
+
+		if err != nil {
+			if c.verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
+				log.Printf("Error testing QUIC on address %s: %v", addr, err)
+			}
+			continue
+		}
+
+		switch {
+		case combinedResult == nil:
+			combinedResult = result
+
+		default:
+			if result.MeanThroughput > combinedResult.MeanThroughput {
+				combinedResult = result
+			}
+		}
+	}
+
+	if combinedResult == nil {
+		return nil, fmt.Errorf("failed to run QUIC test on any resolved address")
+	}
+
+	return combinedResult, nil
+}
+
+func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*common.TestResult, error) {
+	var dataSize int
+	switch size {
+	case common.SmallTest:
+		dataSize = 1 * 1024
+	case common.MediumTest:
+		dataSize = 64 * 1024
+	case common.LargeTest:
+		dataSize = 1024 * 1024
+	default:
+		return nil, fmt.Errorf("invalid test size: %s", size)
+	}
+
+	data := make([]byte, dataSize)
+	rand.Read(data)
+
+	var serverAddr string
+	switch {
+	case len(c.serverAddr) > 2 && c.serverAddr[0] == '[' && c.serverAddr[len(c.serverAddr)-1] == ']':
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint((c.serverPort + 1)))
+
+	case c.useIPv6 && c.serverAddr != "localhost" && c.serverAddr != "127.0.0.1":
+		serverAddr = fmt.Sprintf("[%s]:%d", c.serverAddr, (c.serverPort + 1))
+
+	default:
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint((c.serverPort + 1)))
+	}
+	tlsConf := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"netsplain-quic"},
+	}
+
+	session, err := quic.DialAddr(context.Background(), serverAddr, tlsConf, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to establish QUIC session: %w", err)
+	}
+	defer func() {
+		if err := session.CloseWithError(0, "test complete"); err != nil {
+			log.Printf("Error closing QUIC session: %v", err)
+		}
+	}()
+
+	if c.verbose {
+		log.Printf("QUIC: Connected to %s", serverAddr)
+	}
+
+	stream, err := session.OpenStreamSync(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("failed to open QUIC stream: %w", err)
+	}
+	defer stream.Close()
+
+	testParams := struct {
+		Type     common.TestType `json:"type"`
+		Size     common.TestSize `json:"size"`
+		Duration int             `json:"duration"`
+	}{
+		Type:     common.QUICTest,
+		Size:     size,
+		Duration: duration,
+	}
+
+	if err := json.NewEncoder(stream).Encode(testParams); err != nil {
+		return nil, fmt.Errorf("failed to send test parameters: %w", err)
+	}
+
+	var ack map[string]string
+	if err := json.NewDecoder(stream).Decode(&ack); err != nil {
+		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+	}
+
+	if ack["status"] != "ready" {
+		return nil, fmt.Errorf("server not ready: %s", ack["status"])
+	}
+
+	startTime := time.Now()
+	bytesSent := int64(0)
+	latencies := make([]float64, 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	defer cancel()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if c.verbose {
+				log.Printf("QUIC: Test completed, sent %d bytes", bytesSent)
+			}
+
+			endMarker := struct {
+				End bool `json:"end"`
+			}{
+				End: true,
+			}
+			if err := json.NewEncoder(stream).Encode(endMarker); err != nil {
+				return nil, fmt.Errorf("failed to send end marker: %w", err)
+			}
+
+			var result common.TestResult
+			if err := json.NewDecoder(stream).Decode(&result); err != nil {
+				return nil, fmt.Errorf("failed to receive test result: %w", err)
+			}
+
+			result.Type = common.QUICTest
+			result.Size = size
+			result.BytesSent = bytesSent
+			result.StartTime = startTime
+			result.EndTime = time.Now()
+			result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
+
+			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
+			result.MeanThroughput = result.MinThroughput
+			result.MedianThroughput = result.MinThroughput
+			result.MaxThroughput = result.MinThroughput
+
+			if len(latencies) >= 2 {
+				result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latencies)
+			}
+
+			return &result, nil
+
+		default:
+			packetWithTimestamp := struct {
+				Timestamp int64  `json:"timestamp"`
+				Data      []byte `json:"data"`
+			}{
+				Timestamp: time.Now().UnixNano(),
+				Data:      data,
+			}
+
+			if err := json.NewEncoder(stream).Encode(packetWithTimestamp); err != nil {
+				return nil, fmt.Errorf("failed to send data: %w", err)
+			}
+			bytesSent += int64(len(data))
+
+			var ack struct {
+				Received  int64 `json:"received"`
+				Timestamp int64 `json:"timestamp"`
+			}
+			if err := json.NewDecoder(stream).Decode(&ack); err != nil {
+				return nil, fmt.Errorf("failed to receive ack: %w", err)
+			}
+
+			rtt := float64(time.Now().UnixNano()-packetWithTimestamp.Timestamp) / float64(time.Millisecond)
+			latencies = append(latencies, rtt)
+
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}

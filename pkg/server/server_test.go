@@ -19,7 +19,11 @@ func TestServerDoubleStart(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
-	defer s.Stop()
+	defer func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("Failed to stop server: %v", err)
+		}
+	}()
 	if err := s.Start(); err == nil {
 		t.Error("Expected error on double start")
 	}

@@ -1,0 +1,22 @@
+package client
+
+import (
+	"crypto/tls"
+	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/quic-go/quic-go"
+	"net"
+	"testing"
+)
+
+func TestQUICRejectsMissingCertificate(t *testing.T) {
+	listener, e := quic.ListenAddr("127.0.0.1:0", &tls.Config{NextProtos: []string{"netsplain-quic"}}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.UDPAddr).Port
+	c := NewClient("127.0.0.1", port-1, false, false, false)
+	if _, e := c.RunQUICTest(common.SmallTest, 1); e == nil {
+		t.Fatal("uncertificated server accepted")
+	}
+}

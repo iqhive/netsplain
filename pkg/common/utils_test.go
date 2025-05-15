@@ -1,6 +1,9 @@
 package common
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -53,5 +56,104 @@ func TestFormatThroughput(t *testing.T) {
 	}
 	if got := FormatThroughput(2000); got != "2.00 Gbps" {
 		t.Errorf("Expected 2.00 Gbps, got %q", got)
+	}
+}
+
+func TestCalculateJitter(t *testing.T) {
+	latencies := []float64{1.0, 3.0, 2.0, 5.0, 4.0}
+	expected := []float64{2.0, 1.0, 3.0, 1.0}
+
+	jitters := CalculateJitter(latencies)
+
+	if len(jitters) != len(expected) {
+		t.Errorf("Expected %d jitter values, got %d", len(expected), len(jitters))
+	}
+
+	for i, v := range expected {
+		if jitters[i] != v {
+			t.Errorf("Expected jitter[%d] = %f, got %f", i, v, jitters[i])
+		}
+	}
+}
+
+func TestCalculateJitterStatistics(t *testing.T) {
+	latencies := []float64{1.0, 3.0, 2.0, 5.0, 4.0}
+	expectedMin, expectedMean, expectedMedian, expectedMax := 1.0, 1.75, 1.5, 3.0
+	expectedP95, expectedP99 := 3.0, 3.0
+
+	min, mean, median, max, p95, p99 := CalculateJitterStatistics(latencies)
+
+	if min != expectedMin || mean != expectedMean || median != expectedMedian || max != expectedMax {
+		t.Errorf("Unexpected statistics: min=%v mean=%v median=%v max=%v, expected min=%v mean=%v median=%v max=%v",
+			min, mean, median, max, expectedMin, expectedMean, expectedMedian, expectedMax)
+	}
+
+	if p95 != expectedP95 || p99 != expectedP99 {
+		t.Errorf("Unexpected percentiles: p95=%v p99=%v, expected p95=%v p99=%v",
+			p95, p99, expectedP95, expectedP99)
+	}
+}
+
+func TestCalculatePercentile(t *testing.T) {
+	values := []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+	tests := []struct {
+		percentile float64
+		expected   float64
+	}{
+		{50, 5},
+		{95, 10},
+		{99, 10},
+		{75, 8},
+		{25, 3},
+	}
+
+	for _, test := range tests {
+		result := CalculatePercentile(values, test.percentile)
+		if result != test.expected {
+			t.Errorf("CalculatePercentile(%v, %f) = %f, expected %f", values, test.percentile, result, test.expected)
+		}
+	}
+}
+
+func TestExportResultsToFile(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "netsplain-test-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp directory: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	filename := filepath.Join(tmpDir, "test-results.json")
+
+	summary := TestSummary{
+		ServerAddress: "127.0.0.1",
+		ServerPort:    5201,
+		ClientAddress: "192.168.1.10",
+		StartTime:     time.Now().Add(-1 * time.Minute),
+		EndTime:       time.Now(),
+		Results: []TestResult{
+			{Type: TCPTest, Size: SmallTest, Parallel: 1, Duration: 5.0, BytesSent: 1024000},
+		},
+	}
+
+	err = ExportResultsToFile(&summary, filename)
+	if err != nil {
+		t.Fatalf("ExportResultsToFile failed: %v", err)
+	}
+
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatalf("Failed to read exported file: %v", err)
+	}
+
+	var readSummary TestSummary
+	if err := json.Unmarshal(data, &readSummary); err != nil {
+		t.Fatalf("Failed to unmarshal exported JSON: %v", err)
+	}
+
+	if readSummary.ServerAddress != summary.ServerAddress ||
+		readSummary.ServerPort != summary.ServerPort ||
+		len(readSummary.Results) != len(summary.Results) {
+		t.Errorf("Exported data doesn't match the original summary")
 	}
 }

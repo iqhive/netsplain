@@ -7,7 +7,7 @@ import (
 
 func TestStartStopServer(t *testing.T) {
 	a := NewAPI()
-	err := a.StartServer(context.Background(), "127.0.0.1", 59995, false, false, "", "")
+	err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
@@ -19,12 +19,16 @@ func TestStartStopServer(t *testing.T) {
 
 func TestDoubleStartServer(t *testing.T) {
 	a := NewAPI()
-	err := a.StartServer(context.Background(), "127.0.0.1", 59994, false, false, "", "")
+	err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
-	defer a.StopServer()
-	if err := a.StartServer(context.Background(), "127.0.0.1", 59994, false, false, "", ""); err == nil {
+	defer func() {
+		if err := a.StopServer(); err != nil {
+			t.Errorf("Failed to stop API server: %v", err)
+		}
+	}()
+	if err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", ""); err == nil {
 		t.Error("Expected error on double start")
 	}
 }

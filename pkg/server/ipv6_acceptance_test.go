@@ -19,7 +19,8 @@ func TestIPv6Measurement(t *testing.T) {
 		t.Fatalf("start measurement server: %v", err)
 	}
 	defer s.Stop()
-	c := client.NewClient("::1", s.port, false, false, true)
+	port := s.tcpListener.Addr().(*net.TCPAddr).Port
+	c := client.NewClient("::1", port, false, false, true)
 	r, err := c.RunTCPTest(common.SmallTest, 1, 1, 128)
 	if err != nil {
 		t.Fatalf("measure TCP throughput: %v", err)
