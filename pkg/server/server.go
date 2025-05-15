@@ -25,7 +25,7 @@ type Server struct {
 	port         int
 	tcpListener  net.Listener
 	udpConn      *net.UDPConn
-	quicListener quic.Listener
+	quicListener *quic.Listener
 	running      bool
 	mu           sync.Mutex
 	verbose      bool
