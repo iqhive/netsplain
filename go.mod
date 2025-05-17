@@ -2,7 +2,10 @@ module github.com/iqhive/netsplain
 
 go 1.23.6
 
-require github.com/quic-go/quic-go v0.51.0
+require (
+	github.com/iqhive/cfggo v1.0.21
+	github.com/quic-go/quic-go v0.51.0
+)
 
 require (
 	github.com/go-task/slim-sprig v0.0.0-20230315185526-52ccab3ef572 // indirect

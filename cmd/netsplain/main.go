@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iqhive/netsplain/pkg/api"
 	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
@@ -22,13 +23,13 @@ func main() {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	if cfg.ServerMode {
+	if cfg.ServerMode() {
 		printBanner()
 		runServer(cfg)
 		return
 	}
 
-	if cfg.Client != "" {
+	if cfg.Client() != "" {
 		printBanner()
 		runClient(cfg)
 		return
@@ -40,6 +41,7 @@ func main() {
 	fmt.Println("  Client mode: netsplain --client --target <server> [options]")
 	fmt.Println("\nExamples:")
 	fmt.Println("  Start server:  netsplain --server --server_port 5201")
+	fmt.Println("  Start server with API:  netsplain --server --server_port 5201 --api_key=your_secret_key")
 	fmt.Println("  Run TCP test:   netsplain --client --target 192.168.1.10 --tcp")
 	fmt.Println("  Run UDP test:   netsplain --client --target 192.168.1.10 --udp")
 	fmt.Println("  Run QUIC test:  netsplain --client --target 192.168.1.10 --quic")
@@ -59,15 +61,32 @@ func printBanner() {
 }
 
 func runServer(cfg *config.Config) {
-	fmt.Printf("Starting NetSplain server on %s:%d\n", cfg.ServerAddress, cfg.ServerPort)
+	fmt.Printf("Starting NetSplain server on %s:%d\n", cfg.ServerAddress(), cfg.ServerPort())
 
-	if cfg.UseTLS {
+	if cfg.UseTLS() {
 		fmt.Println("TLS encryption enabled")
 	}
 
-	s := server.NewServer(cfg.ServerAddress, cfg.ServerPort, cfg.Verbose, cfg.UseTLS, cfg.TLSCertFile, cfg.TLSKeyFile)
+	s := server.NewServer(cfg.ServerAddress(), cfg.ServerPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
 	if err := s.Start(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
+	}
+
+	var apiServer *api.API
+	switch {
+	case cfg.APIKey() != "":
+		apiAddr := fmt.Sprintf("%s:%d", cfg.ServerAddress(), cfg.ServerPort()+1)
+		fmt.Printf("Starting API server on %s\n", apiAddr)
+
+		apiServer = api.NewAPI(cfg.APIKey())
+		go func() {
+			if err := apiServer.StartHTTPServer(apiAddr); err != nil {
+				log.Printf("API server error: %v", err)
+			}
+		}()
+
+	default:
+		fmt.Println("API server not started: No API key configured. Set the 'api_key' parameter to enable the API server.")
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -81,7 +100,7 @@ func runServer(cfg *config.Config) {
 }
 
 func runClient(cfg *config.Config) {
-	if cfg.Client == "" {
+	if cfg.Client() == "" {
 		fmt.Println("\nError: --client <server:port> is required to run in client mode.")
 		fmt.Println("Usage:")
 		fmt.Println("  netsplain --client <server:port> [options]")
@@ -92,7 +111,7 @@ func runClient(cfg *config.Config) {
 	host, ipv4, ipv6, err := cfg.GetClientAddresses()
 	if err != nil {
 		log.Printf("GetClientAddresses: %v", err)
-		fmt.Printf("Error: --client must be in the form <server:port> and a valid IP, got '%s'\n", cfg.Client)
+		fmt.Printf("Error: --client must be in the form <server:port> and a valid IP, got '%s'\n", cfg.Client())
 		os.Exit(1)
 	}
 	port, err := cfg.GetClientPort()
@@ -115,11 +134,11 @@ func runClient(cfg *config.Config) {
 		log.Fatalf("NetSplain client mode requires valid hostname or IP")
 	}
 
-	if cfg.UseTLS {
+	if cfg.UseTLS() {
 		fmt.Println("TLS encryption enabled")
 	}
 
-	if cfg.UseIPv6 {
+	if cfg.UseIPv6() {
 		fmt.Println("IPv6 support enabled - will test both IPv4 and IPv6 addresses when hostname is provided")
 	}
 
@@ -135,7 +154,7 @@ func runClient(cfg *config.Config) {
 		{"IPv4", ipv4.String()},
 	}
 
-	if ipv6.IsValid() && cfg.UseIPv6 {
+	if ipv6.IsValid() && cfg.UseIPv6() {
 		addresses = append(addresses, struct {
 			label string
 			addr  string
@@ -147,13 +166,13 @@ func runClient(cfg *config.Config) {
 			continue
 		}
 		fmt.Printf("\n--- Testing %s address: %s ---\n", a.label, a.addr)
-		c := client.NewClient(a.addr, port, cfg.Verbose, cfg.UseTLS, cfg.UseIPv6)
+		c := client.NewClient(a.addr, port, cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6())
 
-		if cfg.TCPTest {
+		if cfg.TCPTest() {
 			fmt.Println("\nRunning TCP tests...")
 
 			fmt.Println("- Small transfer size test")
-			result, err := c.RunTCPTest(common.SmallTest, cfg.Parallel, cfg.Duration, cfg.TCPBufferSize)
+			result, err := c.RunTCPTest(common.SmallTest, cfg.Parallel(), cfg.Duration(), cfg.TCPBufferSize())
 			switch {
 			case err != nil:
 				log.Printf("Small TCP test failed for %s: %v", a.label, err)
@@ -164,7 +183,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Medium transfer size test")
-			result, err = c.RunTCPTest(common.MediumTest, cfg.Parallel, cfg.Duration, cfg.TCPBufferSize)
+			result, err = c.RunTCPTest(common.MediumTest, cfg.Parallel(), cfg.Duration(), cfg.TCPBufferSize())
 			switch {
 			case err != nil:
 				log.Printf("Medium TCP test failed for %s: %v", a.label, err)
@@ -175,7 +194,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Large transfer size test")
-			result, err = c.RunTCPTest(common.LargeTest, cfg.Parallel, cfg.Duration, cfg.TCPBufferSize)
+			result, err = c.RunTCPTest(common.LargeTest, cfg.Parallel(), cfg.Duration(), cfg.TCPBufferSize())
 			switch {
 			case err != nil:
 				log.Printf("Large TCP test failed for %s: %v", a.label, err)
@@ -186,11 +205,11 @@ func runClient(cfg *config.Config) {
 			}
 		}
 
-		if cfg.UDPTest {
+		if cfg.UDPTest() {
 			fmt.Println("\nRunning UDP tests...")
 
 			fmt.Println("- Small packet size test")
-			result, err := c.RunUDPTest(common.SmallTest, cfg.Duration, cfg.UDPBandwidth)
+			result, err := c.RunUDPTest(common.SmallTest, cfg.Duration(), cfg.UDPBandwidth())
 			switch {
 			case err != nil:
 				log.Printf("Small UDP test failed for %s: %v", a.label, err)
@@ -201,7 +220,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Medium packet size test")
-			result, err = c.RunUDPTest(common.MediumTest, cfg.Duration, cfg.UDPBandwidth)
+			result, err = c.RunUDPTest(common.MediumTest, cfg.Duration(), cfg.UDPBandwidth())
 			switch {
 			case err != nil:
 				log.Printf("Medium UDP test failed for %s: %v", a.label, err)
@@ -212,7 +231,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Large packet size test")
-			result, err = c.RunUDPTest(common.LargeTest, cfg.Duration, cfg.UDPBandwidth)
+			result, err = c.RunUDPTest(common.LargeTest, cfg.Duration(), cfg.UDPBandwidth())
 			switch {
 			case err != nil:
 				log.Printf("Large UDP test failed for %s: %v", a.label, err)
@@ -223,11 +242,11 @@ func runClient(cfg *config.Config) {
 			}
 		}
 
-		if cfg.QUICTest {
+		if cfg.QUICTest() {
 			fmt.Println("\nRunning QUIC tests...")
 
 			fmt.Println("- Small transfer size test")
-			result, err := c.RunQUICTest(common.SmallTest, cfg.Duration)
+			result, err := c.RunQUICTest(common.SmallTest, cfg.Duration())
 			switch {
 			case err != nil:
 				log.Printf("Small QUIC test failed for %s: %v", a.label, err)
@@ -238,7 +257,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Medium transfer size test")
-			result, err = c.RunQUICTest(common.MediumTest, cfg.Duration)
+			result, err = c.RunQUICTest(common.MediumTest, cfg.Duration())
 			switch {
 			case err != nil:
 				log.Printf("Medium QUIC test failed for %s: %v", a.label, err)
@@ -249,7 +268,7 @@ func runClient(cfg *config.Config) {
 			}
 
 			fmt.Println("- Large transfer size test")
-			result, err = c.RunQUICTest(common.LargeTest, cfg.Duration)
+			result, err = c.RunQUICTest(common.LargeTest, cfg.Duration())
 			switch {
 			case err != nil:
 				log.Printf("Large QUIC test failed for %s: %v", a.label, err)
@@ -260,7 +279,7 @@ func runClient(cfg *config.Config) {
 			}
 		}
 
-		if cfg.MTUDiscovery {
+		if cfg.MTUDiscovery() {
 			fmt.Println("\nRunning MTU discovery...")
 			mtu, err := c.DiscoverMTU()
 			switch {
@@ -282,17 +301,17 @@ func runClient(cfg *config.Config) {
 
 	summary.EndTime = time.Now()
 
-	if cfg.ExportResults != "" {
-		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults); {
+	if cfg.ExportResults() != "" {
+		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {
 		case err != nil:
-			log.Printf("Failed to export results to %s: %v", cfg.ExportResults, err)
+			log.Printf("Failed to export results to %s: %v", cfg.ExportResults(), err)
 
 		default:
-			fmt.Printf("\nResults exported to %s\n", cfg.ExportResults)
+			fmt.Printf("\nResults exported to %s\n", cfg.ExportResults())
 		}
 	}
 
-	if cfg.JSONOutput {
+	if cfg.JSONOutput() {
 		jsonData, err := json.MarshalIndent(summary, "", "  ")
 		switch {
 		case err != nil:

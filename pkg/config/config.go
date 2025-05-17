@@ -6,9 +6,10 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
+
+	"github.com/iqhive/cfggo"
 )
 
 // lookupIP is a package-level variable to allow mocking in tests.
@@ -16,35 +17,39 @@ var lookupIP = net.LookupIP
 
 // Config holds the measurement options consumed by the application.
 type Config struct {
-	ServerMode    bool   `json:"server"`
-	ServerAddress string `json:"server_address"`
-	ServerPort    int    `json:"server_port"`
+	cfggo.Structure
 
-	Client   string `json:"client"`
-	Duration int    `json:"duration"`
-	Parallel int    `json:"parallel"`
+	ServerMode    func() bool   `cfggo:"server" default:"false" help:"Run in server mode"`
+	ServerAddress func() string `cfggo:"server_address" default:"0.0.0.0" help:"Server address to bind to"`
+	ServerPort    func() int    `cfggo:"server_port" default:"5201" help:"Server port to listen on"`
 
-	TCPTest       bool `json:"tcp"`
-	TCPBufferSize int  `json:"tcp_buffer"`
+	Client   func() string `cfggo:"client" default:"" help:"Run in client mode and connect to specified server address and port (e.g. --client 192.168.1.10:5201)"`
+	Duration func() int    `cfggo:"duration" default:"10" help:"Test duration in seconds"`
+	Parallel func() int    `cfggo:"parallel" default:"1" help:"Number of parallel connections"`
 
-	UDPTest       bool `json:"udp"`
-	UDPPacketSize int  `json:"udp_packet"`
-	UDPBandwidth  int  `json:"udp_bandwidth"`
+	TCPTest       func() bool `cfggo:"tcp" default:"true" help:"Run TCP tests"`
+	TCPBufferSize func() int  `cfggo:"tcp_buffer" default:"128" help:"TCP buffer size in KB"`
 
-	QUICTest bool `json:"quic"`
+	UDPTest       func() bool `cfggo:"udp" default:"false" help:"Run UDP tests"`
+	UDPPacketSize func() int  `cfggo:"udp_packet" default:"1470" help:"UDP packet size in bytes"`
+	UDPBandwidth  func() int  `cfggo:"udp_bandwidth" default:"1000" help:"UDP target bandwidth in Mbps"`
 
-	ExportResults string `json:"export_results"`
+	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
 
-	MTUDiscovery bool `json:"mtu_discovery"`
+	ExportResults func() string `cfggo:"export_results" default:"" help:"Export results to the specified JSON file"`
 
-	UseTLS      bool   `json:"use_tls"`
-	TLSCertFile string `json:"tls_cert"`
-	TLSKeyFile  string `json:"tls_key"`
+	MTUDiscovery func() bool `cfggo:"mtu_discovery" default:"false" help:"Run MTU discovery"`
 
-	UseIPv6 bool `json:"use_ipv6"`
+	UseTLS      func() bool   `cfggo:"use_tls" default:"false" help:"Use TLS for encrypted tests"`
+	TLSCertFile func() string `cfggo:"tls_cert" default:"" help:"Path to TLS certificate file"`
+	TLSKeyFile  func() string `cfggo:"tls_key" default:"" help:"Path to TLS key file"`
 
-	JSONOutput bool `json:"json"`
-	Verbose    bool `json:"verbose"`
+	UseIPv6 func() bool `cfggo:"use_ipv6" default:"true" help:"Test IPv6 addresses when hostname is provided"`
+
+	APIKey func() string `cfggo:"api_key" default:"" help:"API key for authenticating API requests. Must be set to enable the API server."`
+
+	JSONOutput func() bool `cfggo:"json" default:"false" help:"Output results in JSON format"`
+	Verbose    func() bool `cfggo:"verbose" default:"false" help:"Verbose output"`
 }
 
 func parseHostPort(s string, defaultPort int) (string, int, error) {
@@ -82,11 +87,11 @@ func parseHostPort(s string, defaultPort int) (string, int, error) {
 
 // GetClientAddresses resolves the configured client target and returns the host and one address per available IP family.
 func (c *Config) GetClientAddresses() (string, netip.Addr, netip.Addr, error) {
-	return c.getAddresses(c.Client)
+	return c.getAddresses(c.Client())
 }
 
 func (c *Config) getAddresses(addr string) (string, netip.Addr, netip.Addr, error) {
-	host, _, err := parseHostPort(addr, c.ServerPort)
+	host, _, err := parseHostPort(addr, c.ServerPort())
 	if err != nil {
 		log.Printf("GetClientAddresses parseHostPort(%s): %v", addr, err)
 		return "", netip.Addr{}, netip.Addr{}, err
@@ -149,9 +154,9 @@ func (c *Config) getAddresses(addr string) (string, netip.Addr, netip.Addr, erro
 
 // GetClientPort returns the port in the client target, using the configured server port when the target omits it.
 func (c *Config) GetClientPort() (int, error) {
-	_, port, err := parseHostPort(c.Client, c.ServerPort)
+	_, port, err := parseHostPort(c.Client(), c.ServerPort())
 	if err != nil {
-		log.Printf("GetClientPort parseHostPort(%s): %v", c.Client, err)
+		log.Printf("GetClientPort parseHostPort(%s): %v", c.Client(), err)
 		return 0, err
 	}
 	return port, nil
@@ -159,9 +164,7 @@ func (c *Config) GetClientPort() (int, error) {
 
 // NewConfig loads and initializes measurement settings.
 func NewConfig() (*Config, error) {
-	c := &Config{}
-	if err := c.load(os.Args[1:]); err != nil {
-		return nil, err
-	}
-	return c, nil
+	cfg := &Config{}
+	cfg.Structure.Init(cfg, cfggo.WithFileConfig("netsplain.json"))
+	return cfg, nil
 }

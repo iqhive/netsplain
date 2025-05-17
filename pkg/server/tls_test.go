@@ -112,7 +112,7 @@ func TestTLSServer(t *testing.T) {
 	}
 }
 
-func TestQUICWithTLS(t *testing.T) {
+func TestQUICListenerInitialization(t *testing.T) {
 	server := NewServer("127.0.0.1", 0, true, false, "", "")
 	if err := server.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)

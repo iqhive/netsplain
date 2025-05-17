@@ -18,11 +18,12 @@ import (
 type API struct {
 	server *server.Server
 	client *client.Client
+	apiKey string
 }
 
 // NewAPI constructs the HTTP measurement interface.
-func NewAPI() *API {
-	return &API{}
+func NewAPI(apiKey string) *API {
+	return &API{apiKey: apiKey}
 }
 
 func (a *API) StartServer(ctx context.Context, address string, port int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
@@ -124,6 +125,11 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverPort int
 // HTTPHandler returns the handler for server control and measurement requests. It can be mounted on an existing HTTP server.
 func (a *API) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
 
 	mux.HandleFunc("/api/server/start", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -357,11 +363,46 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		a.authMiddleware(mux).ServeHTTP(w, r)
+	})
+}
+
+func (a *API) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiKey := r.Header.Get("X-API-Key")
+
+		if a.apiKey == "" {
+			http.Error(w, "API server configuration error: No API key configured", http.StatusInternalServerError)
+			log.Printf("API request rejected: No API key configured on server")
+			return
+		}
+
+		if apiKey == "" {
+			http.Error(w, "Unauthorized: Missing API key. Please provide your API key in the X-API-Key header", http.StatusUnauthorized)
+			return
+		}
+
+		if apiKey != a.apiKey {
+			http.Error(w, "Unauthorized: Invalid API key", http.StatusUnauthorized)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // StartHTTPServer serves the API on addr and blocks until the HTTP server stops or fails.
 func (a *API) StartHTTPServer(addr string) error {
+	if a.apiKey == "" {
+		return fmt.Errorf("API key not configured. Please set the 'api_key' configuration parameter to enable the API server")
+	}
+
 	server := &http.Server{
 		Addr:    addr,
 		Handler: a.HTTPHandler(),

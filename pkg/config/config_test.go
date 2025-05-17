@@ -8,10 +8,15 @@ import (
 )
 
 func makeConfig(client string, serverPort int) *Config {
-	if serverPort == 0 {
-		serverPort = 5201
+	return &Config{
+		Client: func() string { return client },
+		ServerPort: func() int {
+			if serverPort == 0 {
+				return 5201
+			}
+			return serverPort
+		},
 	}
-	return &Config{Client: client, ServerPort: serverPort}
 }
 
 // Save and restore lookupIP for mocking

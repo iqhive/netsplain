@@ -619,5 +619,6 @@ func isIPv6ConnectionError(err error) bool {
 	return strings.Contains(errorMsg, "network is unreachable") ||
 		strings.Contains(errorMsg, "no route to host") ||
 		strings.Contains(errorMsg, "cannot assign requested address") ||
-		strings.Contains(errorMsg, "address family not supported by protocol")
+		strings.Contains(errorMsg, "address family not supported by protocol") ||
+		strings.Contains(errorMsg, "no suitable IPv6 address found")
 }
