@@ -22,7 +22,9 @@ import (
 // Server owns measurement listeners and their session state.
 type Server struct {
 	address      string
-	port         int
+	tcpPort      int
+	udpPort      int
+	quicPort     int
 	tcpListener  net.Listener
 	udpConn      *net.UDPConn
 	quicListener *quic.Listener
@@ -35,10 +37,12 @@ type Server struct {
 }
 
 // NewServer constructs the configured measurement server.
-func NewServer(address string, port int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
+func NewServer(address string, tcpPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
 	return &Server{
 		address:     address,
-		port:        port,
+		tcpPort:     tcpPort,
+		udpPort:     udpPort,
+		quicPort:    quicPort,
 		verbose:     verbose,
 		useTLS:      useTLS,
 		tlsCertFile: tlsCertFile,
@@ -55,7 +59,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server already running")
 	}
 
-	tcpAddr := net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.port))
+	tcpAddr := net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.tcpPort))
 	var listener net.Listener
 	var err error
 
@@ -118,7 +122,7 @@ func (s *Server) Start() error {
 	var udpAddrStr string
 	switch {
 	case len(s.address) > 2 && s.address[0] == '[' && s.address[len(s.address)-1] == ']':
-		udpAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.port)
+		udpAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.udpPort)
 
 	default:
 		udpAddrStr = tcpAddr
@@ -148,7 +152,7 @@ func (s *Server) Start() error {
 	go s.handleTCPConnections()
 	go s.handleUDPPackets()
 
-	log.Printf("NetSplain server started on %s:%d", s.address, s.port)
+	log.Printf("NetSplain server started on %s:%d (TCP), %s:%d (UDP), %s:%d (QUIC)", s.address, s.tcpPort, s.address, s.udpPort, s.address, s.quicPort)
 	return nil
 }
 

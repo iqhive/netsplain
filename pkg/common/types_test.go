@@ -35,12 +35,14 @@ func TestTestResultJSON(t *testing.T) {
 
 func TestTestSummaryJSON(t *testing.T) {
 	ts := TestSummary{
-		ServerAddress: "127.0.0.1",
-		ServerPort:    5201,
-		ClientAddress: "127.0.0.2",
-		StartTime:     time.Now(),
-		EndTime:       time.Now().Add(1 * time.Second),
-		Results:       []TestResult{{Type: UDPTest, Size: LargeTest, MTU: 1400}},
+		ServerAddress:  "127.0.0.1",
+		ServerTCPPort:  5201,
+		ServerUDPPort:  5202,
+		ServerQUICPort: 5203,
+		ClientAddress:  "127.0.0.2",
+		StartTime:      time.Now(),
+		EndTime:        time.Now().Add(1 * time.Second),
+		Results:        []TestResult{{Type: UDPTest, Size: LargeTest, MTU: 1400}},
 	}
 	b, err := json.Marshal(ts)
 	if err != nil {

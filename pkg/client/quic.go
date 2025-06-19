@@ -2,11 +2,11 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/rand"
 	"net"
 	"strings"
 	"time"
@@ -75,13 +75,13 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 	var serverAddr string
 	switch {
 	case len(c.serverAddr) > 2 && c.serverAddr[0] == '[' && c.serverAddr[len(c.serverAddr)-1] == ']':
-		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint((c.serverPort + 1)))
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
 
 	case c.useIPv6 && c.serverAddr != "localhost" && c.serverAddr != "127.0.0.1":
-		serverAddr = fmt.Sprintf("[%s]:%d", c.serverAddr, (c.serverPort + 1))
+		serverAddr = fmt.Sprintf("[%s]:%d", c.serverAddr, c.serverQUICPort)
 
 	default:
-		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint((c.serverPort + 1)))
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
 	}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,

@@ -31,11 +31,15 @@ func TestGenerateTLSConfig(t *testing.T) {
 }
 
 func TestQUICWithTLS(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
-	defer s.Stop()
+	defer func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("Failed to stop server: %v", err)
+		}
+	}()
 
 	time.Sleep(100 * time.Millisecond)
 
@@ -53,7 +57,11 @@ func TestQUICWithTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to connect to QUIC server: %v", err)
 	}
-	defer conn.CloseWithError(0, "test complete")
+	defer func() {
+		if err := conn.CloseWithError(0, "test complete"); err != nil {
+			t.Logf("Error closing connection: %v", err)
+		}
+	}()
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -136,11 +144,15 @@ func TestQUICWithTLS(t *testing.T) {
 }
 
 func TestInvalidQUICTestType(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
-	defer s.Stop()
+	defer func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("Failed to stop server: %v", err)
+		}
+	}()
 
 	time.Sleep(100 * time.Millisecond)
 
@@ -158,7 +170,11 @@ func TestInvalidQUICTestType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to connect to QUIC server: %v", err)
 	}
-	defer conn.CloseWithError(0, "test complete")
+	defer func() {
+		if err := conn.CloseWithError(0, "test complete"); err != nil {
+			t.Logf("Error closing connection: %v", err)
+		}
+	}()
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {

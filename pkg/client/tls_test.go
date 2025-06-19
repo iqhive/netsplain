@@ -115,7 +115,9 @@ func startTLSServer(t *testing.T) (net.Listener, int) {
 				if err != nil {
 					return
 				}
-				c.Write([]byte("ACK"))
+				if _, err := c.Write([]byte("ACK")); err != nil {
+					return
+				}
 			}(conn)
 		}
 	}()

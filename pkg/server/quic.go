@@ -26,18 +26,14 @@ func (s *Server) handleQUICConnections() error {
 		return fmt.Errorf("failed to generate TLS config: %w", err)
 	}
 
-	quicPort := 0
-	if s.port > 0 {
-		quicPort = s.port + 1
-	}
 	var quicAddrStr string
 	switch {
 	case len(s.address) > 2 && s.address[0] == '[' && s.address[len(s.address)-1] == ']':
 		ipAddress := s.address[1 : len(s.address)-1]
-		quicAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, quicPort)
+		quicAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.quicPort)
 
 	default:
-		quicAddrStr = net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(quicPort))
+		quicAddrStr = net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.quicPort))
 	}
 
 	listener, err := quic.ListenAddr(quicAddrStr, tlsConfig, nil)

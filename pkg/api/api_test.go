@@ -7,12 +7,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
 func TestStartStopServer(t *testing.T) {
-	a := NewAPI("test_key")
-	err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
@@ -23,8 +28,12 @@ func TestStartStopServer(t *testing.T) {
 }
 
 func TestDoubleStartServer(t *testing.T) {
-	a := NewAPI("test_key")
-	err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
@@ -33,27 +42,39 @@ func TestDoubleStartServer(t *testing.T) {
 			t.Errorf("Failed to stop API server: %v", err)
 		}
 	}()
-	if err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", ""); err == nil {
+	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", ""); err == nil {
 		t.Error("Expected error on double start")
 	}
 }
 
 func TestStopServerWithoutStart(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	if err := a.StopServer(); err == nil {
 		t.Error("Expected error when stopping server that was never started")
 	}
 }
 
 func TestNewAPI(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	if a == nil {
 		t.Error("NewAPI() returned nil")
 	}
 }
 
 func TestHTTPHandler(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 	if handler == nil {
 		t.Error("HTTPHandler() returned nil")
@@ -61,10 +82,14 @@ func TestHTTPHandler(t *testing.T) {
 }
 
 func TestHTTPHandlerServerStart(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"address":"127.0.0.1","port":0,"verbose":false,"use_tls":false,"tls_cert_file":"","tls_key_file":""}`
+	reqBody := `{"address":"127.0.0.1","tcp_port":0,"udp_port":0,"quic_port":0,"verbose":false,"use_tls":false,"tls_cert_file":"","tls_key_file":""}`
 	req := httptest.NewRequest(http.MethodPost, "/api/server/start", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -75,14 +100,22 @@ func TestHTTPHandlerServerStart(t *testing.T) {
 		t.Errorf("Expected status code %d, got %d", http.StatusOK, w.Code)
 	}
 
-	a.StopServer()
+	if err := a.StopServer(); err != nil {
+		t.Errorf("Failed to stop server: %v", err)
+	}
 }
 
 func TestHTTPHandlerServerStop(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
+	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", ""); err != nil {
+		t.Fatalf("Failed to start server: %v", err)
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/server/stop", nil)
 	req.Header.Set("X-API-Key", "test_key")
@@ -96,7 +129,11 @@ func TestHTTPHandlerServerStop(t *testing.T) {
 }
 
 func TestHTTPHandlerMethodNotAllowed(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/server/start", nil)
@@ -111,12 +148,18 @@ func TestHTTPHandlerMethodNotAllowed(t *testing.T) {
 }
 
 func TestRunFullTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
 	summary, _ := a.RunFullTest(
 		context.Background(),
 		"127.0.0.1",
 		59999,
+		59998,
+		59997,
 		true,
 		true,
 		true,
@@ -135,7 +178,11 @@ func TestRunFullTest(t *testing.T) {
 }
 
 func TestAPIKeyAuthentication(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
@@ -174,22 +221,26 @@ func TestAPIKeyAuthentication(t *testing.T) {
 }
 
 func TestStartHTTPServerWithoutAPIKey(t *testing.T) {
-	a := NewAPI("")
+	a := NewAPI(nil)
 	err := a.StartHTTPServer("127.0.0.1:0")
 
 	if err == nil {
-		t.Error("StartHTTPServer should return error when API key is not set")
+		t.Error("StartHTTPServer should return error when auth manager is not set")
 	}
 
-	if err != nil && !strings.Contains(err.Error(), "API key not configured") {
-		t.Errorf("Error message should mention API key configuration, got: %v", err)
+	if err != nil && !strings.Contains(err.Error(), "authentication manager not configured") {
+		t.Errorf("Error message should mention authentication manager configuration, got: %v", err)
 	}
 }
 
 func TestRunTCPTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
-	_, err := a.RunTCPTest(
+	_, err = a.RunTCPTest(
 		context.Background(),
 		"127.0.0.1",
 		59999,
@@ -208,9 +259,13 @@ func TestRunTCPTest(t *testing.T) {
 }
 
 func TestRunUDPTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
-	_, err := a.RunUDPTest(
+	_, err = a.RunUDPTest(
 		context.Background(),
 		"127.0.0.1",
 		59999,
@@ -228,7 +283,11 @@ func TestRunUDPTest(t *testing.T) {
 }
 
 func TestDiscoverMTU(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
 	mtu, err := a.DiscoverMTU(
 		context.Background(),
@@ -249,10 +308,14 @@ func TestDiscoverMTU(t *testing.T) {
 }
 
 func TestHTTPHandlerRunTCPTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"server_addr":"127.0.0.1","server_port":59999,"size":1,"parallel":1,"duration":1,"buffer_size":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
+	reqBody := `{"server_addr":"127.0.0.1","server_tcp_port":59999,"size":1,"parallel":1,"duration":1,"buffer_size":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/tcp", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -265,10 +328,14 @@ func TestHTTPHandlerRunTCPTest(t *testing.T) {
 }
 
 func TestHTTPHandlerRunUDPTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"server_addr":"127.0.0.1","server_port":59999,"size":1,"duration":1,"bandwidth":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
+	reqBody := `{"server_addr":"127.0.0.1","server_udp_port":59999,"size":1,"duration":1,"bandwidth":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/udp", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -281,7 +348,11 @@ func TestHTTPHandlerRunUDPTest(t *testing.T) {
 }
 
 func TestHTTPHandlerDiscoverMTU(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	reqBody := `{"server_addr":"127.0.0.1","server_port":59999,"verbose":false,"use_tls":false,"use_ipv6":false}`
@@ -297,12 +368,18 @@ func TestHTTPHandlerDiscoverMTU(t *testing.T) {
 }
 
 func TestHTTPHandlerRunFullTest(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	reqBody := `{
 		"server_addr":"127.0.0.1",
-		"server_port":59999,
+		"server_tcp_port":59999,
+		"server_udp_port":59998,
+		"server_quic_port":59997,
 		"run_tcp":true,
 		"run_udp":true,
 		"run_mtu":true,
@@ -326,7 +403,11 @@ func TestHTTPHandlerRunFullTest(t *testing.T) {
 }
 
 func TestHTTPHandlerInvalidJSON(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	reqBody := `{invalid json}`
@@ -342,7 +423,11 @@ func TestHTTPHandlerInvalidJSON(t *testing.T) {
 }
 
 func TestHTTPHandlerUnknownEndpoint(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/unknown", nil)
@@ -357,9 +442,13 @@ func TestHTTPHandlerUnknownEndpoint(t *testing.T) {
 }
 
 func TestServerWithEmptyAPIKey(t *testing.T) {
-	a := NewAPI("")
+	authManager, err := auth.NewAuthManager("", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
-	err := a.StartServer(context.Background(), "127.0.0.1", 0, false, false, "", "")
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start server with empty API key: %v", err)
 	}
@@ -371,7 +460,11 @@ func TestServerWithEmptyAPIKey(t *testing.T) {
 }
 
 func TestAuthMiddleware(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 
 	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -408,7 +501,11 @@ func TestAuthMiddleware(t *testing.T) {
 		t.Errorf("Expected status code %d with missing key, got %d", http.StatusUnauthorized, w.Code)
 	}
 
-	a = NewAPI("")
+	emptyAuthManager, err := auth.NewAuthManager("", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create empty auth manager: %v", err)
+	}
+	a = NewAPI(emptyAuthManager)
 	handler = a.authMiddleware(testHandler)
 
 	req = httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -417,13 +514,17 @@ func TestAuthMiddleware(t *testing.T) {
 
 	handler.ServeHTTP(w, req)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Errorf("Expected status code %d with empty server API key, got %d", http.StatusInternalServerError, w.Code)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Expected status code %d with empty server API key, got %d", http.StatusUnauthorized, w.Code)
 	}
 }
 
 func TestHealthEndpoint(t *testing.T) {
-	a := NewAPI("test_key")
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)

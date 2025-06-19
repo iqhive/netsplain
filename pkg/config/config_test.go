@@ -10,9 +10,21 @@ import (
 func makeConfig(client string, serverPort int) *Config {
 	return &Config{
 		Client: func() string { return client },
-		ServerPort: func() int {
+		TCPPort: func() int {
 			if serverPort == 0 {
 				return 5201
+			}
+			return serverPort
+		},
+		UDPPort: func() int {
+			if serverPort == 0 {
+				return 5202
+			}
+			return serverPort
+		},
+		QUICPort: func() int {
+			if serverPort == 0 {
+				return 5203
 			}
 			return serverPort
 		},

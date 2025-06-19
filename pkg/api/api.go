@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
@@ -16,22 +18,22 @@ import (
 
 // API handles HTTP measurement requests.
 type API struct {
-	server *server.Server
-	client *client.Client
-	apiKey string
+	server      *server.Server
+	client      *client.Client
+	authManager *auth.AuthManager
 }
 
 // NewAPI constructs the HTTP measurement interface.
-func NewAPI(apiKey string) *API {
-	return &API{apiKey: apiKey}
+func NewAPI(authManager *auth.AuthManager) *API {
+	return &API{authManager: authManager}
 }
 
-func (a *API) StartServer(ctx context.Context, address string, port int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
+func (a *API) StartServer(ctx context.Context, address string, tcpPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
 	if a.server != nil {
 		return fmt.Errorf("server already running")
 	}
 
-	a.server = server.NewServer(address, port, verbose, useTLS, tlsCertFile, tlsKeyFile)
+	a.server = server.NewServer(address, tcpPort, udpPort, quicPort, verbose, useTLS, tlsCertFile, tlsKeyFile)
 	return a.server.Start()
 }
 
@@ -46,29 +48,31 @@ func (a *API) StopServer() error {
 	return err
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, verbose, useTLS, useIPv6)
 	return a.client.RunTCPTest(size, parallel, duration, bufferSize)
 }
 
-func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverPort int, size common.TestSize, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
+func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, verbose, useTLS, useIPv6)
 	return a.client.RunUDPTest(size, duration, bandwidth)
 }
 
 // DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
-func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
+func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, verbose, useTLS, useIPv6)
 	return a.client.DiscoverMTU()
 }
 
-func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
-	a.client = client.NewClient(serverAddr, serverPort, verbose, useTLS, useIPv6)
+func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
+	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, verbose, useTLS, useIPv6)
 
 	summary := &common.TestSummary{
-		ServerAddress: serverAddr,
-		ServerPort:    serverPort,
-		StartTime:     time.Now(),
+		ServerAddress:  serverAddr,
+		ServerTCPPort:  serverTCPPort,
+		ServerUDPPort:  serverUDPPort,
+		ServerQUICPort: serverQUICPort,
+		StartTime:      time.Now(),
 	}
 
 	if runTCP {
@@ -128,7 +132,9 @@ func (a *API) HTTPHandler() http.Handler {
 
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": "ok"}); err != nil {
+			log.Printf("Error encoding health response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/api/server/start", func(w http.ResponseWriter, r *http.Request) {
@@ -139,7 +145,9 @@ func (a *API) HTTPHandler() http.Handler {
 
 		var params struct {
 			Address     string `json:"address"`
-			Port        int    `json:"port"`
+			TCPPort     int    `json:"tcp_port"`
+			UDPPort     int    `json:"udp_port"`
+			QUICPort    int    `json:"quic_port"`
 			Verbose     bool   `json:"verbose"`
 			UseTLS      bool   `json:"use_tls"`
 			TLSCertFile string `json:"tls_cert_file"`
@@ -151,7 +159,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		if err := a.StartServer(r.Context(), params.Address, params.Port, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
+		if err := a.StartServer(r.Context(), params.Address, params.TCPPort, params.UDPPort, params.QUICPort, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -186,15 +194,17 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr string          `json:"server_addr"`
-			ServerPort int             `json:"server_port"`
-			Size       common.TestSize `json:"size"`
-			Parallel   int             `json:"parallel"`
-			Duration   int             `json:"duration"`
-			BufferSize int             `json:"buffer_size"`
-			Verbose    bool            `json:"verbose"`
-			UseTLS     bool            `json:"use_tls"`
-			UseIPv6    bool            `json:"use_ipv6"`
+			ServerAddr     string          `json:"server_addr"`
+			ServerTCPPort  int             `json:"server_tcp_port"`
+			ServerUDPPort  int             `json:"server_udp_port"`
+			ServerQUICPort int             `json:"server_quic_port"`
+			Size           common.TestSize `json:"size"`
+			Parallel       int             `json:"parallel"`
+			Duration       int             `json:"duration"`
+			BufferSize     int             `json:"buffer_size"`
+			Verbose        bool            `json:"verbose"`
+			UseTLS         bool            `json:"use_tls"`
+			UseIPv6        bool            `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -205,7 +215,7 @@ func (a *API) HTTPHandler() http.Handler {
 		result, err := a.RunTCPTest(
 			r.Context(),
 			params.ServerAddr,
-			params.ServerPort,
+			params.ServerTCPPort,
 			params.Size,
 			params.Parallel,
 			params.Duration,
@@ -233,14 +243,16 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr string          `json:"server_addr"`
-			ServerPort int             `json:"server_port"`
-			Size       common.TestSize `json:"size"`
-			Duration   int             `json:"duration"`
-			Bandwidth  int             `json:"bandwidth"`
-			Verbose    bool            `json:"verbose"`
-			UseTLS     bool            `json:"use_tls"`
-			UseIPv6    bool            `json:"use_ipv6"`
+			ServerAddr     string          `json:"server_addr"`
+			ServerTCPPort  int             `json:"server_tcp_port"`
+			ServerUDPPort  int             `json:"server_udp_port"`
+			ServerQUICPort int             `json:"server_quic_port"`
+			Size           common.TestSize `json:"size"`
+			Duration       int             `json:"duration"`
+			Bandwidth      int             `json:"bandwidth"`
+			Verbose        bool            `json:"verbose"`
+			UseTLS         bool            `json:"use_tls"`
+			UseIPv6        bool            `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -251,7 +263,7 @@ func (a *API) HTTPHandler() http.Handler {
 		result, err := a.RunUDPTest(
 			r.Context(),
 			params.ServerAddr,
-			params.ServerPort,
+			params.ServerUDPPort,
 			params.Size,
 			params.Duration,
 			params.Bandwidth,
@@ -317,18 +329,20 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr    string `json:"server_addr"`
-			ServerPort    int    `json:"server_port"`
-			RunTCP        bool   `json:"run_tcp"`
-			RunUDP        bool   `json:"run_udp"`
-			RunMTU        bool   `json:"run_mtu"`
-			Parallel      int    `json:"parallel"`
-			Duration      int    `json:"duration"`
-			TCPBufferSize int    `json:"tcp_buffer_size"`
-			UDPBandwidth  int    `json:"udp_bandwidth"`
-			Verbose       bool   `json:"verbose"`
-			UseTLS        bool   `json:"use_tls"`
-			UseIPv6       bool   `json:"use_ipv6"`
+			ServerAddr     string `json:"server_addr"`
+			ServerTCPPort  int    `json:"server_tcp_port"`
+			ServerUDPPort  int    `json:"server_udp_port"`
+			ServerQUICPort int    `json:"server_quic_port"`
+			RunTCP         bool   `json:"run_tcp"`
+			RunUDP         bool   `json:"run_udp"`
+			RunMTU         bool   `json:"run_mtu"`
+			Parallel       int    `json:"parallel"`
+			Duration       int    `json:"duration"`
+			TCPBufferSize  int    `json:"tcp_buffer_size"`
+			UDPBandwidth   int    `json:"udp_bandwidth"`
+			Verbose        bool   `json:"verbose"`
+			UseTLS         bool   `json:"use_tls"`
+			UseIPv6        bool   `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -339,7 +353,9 @@ func (a *API) HTTPHandler() http.Handler {
 		summary, err := a.RunFullTest(
 			r.Context(),
 			params.ServerAddr,
-			params.ServerPort,
+			params.ServerTCPPort,
+			params.ServerUDPPort,
+			params.ServerQUICPort,
 			params.RunTCP,
 			params.RunUDP,
 			params.RunMTU,
@@ -363,6 +379,14 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 	})
 
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("/api/admin/keys", a.handleKeyManagement)
+	adminMux.HandleFunc("/api/admin/keys/generate", a.handleGenerateKey)
+	adminMux.HandleFunc("/api/admin/keys/revoke", a.handleRevokeKey)
+	adminMux.HandleFunc("/api/admin/audit", a.handleAuditLog)
+
+	mux.Handle("/api/admin/", a.adminMiddleware(adminMux))
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/health" {
 			mux.ServeHTTP(w, r)
@@ -375,32 +399,92 @@ func (a *API) HTTPHandler() http.Handler {
 
 func (a *API) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apiKey := r.Header.Get("X-API-Key")
+		startTime := time.Now()
+		clientIP := auth.GetClientIP(r)
 
-		if a.apiKey == "" {
-			http.Error(w, "API server configuration error: No API key configured", http.StatusInternalServerError)
-			log.Printf("API request rejected: No API key configured on server")
+		if !a.authManager.CheckRateLimit(clientIP) {
+			a.logAuditEvent(r, http.StatusTooManyRequests, time.Since(startTime), "", "", "Rate limit exceeded")
+			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}
 
+		apiKey := r.Header.Get("X-API-Key")
 		if apiKey == "" {
+			a.logAuditEvent(r, http.StatusUnauthorized, time.Since(startTime), "", "", "Missing API key")
 			http.Error(w, "Unauthorized: Missing API key. Please provide your API key in the X-API-Key header", http.StatusUnauthorized)
 			return
 		}
 
-		if apiKey != a.apiKey {
+		keyInfo, valid := a.authManager.ValidateKey(apiKey)
+		if !valid {
+			a.logAuditEvent(r, http.StatusUnauthorized, time.Since(startTime), apiKey, "", "Invalid API key")
 			http.Error(w, "Unauthorized: Invalid API key", http.StatusUnauthorized)
 			return
 		}
+
+		type contextKey string
+		const (
+			apiKeyContextKey    contextKey = "api_key"
+			startTimeContextKey contextKey = "start_time"
+		)
+		r = r.WithContext(context.WithValue(r.Context(), apiKeyContextKey, keyInfo))
+		r = r.WithContext(context.WithValue(r.Context(), startTimeContextKey, startTime))
 
 		next.ServeHTTP(w, r)
 	})
 }
 
+func (a *API) adminMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		type contextKey string
+		const (
+			apiKeyContextKey    contextKey = "api_key"
+			startTimeContextKey contextKey = "start_time"
+		)
+		keyInfo, ok := r.Context().Value(apiKeyContextKey).(*auth.APIKey)
+		if !ok || keyInfo.Role != auth.RoleAdmin {
+			startTime := r.Context().Value(startTimeContextKey).(time.Time)
+			a.logAuditEvent(r, http.StatusForbidden, time.Since(startTime), keyInfo.Key, string(keyInfo.Role), "Admin access required")
+			http.Error(w, "Admin access required", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *API) logAuditEvent(r *http.Request, statusCode int, duration time.Duration, apiKey string, role string, errorMsg string) {
+	keyPrefix := ""
+	switch {
+	case len(apiKey) > 8:
+		keyPrefix = apiKey[:8] + "..."
+
+	case apiKey != "":
+		keyPrefix = apiKey + "..."
+	}
+
+	event := auth.AuditEvent{
+		Timestamp:  time.Now(),
+		ClientIP:   auth.GetClientIP(r),
+		APIKey:     keyPrefix,
+		Role:       role,
+		Method:     r.Method,
+		Path:       r.URL.Path,
+		StatusCode: statusCode,
+		UserAgent:  r.Header.Get("User-Agent"),
+		Duration:   duration.String(),
+	}
+
+	if errorMsg != "" {
+		event.Error = errorMsg
+	}
+
+	a.authManager.LogAudit(event)
+}
+
 // StartHTTPServer serves the API on addr and blocks until the HTTP server stops or fails.
 func (a *API) StartHTTPServer(addr string) error {
-	if a.apiKey == "" {
-		return fmt.Errorf("API key not configured. Please set the 'api_key' configuration parameter to enable the API server")
+	if a.authManager == nil {
+		return fmt.Errorf("authentication manager not configured. Please set API authentication parameters to enable the API server")
 	}
 
 	server := &http.Server{
@@ -409,4 +493,106 @@ func (a *API) StartHTTPServer(addr string) error {
 	}
 
 	return server.ListenAndServe()
+}
+
+func (a *API) handleKeyManagement(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		keys := a.authManager.ListKeys()
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]interface{}{
+			"keys": keys,
+		}); err != nil {
+			log.Printf("Error encoding key list response: %v", err)
+		}
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *API) handleGenerateKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Role        string `json:"role"`
+		Description string `json:"description"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	var role auth.Role
+	switch strings.ToLower(req.Role) {
+	case "user":
+		role = auth.RoleUser
+	case "admin":
+		role = auth.RoleAdmin
+	default:
+		http.Error(w, "Invalid role. Must be 'user' or 'admin'", http.StatusBadRequest)
+		return
+	}
+
+	key, err := a.authManager.GenerateAPIKey(role, req.Description)
+	if err != nil {
+		http.Error(w, "Failed to generate API key", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+		"api_key":     key,
+		"role":        req.Role,
+		"description": req.Description,
+	}); err != nil {
+		log.Printf("Error encoding generate key response: %v", err)
+	}
+}
+
+func (a *API) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		APIKey string `json:"api_key"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	revoked := a.authManager.RevokeKey(req.APIKey)
+	if !revoked {
+		http.Error(w, "API key not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+		"message": "API key revoked successfully",
+	}); err != nil {
+		log.Printf("Error encoding revoke key response: %v", err)
+	}
+}
+
+func (a *API) handleAuditLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+		"message": "Audit log endpoint - implementation depends on log storage format",
+		"note":    "Audit events are logged to the configured audit log file",
+	}); err != nil {
+		log.Printf("Error encoding audit log response: %v", err)
+	}
 }

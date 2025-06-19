@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/api"
+	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
@@ -61,13 +62,13 @@ func printBanner() {
 }
 
 func runServer(cfg *config.Config) {
-	fmt.Printf("Starting NetSplain server on %s:%d\n", cfg.ServerAddress(), cfg.ServerPort())
+	fmt.Printf("Starting NetSplain server on %s:%d/%d/%d\n", cfg.ServerAddress(), cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort())
 
 	if cfg.UseTLS() {
 		fmt.Println("TLS encryption enabled")
 	}
 
-	s := server.NewServer(cfg.ServerAddress(), cfg.ServerPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
+	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
 	if err := s.Start(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
@@ -75,12 +76,16 @@ func runServer(cfg *config.Config) {
 	var apiServer *api.API
 	switch {
 	case cfg.APIKey() != "":
-		apiAddr := fmt.Sprintf("%s:%d", cfg.ServerAddress(), cfg.ServerPort()+1)
-		fmt.Printf("Starting API server on %s\n", apiAddr)
+		fmt.Printf("Starting API server on %s\n", cfg.APIAddress())
 
-		apiServer = api.NewAPI(cfg.APIKey())
+		authManager, err := auth.NewAuthManager(cfg.APIKey(), cfg.APIAdminKey(), cfg.APIRateLimit(), cfg.APIAuditLog())
+		if err != nil {
+			log.Fatalf("Failed to create authentication manager: %v", err)
+		}
+
+		apiServer = api.NewAPI(authManager)
 		go func() {
-			if err := apiServer.StartHTTPServer(apiAddr); err != nil {
+			if err := apiServer.StartHTTPServer(cfg.APIAddress()); err != nil {
 				log.Printf("API server error: %v", err)
 			}
 		}()
@@ -114,21 +119,16 @@ func runClient(cfg *config.Config) {
 		fmt.Printf("Error: --client must be in the form <server:port> and a valid IP, got '%s'\n", cfg.Client())
 		os.Exit(1)
 	}
-	port, err := cfg.GetClientPort()
-	if err != nil {
-		fmt.Printf("Error: invalid port in --client: %v\n", err)
-		os.Exit(1)
-	}
 
 	switch {
 	case ipv4.IsValid() && ipv6.IsValid():
-		fmt.Printf("NetSplain client connecting to %s (port %d), IPv4 (%s) and IPv6 (%s)\n", host, port, ipv4.String(), ipv6.String())
+		fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv4 (%s) and IPv6 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String(), ipv6.String())
 
 	case ipv4.IsValid():
-		fmt.Printf("NetSplain client connecting to %s (port %d), IPv4 (%s)\n", host, port, ipv4.String())
+		fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv4 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String())
 
 	case ipv6.IsValid():
-		fmt.Printf("NetSplain client connecting to %s (port %d), IPv6 (%s)\n", host, port, ipv6.String())
+		fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv6 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv6.String())
 
 	default:
 		log.Fatalf("NetSplain client mode requires valid hostname or IP")
@@ -144,7 +144,9 @@ func runClient(cfg *config.Config) {
 
 	var summary common.TestSummary
 	summary.ServerAddress = host
-	summary.ServerPort = port
+	summary.ServerTCPPort = cfg.TCPPort()
+	summary.ServerUDPPort = cfg.UDPPort()
+	summary.ServerQUICPort = cfg.QUICPort()
 	summary.StartTime = time.Now()
 
 	addresses := []struct {
@@ -166,7 +168,7 @@ func runClient(cfg *config.Config) {
 			continue
 		}
 		fmt.Printf("\n--- Testing %s address: %s ---\n", a.label, a.addr)
-		c := client.NewClient(a.addr, port, cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6())
+		c := client.NewClient(a.addr, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6())
 
 		if cfg.TCPTest() {
 			fmt.Println("\nRunning TCP tests...")

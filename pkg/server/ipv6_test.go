@@ -12,12 +12,16 @@ func TestServerIPv6Support(t *testing.T) {
 	}
 	conn.Close()
 
-	server := NewServer("[::1]", 0, true, false, "", "")
+	server := NewServer("[::1]", 0, 0, 0, false, false, "", "")
 	err = server.Start()
 	if err != nil {
 		t.Fatalf("Failed to start server on IPv6 address: %v", err)
 	}
-	defer server.Stop()
+	defer func() {
+		if err := server.Stop(); err != nil {
+			t.Errorf("Failed to stop server: %v", err)
+		}
+	}()
 
 	addr := server.tcpListener.Addr().String()
 	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)

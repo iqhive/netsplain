@@ -21,7 +21,9 @@ type Config struct {
 
 	ServerMode    func() bool   `cfggo:"server" default:"false" help:"Run in server mode"`
 	ServerAddress func() string `cfggo:"server_address" default:"0.0.0.0" help:"Server address to bind to"`
-	ServerPort    func() int    `cfggo:"server_port" default:"5201" help:"Server port to listen on"`
+	TCPPort       func() int    `cfggo:"tcp_port" default:"5201" help:"Client/Server port for TCP tests"`
+	UDPPort       func() int    `cfggo:"udp_port" default:"5202" help:"Client/Server port for UDP tests"`
+	QUICPort      func() int    `cfggo:"quic_port" default:"5203" help:"Client/Server port for QUIC tests"`
 
 	Client   func() string `cfggo:"client" default:"" help:"Run in client mode and connect to specified server address and port (e.g. --client 192.168.1.10:5201)"`
 	Duration func() int    `cfggo:"duration" default:"10" help:"Test duration in seconds"`
@@ -46,7 +48,11 @@ type Config struct {
 
 	UseIPv6 func() bool `cfggo:"use_ipv6" default:"true" help:"Test IPv6 addresses when hostname is provided"`
 
-	APIKey func() string `cfggo:"api_key" default:"" help:"API key for authenticating API requests. Must be set to enable the API server."`
+	APIAddress   func() string `cfggo:"api_address" default:"0.0.0.0:5200" help:"API address to bind to"`
+	APIKey       func() string `cfggo:"api_key" default:"" help:"API key for authenticating API requests. Must be set to enable the API server."`
+	APIRateLimit func() int    `cfggo:"api_rate_limit" default:"100" help:"API requests per minute per client"`
+	APIAuditLog  func() string `cfggo:"api_audit_log" default:"" help:"Path to API audit log file"`
+	APIAdminKey  func() string `cfggo:"api_admin_key" default:"" help:"Admin API key with elevated privileges"`
 
 	JSONOutput func() bool `cfggo:"json" default:"false" help:"Output results in JSON format"`
 	Verbose    func() bool `cfggo:"verbose" default:"false" help:"Verbose output"`
@@ -90,13 +96,14 @@ func (c *Config) GetClientAddresses() (string, netip.Addr, netip.Addr, error) {
 	return c.getAddresses(c.Client())
 }
 
-func (c *Config) getAddresses(addr string) (string, netip.Addr, netip.Addr, error) {
-	host, _, err := parseHostPort(addr, c.ServerPort())
+func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, error) {
+	host, _, err := parseHostPort(address, c.TCPPort())
 	if err != nil {
-		log.Printf("GetClientAddresses parseHostPort(%s): %v", addr, err)
+		log.Printf("GetClientAddresses parseHostPort(%s): %v", address, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
-	ip, err := netip.ParseAddr(host)
+	log.Printf("host: %s", host)
+	ip, err := netip.ParseAddr(address)
 	if err == nil {
 		if ip.Is4() {
 			return host, ip, netip.Addr{}, nil
@@ -113,6 +120,7 @@ func (c *Config) getAddresses(addr string) (string, netip.Addr, netip.Addr, erro
 
 	ips, err := lookupIP(host)
 	if err != nil {
+		log.Printf("GetClientAddresses lookupIP(%s): %v", host, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
 	if len(ips) == 0 {
@@ -154,7 +162,7 @@ func (c *Config) getAddresses(addr string) (string, netip.Addr, netip.Addr, erro
 
 // GetClientPort returns the port in the client target, using the configured server port when the target omits it.
 func (c *Config) GetClientPort() (int, error) {
-	_, port, err := parseHostPort(c.Client(), c.ServerPort())
+	_, port, err := parseHostPort(c.Client(), c.TCPPort())
 	if err != nil {
 		log.Printf("GetClientPort parseHostPort(%s): %v", c.Client(), err)
 		return 0, err
@@ -165,6 +173,6 @@ func (c *Config) GetClientPort() (int, error) {
 // NewConfig loads and initializes measurement settings.
 func NewConfig() (*Config, error) {
 	cfg := &Config{}
-	cfg.Structure.Init(cfg, cfggo.WithFileConfig("netsplain.json"))
+	cfg.Init(cfg, cfggo.WithFileConfig("netsplain.json"))
 	return cfg, nil
 }

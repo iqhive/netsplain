@@ -86,7 +86,7 @@ func TestTLSServer(t *testing.T) {
 	defer os.Remove(certFile)
 	defer os.Remove(keyFile)
 
-	server := NewServer("127.0.0.1", 0, true, true, certFile, keyFile)
+	server := NewServer("127.0.0.1", 0, 0, 0, true, true, certFile, keyFile)
 	if err := server.Start(); err != nil {
 		t.Fatalf("Failed to start TLS server: %v", err)
 	}
@@ -113,11 +113,15 @@ func TestTLSServer(t *testing.T) {
 }
 
 func TestQUICListenerInitialization(t *testing.T) {
-	server := NewServer("127.0.0.1", 0, true, false, "", "")
+	server := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err := server.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
-	defer server.Stop()
+	defer func() {
+		if err := server.Stop(); err != nil {
+			t.Errorf("Failed to stop server: %v", err)
+		}
+	}()
 
 	if server.quicListener == nil {
 		t.Fatal("QUIC listener not initialized")

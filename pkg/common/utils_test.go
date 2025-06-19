@@ -126,11 +126,13 @@ func TestExportResultsToFile(t *testing.T) {
 	filename := filepath.Join(tmpDir, "test-results.json")
 
 	summary := TestSummary{
-		ServerAddress: "127.0.0.1",
-		ServerPort:    5201,
-		ClientAddress: "192.168.1.10",
-		StartTime:     time.Now().Add(-1 * time.Minute),
-		EndTime:       time.Now(),
+		ServerAddress:  "127.0.0.1",
+		ServerTCPPort:  5201,
+		ServerUDPPort:  5202,
+		ServerQUICPort: 5203,
+		ClientAddress:  "192.168.1.10",
+		StartTime:      time.Now().Add(-1 * time.Minute),
+		EndTime:        time.Now(),
 		Results: []TestResult{
 			{Type: TCPTest, Size: SmallTest, Parallel: 1, Duration: 5.0, BytesSent: 1024000},
 		},
@@ -152,7 +154,9 @@ func TestExportResultsToFile(t *testing.T) {
 	}
 
 	if readSummary.ServerAddress != summary.ServerAddress ||
-		readSummary.ServerPort != summary.ServerPort ||
+		readSummary.ServerTCPPort != summary.ServerTCPPort ||
+		readSummary.ServerUDPPort != summary.ServerUDPPort ||
+		readSummary.ServerQUICPort != summary.ServerQUICPort ||
 		len(readSummary.Results) != len(summary.Results) {
 		t.Errorf("Exported data doesn't match the original summary")
 	}

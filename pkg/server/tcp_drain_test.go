@@ -13,7 +13,7 @@ import (
 )
 
 func TestTCPDrainsFinalPayload(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
@@ -55,13 +55,13 @@ func TestTCPDrainsFinalPayload(t *testing.T) {
 }
 
 func TestParallelTCPAggregate(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
 	defer s.Stop()
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
-	c := client.NewClient("127.0.0.1", port, false, false, true)
+	c := client.NewClient("127.0.0.1", port, 0, 0, false, false, true)
 	result, err := c.RunTCPTest(common.LargeTest, 2, 1, 128)
 	if err != nil {
 		t.Fatalf("measure TCP throughput: %v", err)

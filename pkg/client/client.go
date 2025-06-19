@@ -19,21 +19,25 @@ import (
 
 // Client holds the configuration and state for measurement requests.
 type Client struct {
-	serverAddr string
-	serverPort int
-	verbose    bool
-	useTLS     bool
-	useIPv6    bool
+	serverAddr     string
+	serverTCPPort  int
+	serverUDPPort  int
+	serverQUICPort int
+	verbose        bool
+	useTLS         bool
+	useIPv6        bool
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
-func NewClient(serverAddr string, serverPort int, verbose bool, useTLS bool, useIPv6 bool) *Client {
+func NewClient(serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, verbose bool, useTLS bool, useIPv6 bool) *Client {
 	return &Client{
-		serverAddr: serverAddr,
-		serverPort: serverPort,
-		verbose:    verbose,
-		useTLS:     useTLS,
-		useIPv6:    useIPv6,
+		serverAddr:     serverAddr,
+		serverTCPPort:  serverTCPPort,
+		serverUDPPort:  serverUDPPort,
+		serverQUICPort: serverQUICPort,
+		verbose:        verbose,
+		useTLS:         useTLS,
+		useIPv6:        useIPv6,
 	}
 }
 
@@ -203,7 +207,7 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 }
 
 func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte) (*common.TestResult, error) {
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
 	var conn net.Conn
 	var err error
 
@@ -364,7 +368,7 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 		return nil, fmt.Errorf("invalid test size: %s", size)
 	}
 
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
 
 	var network string
 	ip := net.ParseIP(c.serverAddr)
@@ -552,7 +556,7 @@ func (c *Client) discoverMTUSingleAddress() (int, error) {
 }
 
 func (c *Client) testMTU(mtuSize int) (bool, error) {
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverPort))
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
 
 	var network string
 	ip := net.ParseIP(c.serverAddr)

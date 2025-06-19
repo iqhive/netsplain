@@ -67,10 +67,12 @@ type TestResult struct {
 
 // TestSummary collects the results of a measurement run.
 type TestSummary struct {
-	ServerAddress string       `json:"server_address"`
-	ServerPort    int          `json:"server_port"`
-	ClientAddress string       `json:"client_address"`
-	StartTime     time.Time    `json:"start_time"`
-	EndTime       time.Time    `json:"end_time"`
-	Results       []TestResult `json:"results"`
+	ServerAddress  string       `json:"server_address"`
+	ServerTCPPort  int          `json:"server_tcp_port"`
+	ServerUDPPort  int          `json:"server_udp_port"`
+	ServerQUICPort int          `json:"server_quic_port"`
+	ClientAddress  string       `json:"client_address"`
+	StartTime      time.Time    `json:"start_time"`
+	EndTime        time.Time    `json:"end_time"`
+	Results        []TestResult `json:"results"`
 }

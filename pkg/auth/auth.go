@@ -1,0 +1,286 @@
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+)
+
+type Role string
+
+const (
+	RoleUser  Role = "user"
+	RoleAdmin Role = "admin"
+)
+
+type APIKey struct {
+	Key         string
+	Role        Role
+	Description string
+	CreatedAt   time.Time
+	LastUsed    time.Time
+	UsageCount  int64
+}
+
+type RateLimiter struct {
+	requests map[string][]time.Time
+	mu       sync.RWMutex
+	limit    int
+	window   time.Duration
+}
+
+type AuditLogger struct {
+	file   *os.File
+	mu     sync.Mutex
+	enable bool
+}
+
+type AuthManager struct {
+	keys        map[string]*APIKey
+	rateLimiter *RateLimiter
+	auditLogger *AuditLogger
+	mu          sync.RWMutex
+}
+
+type AuditEvent struct {
+	Timestamp  time.Time `json:"timestamp"`
+	ClientIP   string    `json:"client_ip"`
+	APIKey     string    `json:"api_key_prefix"`
+	Role       string    `json:"role"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	StatusCode int       `json:"status_code"`
+	UserAgent  string    `json:"user_agent"`
+	Duration   string    `json:"duration"`
+	Error      string    `json:"error,omitempty"`
+}
+
+func NewRateLimiter(requestsPerMinute int) *RateLimiter {
+	return &RateLimiter{
+		requests: make(map[string][]time.Time),
+		limit:    requestsPerMinute,
+		window:   time.Minute,
+	}
+}
+
+func (rl *RateLimiter) Allow(clientIP string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+
+	requests := rl.requests[clientIP]
+	validRequests := make([]time.Time, 0, len(requests))
+
+	for _, reqTime := range requests {
+		if reqTime.After(cutoff) {
+			validRequests = append(validRequests, reqTime)
+		}
+	}
+
+	if len(validRequests) >= rl.limit {
+		rl.requests[clientIP] = validRequests
+		return false
+	}
+
+	validRequests = append(validRequests, now)
+	rl.requests[clientIP] = validRequests
+	return true
+}
+
+// NewAuditLogger opens the audit log for appending. An empty path disables logging.
+func NewAuditLogger(logPath string) (*AuditLogger, error) {
+	if logPath == "" {
+		return &AuditLogger{enable: false}, nil
+	}
+
+	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open audit log file: %w", err)
+	}
+
+	return &AuditLogger{
+		file:   file,
+		enable: true,
+	}, nil
+}
+
+// Log appends one request event when audit logging is enabled.
+func (al *AuditLogger) Log(event AuditEvent) {
+	if !al.enable {
+		return
+	}
+
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	logLine := fmt.Sprintf("%s [%s] %s %s %s %d %s %s\n",
+		event.Timestamp.Format(time.RFC3339),
+		event.Role,
+		event.ClientIP,
+		event.Method,
+		event.Path,
+		event.StatusCode,
+		event.Duration,
+		event.APIKey,
+	)
+
+	if event.Error != "" {
+		logLine = fmt.Sprintf("%s ERROR: %s\n", logLine[:len(logLine)-1], event.Error)
+	}
+
+	if _, err := al.file.WriteString(logLine); err != nil {
+		log.Printf("Failed to write audit log: %v", err)
+	}
+}
+
+// Close releases the audit log file when logging is enabled.
+func (al *AuditLogger) Close() error {
+	if !al.enable || al.file == nil {
+		return nil
+	}
+	return al.file.Close()
+}
+
+// NewAuthManager sets up the user and admin credentials, per-client rate limiting and audit logging.
+func NewAuthManager(userKey, adminKey string, rateLimit int, auditLogPath string) (*AuthManager, error) {
+	auditLogger, err := NewAuditLogger(auditLogPath)
+	if err != nil {
+		return nil, err
+	}
+
+	am := &AuthManager{
+		keys:        make(map[string]*APIKey),
+		rateLimiter: NewRateLimiter(rateLimit),
+		auditLogger: auditLogger,
+	}
+
+	if userKey != "" {
+		am.keys[userKey] = &APIKey{
+			Key:         userKey,
+			Role:        RoleUser,
+			Description: "Default user API key",
+			CreatedAt:   time.Now(),
+		}
+	}
+
+	if adminKey != "" {
+		am.keys[adminKey] = &APIKey{
+			Key:         adminKey,
+			Role:        RoleAdmin,
+			Description: "Default admin API key",
+			CreatedAt:   time.Now(),
+		}
+	}
+
+	return am, nil
+}
+
+// ValidateKey looks up a key and records its use when the lookup succeeds.
+func (am *AuthManager) ValidateKey(key string) (*APIKey, bool) {
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+
+	apiKey, exists := am.keys[key]
+	if !exists {
+		return nil, false
+	}
+
+	am.mu.RUnlock()
+	am.mu.Lock()
+	apiKey.LastUsed = time.Now()
+	apiKey.UsageCount++
+	am.mu.Unlock()
+	am.mu.RLock()
+
+	return apiKey, true
+}
+
+// GenerateAPIKey creates a random key, associates it with the given role and returns the credential.
+func (am *AuthManager) GenerateAPIKey(role Role, description string) (string, error) {
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+
+	key := hex.EncodeToString(bytes)
+
+	am.mu.Lock()
+	defer am.mu.Unlock()
+
+	am.keys[key] = &APIKey{
+		Key:         key,
+		Role:        role,
+		Description: description,
+		CreatedAt:   time.Now(),
+	}
+
+	return key, nil
+}
+
+// RevokeKey removes a registered key and reports whether it existed.
+func (am *AuthManager) RevokeKey(key string) bool {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+
+	if _, exists := am.keys[key]; exists {
+		delete(am.keys, key)
+		return true
+	}
+	return false
+}
+
+// ListKeys returns copies of the registered key records with the credentials masked.
+func (am *AuthManager) ListKeys() []*APIKey {
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+
+	keys := make([]*APIKey, 0, len(am.keys))
+	for _, key := range am.keys {
+		keyCopy := *key
+		keyCopy.Key = key.Key[:8] + "..."
+		keys = append(keys, &keyCopy)
+	}
+	return keys
+}
+
+// CheckRateLimit reports whether the rate limiter admits a request from clientIP.
+func (am *AuthManager) CheckRateLimit(clientIP string) bool {
+	return am.rateLimiter.Allow(clientIP)
+}
+
+// LogAudit records a request using the configured audit logger.
+func (am *AuthManager) LogAudit(event AuditEvent) {
+	am.auditLogger.Log(event)
+}
+
+// Close releases the audit log file when logging is enabled.
+func (am *AuthManager) Close() error {
+	return am.auditLogger.Close()
+}
+
+func GetClientIP(r *http.Request) string {
+	forwarded := r.Header.Get("X-Forwarded-For")
+	if forwarded != "" {
+		return forwarded
+	}
+
+	realIP := r.Header.Get("X-Real-IP")
+	if realIP != "" {
+		return realIP
+	}
+
+	return r.RemoteAddr
+}
+
+// SecureCompare compares equal-length credentials in constant time.
+func SecureCompare(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
