@@ -8,8 +8,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net"
+	"net/http"
+	"net/http/httptrace"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,18 +29,22 @@ type Client struct {
 	serverTCPPort  int
 	serverUDPPort  int
 	serverQUICPort int
+	serverDNSPort  int
+	dnsServer      string
 	verbose        bool
 	useTLS         bool
 	useIPv6        bool
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
-func NewClient(serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, verbose bool, useTLS bool, useIPv6 bool) *Client {
+func NewClient(serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, dnsServer string, verbose bool, useTLS bool, useIPv6 bool) *Client {
 	return &Client{
 		serverAddr:     serverAddr,
 		serverTCPPort:  serverTCPPort,
 		serverUDPPort:  serverUDPPort,
 		serverQUICPort: serverQUICPort,
+		serverDNSPort:  serverDNSPort,
+		dnsServer:      dnsServer,
 		verbose:        verbose,
 		useTLS:         useTLS,
 		useIPv6:        useIPv6,
@@ -74,7 +84,7 @@ func (c *Client) resolveAddresses(host string) ([]string, error) {
 }
 
 // RunTCPTest measures TCP transfer performance for the requested test settings.
-func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bufferSize int) (*common.TestResult, error) {
+func (c *Client) RunTCPTest(params common.TCPTestParams) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -86,7 +96,7 @@ func (c *Client) RunTCPTest(size common.TestSize, parallel int, duration int, bu
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runTCPTestSingleAddress(size, parallel, duration, bufferSize)
+		result, err := c.runTCPTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize)
 
 		c.serverAddr = originalAddr
 
@@ -312,7 +322,7 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 }
 
 // RunUDPTest measures UDP transfer and packet-delivery performance.
-func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (*common.TestResult, error) {
+func (c *Client) RunUDPTest(params common.UDPTestParams) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -324,7 +334,7 @@ func (c *Client) RunUDPTest(size common.TestSize, duration int, bandwidth int) (
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runUDPTestSingleAddress(size, duration, bandwidth)
+		result, err := c.runUDPTestSingleAddress(params.Size, params.Duration, params.Bandwidth)
 
 		c.serverAddr = originalAddr
 
@@ -625,4 +635,558 @@ func isIPv6ConnectionError(err error) bool {
 		strings.Contains(errorMsg, "cannot assign requested address") ||
 		strings.Contains(errorMsg, "address family not supported by protocol") ||
 		strings.Contains(errorMsg, "no suitable IPv6 address found")
+}
+
+func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, error) {
+	startTime := time.Now()
+
+	var latencies []float64
+	var errors []error
+	successCount := 0
+
+	if c.verbose {
+		fmt.Printf("Running DNS test: %d queries (%d serial, %d parallel) for %s %s against %s:%d\n",
+			params.Queries, params.Serial, params.Parallel, params.RecordType, params.RecordName, c.dnsServer, c.serverDNSPort)
+	}
+
+	for i := 0; i < params.Serial && i < params.Queries; i++ {
+		queryStart := time.Now()
+		err := c.performDNSQuery(params.RecordType, params.RecordName)
+		queryDuration := time.Since(queryStart)
+
+		switch {
+		case err != nil:
+			errors = append(errors, err)
+			if c.verbose {
+				fmt.Printf("Serial query %d failed: %v\n", i+1, err)
+			}
+
+		default:
+			latencies = append(latencies, float64(queryDuration.Nanoseconds())/1000000)
+			successCount++
+			if c.verbose {
+				fmt.Printf("Serial query %d: %.2fms\n", i+1, float64(queryDuration.Nanoseconds())/1000000)
+			}
+		}
+	}
+
+	remaining := params.Queries - params.Serial
+	if remaining > 0 {
+		var wg sync.WaitGroup
+		resultsChan := make(chan float64, remaining)
+		errorsChan := make(chan error, remaining)
+
+		batchSize := params.Parallel
+		for i := 0; i < remaining; i += batchSize {
+			batchEnd := i + batchSize
+			if batchEnd > remaining {
+				batchEnd = remaining
+			}
+
+			for j := i; j < batchEnd; j++ {
+				wg.Add(1)
+				go func(queryNum int) {
+					defer wg.Done()
+					queryStart := time.Now()
+					err := c.performDNSQuery(params.RecordType, params.RecordName)
+					queryDuration := time.Since(queryStart)
+
+					switch {
+					case err != nil:
+						errorsChan <- err
+						if c.verbose {
+							fmt.Printf("Parallel query %d failed: %v\n", queryNum+params.Serial+1, err)
+						}
+
+					default:
+						latency := float64(queryDuration.Nanoseconds()) / 1000000
+						resultsChan <- latency
+						if c.verbose {
+							fmt.Printf("Parallel query %d: %.2fms\n", queryNum+params.Serial+1, latency)
+						}
+					}
+				}(j)
+			}
+			wg.Wait()
+		}
+
+		close(resultsChan)
+		close(errorsChan)
+
+		for latency := range resultsChan {
+			latencies = append(latencies, latency)
+			successCount++
+		}
+
+		for err := range errorsChan {
+			errors = append(errors, err)
+		}
+		_ = errors
+	}
+
+	endTime := time.Now()
+	duration := endTime.Sub(startTime).Seconds()
+
+	result := &common.TestResult{
+		Type:      common.DNSTest,
+		StartTime: startTime,
+		EndTime:   endTime,
+		Duration:  duration,
+	}
+
+	if len(latencies) > 0 {
+		sort.Float64s(latencies)
+		result.MinLatency = latencies[0]
+		result.MaxLatency = latencies[len(latencies)-1]
+
+		sum := 0.0
+		for _, lat := range latencies {
+			sum += lat
+		}
+		result.MeanLatency = sum / float64(len(latencies))
+
+		switch {
+		case len(latencies)%2 == 0:
+			result.MedianLatency = (latencies[len(latencies)/2-1] + latencies[len(latencies)/2]) / 2
+
+		default:
+			result.MedianLatency = latencies[len(latencies)/2]
+		}
+
+		if len(latencies) > 1 {
+			var jitters []float64
+			for i := 1; i < len(latencies); i++ {
+				jitter := math.Abs(latencies[i] - latencies[i-1])
+				jitters = append(jitters, jitter)
+			}
+
+			if len(jitters) > 0 {
+				sort.Float64s(jitters)
+				result.MinJitter = jitters[0]
+				result.MaxJitter = jitters[len(jitters)-1]
+
+				jitterSum := 0.0
+				for _, jit := range jitters {
+					jitterSum += jit
+				}
+				result.MeanJitter = jitterSum / float64(len(jitters))
+
+				switch {
+				case len(jitters)%2 == 0:
+					result.MedianJitter = (jitters[len(jitters)/2-1] + jitters[len(jitters)/2]) / 2
+
+				default:
+					result.MedianJitter = jitters[len(jitters)/2]
+				}
+
+				p95Index := int(float64(len(jitters)) * 0.95)
+				if p95Index >= len(jitters) {
+					p95Index = len(jitters) - 1
+				}
+				result.JitterP95 = jitters[p95Index]
+
+				p99Index := int(float64(len(jitters)) * 0.99)
+				if p99Index >= len(jitters) {
+					p99Index = len(jitters) - 1
+				}
+				result.JitterP99 = jitters[p99Index]
+			}
+		}
+	}
+
+	result.PacketsSent = int64(params.Queries)
+	result.PacketsReceived = int64(successCount)
+	if params.Queries > 0 {
+		result.PacketLoss = float64(params.Queries-successCount) / float64(params.Queries) * 100
+	}
+
+	return result, nil
+}
+
+func (c *Client) performDNSQuery(recordType string, recordName string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(c.dnsServer, fmt.Sprintf("%d", c.serverDNSPort)))
+	}}
+
+	switch strings.ToUpper(recordType) {
+	case "A":
+		_, err := resolver.LookupIP(ctx, "ip4", recordName)
+		return err
+	case "AAAA":
+		_, err := resolver.LookupIP(ctx, "ip6", recordName)
+		return err
+	case "CNAME":
+		_, err := resolver.LookupCNAME(ctx, recordName)
+		return err
+	case "MX":
+		_, err := resolver.LookupMX(ctx, recordName)
+		return err
+	case "TXT":
+		_, err := resolver.LookupTXT(ctx, recordName)
+		return err
+	case "NS":
+		_, err := resolver.LookupNS(ctx, recordName)
+		return err
+	default:
+		return fmt.Errorf("unsupported DNS record type: %s", recordType)
+	}
+}
+
+type httpRequestResult struct {
+	TotalTime        float64
+	DNSLookupTime    float64
+	TCPConnectTime   float64
+	TLSHandshakeTime float64
+	StatusCode       int
+	ResponseSize     int64
+	RequestSize      int64
+	Error            error
+}
+
+func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, error) {
+	startTime := time.Now()
+
+	var latencies []float64
+	var errors []error
+	var httpResults []*httpRequestResult
+	successCount := 0
+
+	if c.verbose {
+		fmt.Printf("Running HTTP test: %d requests (%d serial, %d parallel) %s %s\n",
+			params.Queries, params.Serial, params.Parallel, params.Method, params.URL)
+	}
+
+	var payload []byte
+	switch {
+	case params.PayloadFile != "":
+		var err error
+		payload, err = os.ReadFile(params.PayloadFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read payload file: %w", err)
+		}
+
+	case params.Payload != "":
+		payload = []byte(params.Payload)
+	}
+
+	for i := 0; i < params.Serial && i < params.Queries; i++ {
+		result := c.performHTTPRequest(params.Method, params.URL, payload)
+
+		switch {
+		case result.Error != nil:
+			errors = append(errors, result.Error)
+			if c.verbose {
+				fmt.Printf("Serial request %d failed: %v\n", i+1, result.Error)
+			}
+
+		default:
+			latencies = append(latencies, result.TotalTime)
+			httpResults = append(httpResults, result)
+			successCount++
+			if c.verbose {
+				fmt.Printf("Serial request %d: %.2fms (status: %d)\n", i+1, result.TotalTime, result.StatusCode)
+			}
+		}
+	}
+
+	remaining := params.Queries - params.Serial
+	if remaining > 0 {
+		var wg sync.WaitGroup
+		resultsChan := make(chan *httpRequestResult, remaining)
+		errorsChan := make(chan error, remaining)
+
+		batchSize := params.Parallel
+		for i := 0; i < remaining; i += batchSize {
+			batchEnd := i + batchSize
+			if batchEnd > remaining {
+				batchEnd = remaining
+			}
+
+			for j := i; j < batchEnd; j++ {
+				wg.Add(1)
+				go func(queryNum int) {
+					defer wg.Done()
+					result := c.performHTTPRequest(params.Method, params.URL, payload)
+
+					switch {
+					case result.Error != nil:
+						errorsChan <- result.Error
+						if c.verbose {
+							fmt.Printf("Parallel request %d failed: %v\n", queryNum+params.Serial+1, result.Error)
+						}
+
+					default:
+						resultsChan <- result
+						if c.verbose {
+							fmt.Printf("Parallel request %d: %.2fms (status: %d)\n", queryNum+params.Serial+1, result.TotalTime, result.StatusCode)
+						}
+					}
+				}(j)
+			}
+			wg.Wait()
+		}
+
+		close(resultsChan)
+		close(errorsChan)
+
+		for result := range resultsChan {
+			latencies = append(latencies, result.TotalTime)
+			httpResults = append(httpResults, result)
+			successCount++
+		}
+
+		for err := range errorsChan {
+			errors = append(errors, err)
+		}
+		_ = errors
+	}
+
+	endTime := time.Now()
+	duration := endTime.Sub(startTime).Seconds()
+
+	result := &common.TestResult{
+		Type:      common.HTTPTest,
+		StartTime: startTime,
+		EndTime:   endTime,
+		Duration:  duration,
+	}
+
+	if len(latencies) > 0 {
+		sort.Float64s(latencies)
+		result.MinLatency = latencies[0]
+		result.MaxLatency = latencies[len(latencies)-1]
+
+		sum := 0.0
+		for _, lat := range latencies {
+			sum += lat
+		}
+		result.MeanLatency = sum / float64(len(latencies))
+
+		switch {
+		case len(latencies)%2 == 0:
+			result.MedianLatency = (latencies[len(latencies)/2-1] + latencies[len(latencies)/2]) / 2
+
+		default:
+			result.MedianLatency = latencies[len(latencies)/2]
+		}
+
+		if len(latencies) > 1 {
+			var jitters []float64
+			for i := 1; i < len(latencies); i++ {
+				jitter := math.Abs(latencies[i] - latencies[i-1])
+				jitters = append(jitters, jitter)
+			}
+
+			if len(jitters) > 0 {
+				sort.Float64s(jitters)
+				result.MinJitter = jitters[0]
+				result.MaxJitter = jitters[len(jitters)-1]
+
+				jitterSum := 0.0
+				for _, jit := range jitters {
+					jitterSum += jit
+				}
+				result.MeanJitter = jitterSum / float64(len(jitters))
+
+				switch {
+				case len(jitters)%2 == 0:
+					result.MedianJitter = (jitters[len(jitters)/2-1] + jitters[len(jitters)/2]) / 2
+
+				default:
+					result.MedianJitter = jitters[len(jitters)/2]
+				}
+
+				p95Index := int(float64(len(jitters)) * 0.95)
+				if p95Index >= len(jitters) {
+					p95Index = len(jitters) - 1
+				}
+				result.JitterP95 = jitters[p95Index]
+
+				p99Index := int(float64(len(jitters)) * 0.99)
+				if p99Index >= len(jitters) {
+					p99Index = len(jitters) - 1
+				}
+				result.JitterP99 = jitters[p99Index]
+			}
+		}
+	}
+
+	if len(httpResults) > 0 {
+		var dnsLookupTimes, tcpConnectTimes, tlsHandshakeTimes []float64
+		var statusCodes []int
+		var responseSizes, requestSizes []int64
+
+		for _, httpRes := range httpResults {
+			if httpRes.DNSLookupTime > 0 {
+				dnsLookupTimes = append(dnsLookupTimes, httpRes.DNSLookupTime)
+			}
+			if httpRes.TCPConnectTime > 0 {
+				tcpConnectTimes = append(tcpConnectTimes, httpRes.TCPConnectTime)
+			}
+			if httpRes.TLSHandshakeTime > 0 {
+				tlsHandshakeTimes = append(tlsHandshakeTimes, httpRes.TLSHandshakeTime)
+			}
+			statusCodes = append(statusCodes, httpRes.StatusCode)
+			responseSizes = append(responseSizes, httpRes.ResponseSize)
+			requestSizes = append(requestSizes, httpRes.RequestSize)
+		}
+
+		if len(dnsLookupTimes) > 0 {
+			sum := 0.0
+			for _, t := range dnsLookupTimes {
+				sum += t
+			}
+			result.DNSLookupTime = sum / float64(len(dnsLookupTimes))
+		}
+
+		if len(tcpConnectTimes) > 0 {
+			sum := 0.0
+			for _, t := range tcpConnectTimes {
+				sum += t
+			}
+			result.TCPConnectTime = sum / float64(len(tcpConnectTimes))
+		}
+
+		if len(tlsHandshakeTimes) > 0 {
+			sum := 0.0
+			for _, t := range tlsHandshakeTimes {
+				sum += t
+			}
+			result.TLSHandshakeTime = sum / float64(len(tlsHandshakeTimes))
+		}
+
+		if len(statusCodes) > 0 {
+			statusCodeMap := make(map[int]int)
+			for _, code := range statusCodes {
+				statusCodeMap[code]++
+			}
+
+			var mostCommonCode int
+			var maxCount int
+			for code, count := range statusCodeMap {
+				if count > maxCount {
+					maxCount = count
+					mostCommonCode = code
+				}
+			}
+			result.HTTPStatusCode = mostCommonCode
+		}
+
+		if len(responseSizes) > 0 {
+			var totalResponseSize int64
+			for _, size := range responseSizes {
+				totalResponseSize += size
+			}
+			result.ResponseSize = totalResponseSize / int64(len(responseSizes))
+		}
+
+		if len(requestSizes) > 0 {
+			var totalRequestSize int64
+			for _, size := range requestSizes {
+				totalRequestSize += size
+			}
+			result.RequestSize = totalRequestSize / int64(len(requestSizes))
+		}
+	}
+
+	result.PacketsSent = int64(params.Queries)
+	result.PacketsReceived = int64(successCount)
+	if params.Queries > 0 {
+		result.PacketLoss = float64(params.Queries-successCount) / float64(params.Queries) * 100
+	}
+
+	return result, nil
+}
+
+func (c *Client) performHTTPRequest(method, url string, payload []byte) *httpRequestResult {
+	result := &httpRequestResult{}
+
+	var dnsStart, dnsEnd time.Time
+	var tcpStart, tcpEnd time.Time
+	var tlsStart, tlsEnd time.Time
+	var requestStart time.Time
+
+	trace := &httptrace.ClientTrace{
+		DNSStart: func(info httptrace.DNSStartInfo) {
+			dnsStart = time.Now()
+		},
+		DNSDone: func(info httptrace.DNSDoneInfo) {
+			dnsEnd = time.Now()
+			if !dnsStart.IsZero() {
+				result.DNSLookupTime = float64(dnsEnd.Sub(dnsStart).Nanoseconds()) / 1000000
+			}
+		},
+		ConnectStart: func(network, addr string) {
+			tcpStart = time.Now()
+		},
+		ConnectDone: func(network, addr string, err error) {
+			tcpEnd = time.Now()
+			if !tcpStart.IsZero() {
+				result.TCPConnectTime = float64(tcpEnd.Sub(tcpStart).Nanoseconds()) / 1000000
+			}
+		},
+		TLSHandshakeStart: func() {
+			tlsStart = time.Now()
+		},
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			tlsEnd = time.Now()
+			if !tlsStart.IsZero() {
+				result.TLSHandshakeTime = float64(tlsEnd.Sub(tlsStart).Nanoseconds()) / 1000000
+			}
+		},
+	}
+
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+	}
+
+	var req *http.Request
+	var err error
+
+	switch {
+	case len(payload) > 0:
+		req, err = http.NewRequest(method, url, strings.NewReader(string(payload)))
+		result.RequestSize = int64(len(payload))
+
+	default:
+		req, err = http.NewRequest(method, url, nil)
+		result.RequestSize = 0
+	}
+
+	if err != nil {
+		result.Error = err
+		return result
+	}
+
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+
+	if len(payload) > 0 {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+
+	requestStart = time.Now()
+	resp, err := client.Do(req)
+	requestEnd := time.Now()
+
+	result.TotalTime = float64(requestEnd.Sub(requestStart).Nanoseconds()) / 1000000
+
+	if err != nil {
+		result.Error = err
+		return result
+	}
+	defer resp.Body.Close()
+
+	result.StatusCode = resp.StatusCode
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		result.Error = err
+		return result
+	}
+
+	result.ResponseSize = int64(len(body))
+
+	return result
 }

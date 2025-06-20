@@ -61,8 +61,8 @@ func TestParallelTCPAggregate(t *testing.T) {
 	}
 	defer s.Stop()
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
-	c := client.NewClient("127.0.0.1", port, 0, 0, false, false, true)
-	result, err := c.RunTCPTest(common.LargeTest, 2, 1, 128)
+	c := client.NewClient("127.0.0.1", port, 0, 0, 53, "127.0.0.1", false, false, true)
+	result, err := c.RunTCPTest(common.TCPTestParams{Size: common.LargeTest, Parallel: 2, Duration: 1, BufferSize: 128})
 	if err != nil {
 		t.Fatalf("measure TCP throughput: %v", err)
 	}

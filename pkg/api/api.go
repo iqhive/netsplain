@@ -49,23 +49,58 @@ func (a *API) StopServer() error {
 }
 
 func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, verbose, useTLS, useIPv6)
-	return a.client.RunTCPTest(size, parallel, duration, bufferSize)
+	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6)
+	return a.client.RunTCPTest(common.TCPTestParams{
+		Size:       size,
+		Parallel:   parallel,
+		Duration:   duration,
+		BufferSize: bufferSize,
+	})
 }
 
 func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, verbose, useTLS, useIPv6)
-	return a.client.RunUDPTest(size, duration, bandwidth)
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6)
+	return a.client.RunUDPTest(common.UDPTestParams{
+		Size:      size,
+		Duration:  duration,
+		Bandwidth: bandwidth,
+	})
 }
 
 // DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
 func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, verbose, useTLS, useIPv6)
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6)
 	return a.client.DiscoverMTU()
 }
 
+// RunDNSTest queries the specified DNS server for the requested record and measures lookup times.
+func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, queries int, serial int, parallel int, recordType string, recordName string, verbose bool) (*common.TestResult, error) {
+	a.client = client.NewClient("", 0, 0, 0, dnsPort, dnsServer, verbose, false, false)
+	return a.client.RunDNSTest(common.DNSTestParams{
+		Queries:    queries,
+		Serial:     serial,
+		Parallel:   parallel,
+		RecordType: recordType,
+		RecordName: recordName,
+	})
+}
+
+// RunHTTPTest sends the requested HTTP method to the supplied URL and measures the responses.
+func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payload string, payloadFile string, queries int, serial int, parallel int, verbose bool) (*common.TestResult, error) {
+	a.client = client.NewClient("", 0, 0, 0, 53, "8.8.8.8", verbose, false, false)
+	return a.client.RunHTTPTest(common.HTTPTestParams{
+		Method:      method,
+		URL:         url,
+		Payload:     payload,
+		PayloadFile: payloadFile,
+		Queries:     queries,
+		Serial:      serial,
+		Parallel:    parallel,
+	})
+}
+
 func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
-	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, verbose, useTLS, useIPv6)
+	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6)
 
 	summary := &common.TestSummary{
 		ServerAddress:  serverAddr,
@@ -76,34 +111,61 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 	}
 
 	if runTCP {
-		result, err := a.client.RunTCPTest(common.SmallTest, parallel, duration, tcpBufferSize)
+		result, err := a.client.RunTCPTest(common.TCPTestParams{
+			Size:       common.SmallTest,
+			Parallel:   parallel,
+			Duration:   duration,
+			BufferSize: tcpBufferSize,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
-		result, err = a.client.RunTCPTest(common.MediumTest, parallel, duration, tcpBufferSize)
+		result, err = a.client.RunTCPTest(common.TCPTestParams{
+			Size:       common.MediumTest,
+			Parallel:   parallel,
+			Duration:   duration,
+			BufferSize: tcpBufferSize,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
-		result, err = a.client.RunTCPTest(common.LargeTest, parallel, duration, tcpBufferSize)
+		result, err = a.client.RunTCPTest(common.TCPTestParams{
+			Size:       common.LargeTest,
+			Parallel:   parallel,
+			Duration:   duration,
+			BufferSize: tcpBufferSize,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 	}
 
 	if runUDP {
-		result, err := a.client.RunUDPTest(common.SmallTest, duration, udpBandwidth)
+		result, err := a.client.RunUDPTest(common.UDPTestParams{
+			Size:      common.SmallTest,
+			Duration:  duration,
+			Bandwidth: udpBandwidth,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
-		result, err = a.client.RunUDPTest(common.MediumTest, duration, udpBandwidth)
+		result, err = a.client.RunUDPTest(common.UDPTestParams{
+			Size:      common.MediumTest,
+			Duration:  duration,
+			Bandwidth: udpBandwidth,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
-		result, err = a.client.RunUDPTest(common.LargeTest, duration, udpBandwidth)
+		result, err = a.client.RunUDPTest(common.UDPTestParams{
+			Size:      common.LargeTest,
+			Duration:  duration,
+			Bandwidth: udpBandwidth,
+		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
@@ -318,6 +380,96 @@ func (a *API) HTTPHandler() http.Handler {
 
 		w.WriteHeader(http.StatusOK)
 		if err := json.NewEncoder(w).Encode(map[string]int{"mtu": mtu}); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
+	})
+
+	mux.HandleFunc("/api/test/dns", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var params struct {
+			DNSServer  string `json:"dns_server"`
+			DNSPort    int    `json:"dns_port"`
+			Queries    int    `json:"queries"`
+			Serial     int    `json:"serial"`
+			Parallel   int    `json:"parallel"`
+			RecordType string `json:"record_type"`
+			RecordName string `json:"record_name"`
+			Verbose    bool   `json:"verbose"`
+		}
+
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		result, err := a.RunDNSTest(
+			r.Context(),
+			params.DNSServer,
+			params.DNSPort,
+			params.Queries,
+			params.Serial,
+			params.Parallel,
+			params.RecordType,
+			params.RecordName,
+			params.Verbose,
+		)
+
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
+	})
+
+	mux.HandleFunc("/api/test/http", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var params struct {
+			URL         string `json:"url"`
+			Method      string `json:"method"`
+			Payload     string `json:"payload"`
+			PayloadFile string `json:"payload_file"`
+			Queries     int    `json:"queries"`
+			Serial      int    `json:"serial"`
+			Parallel    int    `json:"parallel"`
+			Verbose     bool   `json:"verbose"`
+		}
+
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		result, err := a.RunHTTPTest(
+			r.Context(),
+			params.URL,
+			params.Method,
+			params.Payload,
+			params.PayloadFile,
+			params.Queries,
+			params.Serial,
+			params.Parallel,
+			params.Verbose,
+		)
+
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
 			log.Printf("Error encoding response: %v", err)
 		}
 	})

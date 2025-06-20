@@ -48,7 +48,10 @@ func (s *Server) handleQUICConnections() error {
 		for {
 			session, err := listener.Accept(context.Background())
 			if err != nil {
-				if s.running {
+				s.mu.Lock()
+				running := s.running
+				s.mu.Unlock()
+				if running {
 					log.Printf("Error accepting QUIC connection: %v", err)
 				}
 				return
@@ -62,12 +65,6 @@ func (s *Server) handleQUICConnections() error {
 }
 
 func (s *Server) handleQUICSession(session quic.Connection) {
-	defer func() {
-		if err := session.CloseWithError(0, "session complete"); err != nil {
-			log.Printf("Error closing QUIC session: %v", err)
-		}
-	}()
-
 	if s.verbose {
 		log.Printf("QUIC: New connection from %s", session.RemoteAddr())
 	}
@@ -79,19 +76,10 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	}
 	defer stream.Close()
 
-	var testParams struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Duration int             `json:"duration"`
-	}
+	var testParams common.QUICTestParams
 
 	if err := json.NewDecoder(stream).Decode(&testParams); err != nil {
 		log.Printf("Error decoding test parameters: %v", err)
-		return
-	}
-
-	if testParams.Type != common.QUICTest {
-		log.Printf("Invalid test type: %s", testParams.Type)
 		return
 	}
 
@@ -178,6 +166,8 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	case <-session.Context().Done():
 	case <-time.After(5 * time.Second):
 	}
+
+	time.Sleep(200 * time.Millisecond)
 
 	if s.verbose {
 		log.Printf("QUIC test completed: %d bytes received in %.2f seconds (%.2f Mbps)",

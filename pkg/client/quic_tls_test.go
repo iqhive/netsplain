@@ -15,8 +15,8 @@ func TestQUICRejectsMissingCertificate(t *testing.T) {
 	}
 	defer listener.Close()
 	port := listener.Addr().(*net.UDPAddr).Port
-	c := NewClient("127.0.0.1", 0, 0, port, false, false, false)
-	if _, e := c.RunQUICTest(common.SmallTest, 1); e == nil {
+	c := NewClient("127.0.0.1", 0, 0, port, 53, "127.0.0.1", false, false, false)
+	if _, e := c.RunQUICTest(common.QUICTestParams{Size: common.SmallTest, Duration: 1}); e == nil {
 		t.Fatal("uncertificated server accepted")
 	}
 }

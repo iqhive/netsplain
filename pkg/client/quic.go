@@ -15,7 +15,7 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-func (c *Client) RunQUICTest(size common.TestSize, duration int) (*common.TestResult, error) {
+func (c *Client) RunQUICTest(params common.QUICTestParams) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -27,7 +27,7 @@ func (c *Client) RunQUICTest(size common.TestSize, duration int) (*common.TestRe
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runQUICTestSingleAddress(size, duration)
+		result, err := c.runQUICTestSingleAddress(params.Size, params.Duration)
 
 		c.serverAddr = originalAddr
 
@@ -70,7 +70,9 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 	}
 
 	data := make([]byte, dataSize)
-	rand.Read(data)
+	if _, err := rand.Read(data); err != nil {
+		return nil, fmt.Errorf("failed to generate random test data: %w", err)
+	}
 
 	var serverAddr string
 	switch {

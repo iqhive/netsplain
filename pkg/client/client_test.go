@@ -8,23 +8,32 @@ import (
 )
 
 func TestRunTCPTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, false, false, false)
-	_, err := c.RunTCPTest("invalid", 1, 1, 1)
+	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
+	_, err := c.RunTCPTest(common.TCPTestParams{
+		Size:       "invalid",
+		Parallel:   1,
+		Duration:   1,
+		BufferSize: 1,
+	})
 	if err == nil {
 		t.Error("Expected error for invalid test size")
 	}
 }
 
 func TestRunUDPTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, false, false, false)
-	_, err := c.RunUDPTest("invalid", 1, 1)
+	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
+	_, err := c.RunUDPTest(common.UDPTestParams{
+		Size:      "invalid",
+		Duration:  1,
+		Bandwidth: 1,
+	})
 	if err == nil {
 		t.Error("Expected error for invalid test size")
 	}
 }
 
 func TestDiscoverMTU_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 59999, 5203, false, false, false)
+	c := NewClient("127.0.0.1", 5201, 59999, 5203, 53, "8.8.8.8", false, false, false)
 	_, err := c.DiscoverMTU()
 	if err == nil {
 		t.Error("Expected error for unreachable server in MTU discovery")
@@ -32,7 +41,7 @@ func TestDiscoverMTU_ConnectionRefused(t *testing.T) {
 }
 
 func TestRunTCPTestSingleAddress(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, false, false, false)
+	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
 	_, err := c.runTCPTestSingleAddress(common.SmallTest, 1, 1, 1)
 	if err == nil {
 		t.Error("Expected error for no server running")
@@ -40,7 +49,7 @@ func TestRunTCPTestSingleAddress(t *testing.T) {
 }
 
 func TestRunUDPTestSingleAddress(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, false, false, false)
+	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
 	_, err := c.runUDPTestSingleAddress(common.SmallTest, 1, 1)
 	if err == nil {
 		t.Error("Expected error for no server running")

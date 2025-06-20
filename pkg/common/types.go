@@ -25,6 +25,8 @@ const (
 
 const (
 	QUICTest TestType = "quic"
+	DNSTest  TestType = "dns"
+	HTTPTest TestType = "http"
 )
 
 // TestResult records the observations from one measurement.
@@ -63,6 +65,50 @@ type TestResult struct {
 	Corrupted       int64   `json:"corrupted_packets,omitempty"`
 
 	MTU int `json:"mtu,omitempty"`
+
+	DNSLookupTime    float64 `json:"dns_lookup_time_ms,omitempty"`
+	TCPConnectTime   float64 `json:"tcp_connect_time_ms,omitempty"`
+	TLSHandshakeTime float64 `json:"tls_handshake_time_ms,omitempty"`
+	HTTPStatusCode   int     `json:"http_status_code,omitempty"`
+	ResponseSize     int64   `json:"response_size_bytes,omitempty"`
+	RequestSize      int64   `json:"request_size_bytes,omitempty"`
+}
+
+type TCPTestParams struct {
+	UploadEOF  bool     `json:"upload-eof,omitempty"`
+	Size       TestSize `json:"size"`
+	Parallel   int      `json:"parallel"`
+	Duration   int      `json:"duration"`
+	BufferSize int      `json:"buffer_size"`
+}
+
+type UDPTestParams struct {
+	Size      TestSize `json:"size"`
+	Duration  int      `json:"duration"`
+	Bandwidth int      `json:"bandwidth"`
+}
+
+type QUICTestParams struct {
+	Size     TestSize `json:"size"`
+	Duration int      `json:"duration"`
+}
+
+type DNSTestParams struct {
+	Queries    int    `json:"queries"`
+	Serial     int    `json:"serial"`
+	Parallel   int    `json:"parallel"`
+	RecordType string `json:"record_type"`
+	RecordName string `json:"record_name"`
+}
+
+type HTTPTestParams struct {
+	Method      string `json:"method"`
+	URL         string `json:"url"`
+	Payload     string `json:"payload"`
+	PayloadFile string `json:"payload_file"`
+	Queries     int    `json:"queries"`
+	Serial      int    `json:"serial"`
+	Parallel    int    `json:"parallel"`
 }
 
 // TestSummary collects the results of a measurement run.

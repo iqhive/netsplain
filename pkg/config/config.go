@@ -42,6 +42,24 @@ type Config struct {
 
 	MTUDiscovery func() bool `cfggo:"mtu_discovery" default:"false" help:"Run MTU discovery"`
 
+	DNSTest       func() bool   `cfggo:"dns" default:"false" help:"Run DNS tests"`
+	DNSServer     func() string `cfggo:"dns_server" default:"8.8.8.8" help:"DNS server to test against"`
+	DNSPort       func() int    `cfggo:"dns_port" default:"53" help:"DNS server port"`
+	DNSQueries    func() int    `cfggo:"dns_queries" default:"10" help:"Total number of DNS queries to make"`
+	DNSSerial     func() int    `cfggo:"dns_serial" default:"1" help:"Number of serial queries to send first"`
+	DNSParallel   func() int    `cfggo:"dns_parallel" default:"5" help:"Number of parallel queries to send"`
+	DNSRecordType func() string `cfggo:"dns_record_type" default:"A" help:"DNS record type to query (A, AAAA, CNAME, MX, TXT, NS)"`
+	DNSRecordName func() string `cfggo:"dns_record_name" default:"www.google.com" help:"DNS record name to query"`
+
+	HTTPTest        func() bool   `cfggo:"http" default:"false" help:"Run HTTP/HTTPS tests"`
+	HTTPMethod      func() string `cfggo:"http_method" default:"GET" help:"HTTP method to use (GET, POST, PUT, DELETE, etc.)"`
+	HTTPURL         func() string `cfggo:"http_url" default:"https://www.google.com" help:"URL to test against"`
+	HTTPPayload     func() string `cfggo:"http_payload" default:"" help:"HTTP request payload"`
+	HTTPPayloadFile func() string `cfggo:"http_payload_file" default:"" help:"File containing HTTP request payload"`
+	HTTPQueries     func() int    `cfggo:"http_queries" default:"10" help:"Total number of HTTP requests to make"`
+	HTTPSerial      func() int    `cfggo:"http_serial" default:"1" help:"Number of serial requests to send first"`
+	HTTPParallel    func() int    `cfggo:"http_parallel" default:"5" help:"Number of parallel requests to send"`
+
 	UseTLS      func() bool   `cfggo:"use_tls" default:"false" help:"Use TLS for encrypted tests"`
 	TLSCertFile func() string `cfggo:"tls_cert" default:"" help:"Path to TLS certificate file"`
 	TLSKeyFile  func() string `cfggo:"tls_key" default:"" help:"Path to TLS key file"`

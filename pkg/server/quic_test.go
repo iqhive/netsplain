@@ -69,12 +69,7 @@ func TestQUICWithTLS(t *testing.T) {
 	}
 	defer stream.Close()
 
-	testParams := struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Duration int             `json:"duration"`
-	}{
-		Type:     common.QUICTest,
+	testParams := common.QUICTestParams{
 		Size:     common.SmallTest,
 		Duration: 1,
 	}
@@ -140,66 +135,5 @@ func TestQUICWithTLS(t *testing.T) {
 
 	if result.BytesReceived < 1024 {
 		t.Errorf("Expected at least 1024 bytes received, got %d", result.BytesReceived)
-	}
-}
-
-func TestInvalidQUICTestType(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
-	if err := s.Start(); err != nil {
-		t.Fatalf("Failed to start server: %v", err)
-	}
-	defer func() {
-		if err := s.Stop(); err != nil {
-			t.Errorf("Failed to stop server: %v", err)
-		}
-	}()
-
-	time.Sleep(100 * time.Millisecond)
-
-	addr := s.quicListener.Addr().String()
-
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"netsplain-quic"},
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	conn, err := quic.DialAddr(ctx, addr, tlsConfig, nil)
-	if err != nil {
-		t.Fatalf("Failed to connect to QUIC server: %v", err)
-	}
-	defer func() {
-		if err := conn.CloseWithError(0, "test complete"); err != nil {
-			t.Logf("Error closing connection: %v", err)
-		}
-	}()
-
-	stream, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("Failed to open QUIC stream: %v", err)
-	}
-	defer stream.Close()
-
-	testParams := struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Duration int             `json:"duration"`
-	}{
-		Type:     common.TCPTest,
-		Size:     common.SmallTest,
-		Duration: 1,
-	}
-
-	if err := json.NewEncoder(stream).Encode(testParams); err != nil {
-		t.Fatalf("Failed to send test parameters: %v", err)
-	}
-
-	var ack map[string]string
-	err = json.NewDecoder(stream).Decode(&ack)
-
-	if err == nil {
-		t.Error("Expected error when sending invalid test type, but got none")
 	}
 }

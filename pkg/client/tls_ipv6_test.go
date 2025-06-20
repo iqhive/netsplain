@@ -12,7 +12,7 @@ func TestTLSOverIPv6(t *testing.T) {
 	}
 	conn.Close()
 
-	c := NewClient("::1", 5201, 5202, 5203, false, true, true)
+	c := NewClient("::1", 5201, 5202, 5203, 53, "8.8.8.8", false, true, true)
 
 	if !c.useIPv6 {
 		t.Error("IPv6 not enabled in client")
@@ -48,7 +48,7 @@ func TestQUICOverIPv6(t *testing.T) {
 	}
 	conn.Close()
 
-	c := NewClient("::1", 5201, 5202, 5203, false, true, true)
+	c := NewClient("::1", 5201, 5202, 5203, 53, "8.8.8.8", false, true, true)
 
 	if !c.useIPv6 {
 		t.Error("IPv6 not enabled in client")

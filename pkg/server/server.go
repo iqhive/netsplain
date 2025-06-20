@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -186,7 +185,10 @@ func (s *Server) handleTCPConnections() {
 	for {
 		conn, err := s.tcpListener.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			s.mu.Lock()
+			running := s.running
+			s.mu.Unlock()
+			if !running {
 				return
 			}
 			log.Printf("Error accepting TCP connection: %v", err)
@@ -203,14 +205,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	clientAddr := conn.RemoteAddr().String()
 	log.Printf("New TCP connection from %s", clientAddr)
 
-	var testParams struct {
-		Type      common.TestType `json:"type"`
-		Size      common.TestSize `json:"size"`
-		Parallel  int             `json:"parallel"`
-		Duration  int             `json:"duration"`
-		Buffer    int             `json:"buffer_size"`
-		UploadEOF bool            `json:"upload-eof,omitempty"`
-	}
+	var testParams common.TCPTestParams
 
 	decoder := json.NewDecoder(conn)
 	if err := decoder.Decode(&testParams); err != nil {
@@ -218,16 +213,16 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		return
 	}
 
-	log.Printf("TCP test started: Type=%s, Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB",
-		testParams.Type, testParams.Size, testParams.Parallel, testParams.Duration, testParams.Buffer)
+	log.Printf("TCP test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB",
+		testParams.Size, testParams.Parallel, testParams.Duration, testParams.BufferSize)
 
 	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready", "upload-eof": fmt.Sprint(testParams.UploadEOF)}); err != nil {
 		log.Printf("Error sending acknowledgment: %v", err)
 		return
 	}
 
-	if testParams.Buffer > 0 {
-		bufSize := testParams.Buffer * 1024
+	if testParams.BufferSize > 0 {
+		bufSize := testParams.BufferSize * 1024
 		if err := tcpSocket(conn).SetReadBuffer(bufSize); err != nil {
 			log.Printf("Error setting read buffer size: %v", err)
 		}
@@ -247,11 +242,11 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		duration := time.Since(startTime).Seconds()
 		throughput := float64(bytesReceived) / duration / 1024 / 1024
 
-		log.Printf("TCP test completed: Type=%s, Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%.2f MB/s",
-			testParams.Type, testParams.Size, testParams.Parallel, duration, float64(bytesReceived)/1024/1024, throughput)
+		log.Printf("TCP test completed: Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%.2f MB/s",
+			testParams.Size, testParams.Parallel, duration, float64(bytesReceived)/1024/1024, throughput)
 
 		result := common.TestResult{
-			Type:          testParams.Type,
+			Type:          common.TCPTest,
 			Size:          testParams.Size,
 			Parallel:      testParams.Parallel,
 			StartTime:     startTime,
@@ -374,7 +369,10 @@ func (s *Server) handleUDPPackets() {
 				continue
 			}
 
-			if errors.Is(err, net.ErrClosed) {
+			s.mu.Lock()
+			running := s.running
+			s.mu.Unlock()
+			if !running {
 				return
 			}
 

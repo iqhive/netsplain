@@ -23,8 +23,8 @@ func TestMeasurementAcceptance(t *testing.T) {
 			tcpPort := s.tcpListener.Addr().(*net.TCPAddr).Port
 			udpPort := s.udpConn.LocalAddr().(*net.UDPAddr).Port
 			_ = udpPort
-			c := client.NewClient("127.0.0.1", tcpPort, udpPort, 0, false, encrypted, false)
-			result, err := c.RunTCPTest(common.SmallTest, 1, 1, 128)
+			c := client.NewClient("127.0.0.1", tcpPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false)
+			result, err := c.RunTCPTest(common.TCPTestParams{Size: common.SmallTest, Parallel: 1, Duration: 1, BufferSize: 128})
 			if err != nil {
 				t.Fatalf("measure TCP throughput: %v", err)
 			}
@@ -32,8 +32,8 @@ func TestMeasurementAcceptance(t *testing.T) {
 				t.Fatalf("empty TCP measurement: %+v", result)
 			}
 			if !encrypted {
-				c = client.NewClient("127.0.0.1", udpPort, udpPort, 0, false, encrypted, false)
-				result, err = c.RunUDPTest(common.SmallTest, 1, 1)
+				c = client.NewClient("127.0.0.1", udpPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false)
+				result, err = c.RunUDPTest(common.UDPTestParams{Size: common.SmallTest, Duration: 1, Bandwidth: 1})
 				if err != nil {
 					t.Fatalf("measure UDP throughput: %v", err)
 				}
@@ -43,8 +43,8 @@ func TestMeasurementAcceptance(t *testing.T) {
 			}
 			if !encrypted {
 				quicPort := s.quicListener.Addr().(*net.UDPAddr).Port
-				c = client.NewClient("127.0.0.1", tcpPort, udpPort, quicPort, false, encrypted, false)
-				result, err = c.RunQUICTest(common.SmallTest, 1)
+				c = client.NewClient("127.0.0.1", tcpPort, udpPort, quicPort, 53, "127.0.0.1", false, encrypted, false)
+				result, err = c.RunQUICTest(common.QUICTestParams{Size: common.SmallTest, Duration: 1})
 				if err != nil {
 					t.Fatalf("measure QUIC throughput: %v", err)
 				}
