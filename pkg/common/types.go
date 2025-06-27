@@ -27,6 +27,7 @@ const (
 	QUICTest TestType = "quic"
 	DNSTest  TestType = "dns"
 	HTTPTest TestType = "http"
+	QoSTest  TestType = "qos"
 )
 
 // TestResult records the observations from one measurement.
@@ -72,6 +73,11 @@ type TestResult struct {
 	HTTPStatusCode   int     `json:"http_status_code,omitempty"`
 	ResponseSize     int64   `json:"response_size_bytes,omitempty"`
 	RequestSize      int64   `json:"request_size_bytes,omitempty"`
+
+	DSCPSent     int                    `json:"dscp_sent,omitempty"`
+	DSCPReceived int                    `json:"dscp_received,omitempty"`
+	DSCPRemarked bool                   `json:"dscp_remarked,omitempty"`
+	QoSResults   map[string]interface{} `json:"qos_results,omitempty"`
 }
 
 type TCPTestParams struct {
@@ -109,6 +115,13 @@ type HTTPTestParams struct {
 	Queries     int    `json:"queries"`
 	Serial      int    `json:"serial"`
 	Parallel    int    `json:"parallel"`
+}
+
+type QoSTestParams struct {
+	Mode      string `json:"mode"`
+	DSCP      int    `json:"dscp"`
+	Duration  int    `json:"duration"`
+	Bandwidth int    `json:"bandwidth"`
 }
 
 // TestSummary collects the results of a measurement run.

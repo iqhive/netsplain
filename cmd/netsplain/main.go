@@ -50,6 +50,8 @@ func main() {
 	fmt.Println("  Run MTU test:   netsplain --client --target 192.168.1.10 --mtu_discovery")
 	fmt.Println("  Run DNS test:   netsplain --client --target 192.168.1.10 --dns --dns_server 8.8.8.8 --dns_queries 20")
 	fmt.Println("  Run HTTP test:  netsplain --client --http --http_method GET --http_url https://httpbin.org/get")
+	fmt.Println("  Run QoS test:   netsplain --client --target 192.168.1.10 --qos --qos_mode full")
+	fmt.Println("  Run QoS DSCP:   netsplain --client --target 192.168.1.10 --qos --qos_mode specific --qos_dscp 46")
 	fmt.Println("\nFor more options, use --help")
 }
 
@@ -411,6 +413,24 @@ func runClient(cfg *config.Config) {
 					printDNSResult(result)
 				}
 			}
+
+			if cfg.QoSTest() {
+				fmt.Println("\nRunning QoS/DSCP validation tests...")
+				result, err := c.RunQoSTest(common.QoSTestParams{
+					Mode:      cfg.QoSMode(),
+					DSCP:      cfg.QoSDSCP(),
+					Duration:  cfg.Duration(),
+					Bandwidth: cfg.QoSBandwidth(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("QoS test failed for %s: %v", a.label, err)
+
+				default:
+					summary.Results = append(summary.Results, *result)
+					printQoSResult(result)
+				}
+			}
 		}
 	}
 
@@ -562,6 +582,52 @@ func printHTTPResult(result *common.TestResult) {
 
 	if result.MeanThroughput > 0 {
 		fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
+	}
+
+	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
+}
+
+func printQoSResult(result *common.TestResult) {
+	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
+	fmt.Println("  │                  QoS TEST RESULTS                    │")
+	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
+	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
+	fmt.Printf("  │ Data Transferred          │ %-23s │\n", common.FormatBytes(result.BytesSent))
+	fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
+	fmt.Printf("  │ Packets Sent              │ %-23d │\n", result.PacketsSent)
+	fmt.Printf("  │ Packets Received          │ %-23d │\n", result.PacketsReceived)
+
+	if result.PacketLoss > 0 {
+		fmt.Printf("  │ Packet Loss               │ %-23.2f%% │\n", result.PacketLoss)
+	}
+
+	if result.DSCPSent >= 0 {
+		fmt.Printf("  │ DSCP Sent                 │ %-23d │\n", result.DSCPSent)
+	}
+
+	switch {
+	case result.DSCPReceived >= 0:
+		fmt.Printf("  │ DSCP Received             │ %-23d │\n", result.DSCPReceived)
+
+	default:
+		fmt.Printf("  │ DSCP Received             │ %-23s │\n", "Unknown")
+	}
+
+	if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+		switch {
+		case result.DSCPRemarked:
+			fmt.Printf("  │ DSCP Status               │ %-23s │\n", "Remarked")
+
+		default:
+			fmt.Printf("  │ DSCP Status               │ %-23s │\n", "Unchanged")
+		}
+	}
+
+	if len(result.QoSResults) > 0 {
+		fmt.Printf("  │ QoS Test Mode             │ %-23s │\n", result.QoSResults["mode"])
+		if testedValues, ok := result.QoSResults["tested_dscp_values"]; ok {
+			fmt.Printf("  │ Tested DSCP Values        │ %-23v │\n", testedValues)
+		}
 	}
 
 	fmt.Println("  └───────────────────────────┴─────────────────────────┘")

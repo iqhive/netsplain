@@ -99,6 +99,17 @@ func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payloa
 	})
 }
 
+// RunQoSTest sends marked traffic to the UDP listener to measure how the path treats DSCP.
+func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6)
+	return a.client.RunQoSTest(common.QoSTestParams{
+		Mode:      mode,
+		DSCP:      dscp,
+		Duration:  duration,
+		Bandwidth: bandwidth,
+	})
+}
+
 func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
 	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6)
 
@@ -461,6 +472,67 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Serial,
 			params.Parallel,
 			params.Verbose,
+		)
+
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
+	})
+
+	mux.HandleFunc("/api/test/qos", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var params struct {
+			ServerAddr    string `json:"server_addr"`
+			ServerUDPPort int    `json:"server_udp_port"`
+			Mode          string `json:"mode"`
+			DSCP          int    `json:"dscp"`
+			Duration      int    `json:"duration"`
+			Bandwidth     int    `json:"bandwidth"`
+			Verbose       bool   `json:"verbose"`
+			UseTLS        bool   `json:"use_tls"`
+			UseIPv6       bool   `json:"use_ipv6"`
+		}
+
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		if params.Mode == "" {
+			params.Mode = "disabled"
+		}
+
+		if params.Mode != "disabled" && params.Mode != "default" && params.Mode != "specific" && params.Mode != "full" {
+			http.Error(w, "Invalid QoS mode. Must be one of: disabled, default, specific, full", http.StatusBadRequest)
+			return
+		}
+
+		if params.Mode == "specific" && (params.DSCP < 0 || params.DSCP > 63) {
+			http.Error(w, "Invalid DSCP value. Must be between 0 and 63 for specific mode", http.StatusBadRequest)
+			return
+		}
+
+		result, err := a.RunQoSTest(
+			r.Context(),
+			params.ServerAddr,
+			params.ServerUDPPort,
+			params.Mode,
+			params.DSCP,
+			params.Duration,
+			params.Bandwidth,
+			params.Verbose,
+			params.UseTLS,
+			params.UseIPv6,
 		)
 
 		if err != nil {

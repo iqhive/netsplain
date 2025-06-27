@@ -334,6 +334,9 @@ func (s *Server) handleUDPPackets() {
 		packetsReceived int64
 		expectedSeq     uint32
 		corrupted       int64
+		isQoSTest       bool
+		dscpReceived    int
+		dscpSent        int
 	}
 
 	sessions := make(map[string]*clientSession)
@@ -426,14 +429,51 @@ func (s *Server) handleUDPPackets() {
 			// Exclude the control datagram from the throughput and loss totals.
 			session.bytesReceived -= int64(n)
 			session.packetsReceived--
+			var testType common.TestType = common.UDPTest
+
+			if n >= 16 {
+				dscpSent := int(binary.BigEndian.Uint32(buffer[12:16]))
+				if dscpSent >= 0 && dscpSent <= 63 {
+					session.isQoSTest = true
+					session.dscpSent = dscpSent
+					testType = common.QoSTest
+
+					var network string
+					switch {
+					case s.udpConn.LocalAddr().(*net.UDPAddr).IP.To4() == nil:
+						network = "udp6"
+
+					default:
+						network = "udp4"
+					}
+
+					switch dscpReceived, err := s.getDSCP(s.udpConn, network); {
+					case err == nil && dscpReceived >= 0:
+						session.dscpReceived = dscpReceived
+
+					default:
+						session.dscpReceived = -1 // Unknown/failed to detect
+						if s.verbose && err != nil {
+							log.Printf("Failed to detect DSCP for %s: %v", addr.String(), err)
+						}
+					}
+				}
+			}
+
 			result := common.TestResult{
-				Type:            common.UDPTest,
+				Type:            testType,
 				StartTime:       session.startTime,
 				EndTime:         time.Now(),
 				Duration:        time.Since(session.startTime).Seconds(),
 				BytesReceived:   session.bytesReceived,
 				PacketsReceived: session.packetsReceived,
 				Corrupted:       session.corrupted,
+			}
+
+			if session.isQoSTest {
+				result.DSCPSent = session.dscpSent
+				result.DSCPReceived = session.dscpReceived
+				result.DSCPRemarked = (session.dscpSent != session.dscpReceived)
 			}
 
 			if n >= 12 {
@@ -463,9 +503,21 @@ func (s *Server) handleUDPPackets() {
 				packetLossStr = fmt.Sprintf("%.2f%%", result.PacketLoss)
 			}
 
-			log.Printf("UDP test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s",
-				addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
-				result.PacketsReceived, result.Corrupted, packetLossStr)
+			switch {
+			case session.isQoSTest:
+				dscpStatus := "unchanged"
+				if result.DSCPRemarked {
+					dscpStatus = fmt.Sprintf("remarked (%d→%d)", result.DSCPSent, result.DSCPReceived)
+				}
+				log.Printf("QoS test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s, DSCP=%s",
+					addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
+					result.PacketsReceived, result.Corrupted, packetLossStr, dscpStatus)
+
+			default:
+				log.Printf("UDP test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s",
+					addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
+					result.PacketsReceived, result.Corrupted, packetLossStr)
+			}
 		}
 
 		sessionsMu.Unlock()

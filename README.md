@@ -44,6 +44,15 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Integration**: Works with all supported protocols
 - **CLI Usage**: `--mtu_discovery`
 
+#### QoS/DSCP Validation Testing (Status: complete)
+- **Four Test Modes**: Disabled (default), default sampling, specific DSCP, full validation
+- **DSCP Marking**: Tags packets with specific DSCP values (0-63) and validates delivery
+- **Remarking Detection**: Detects when DSCP values are modified by network devices
+- **Major DSCP Values**: Tests CS0(0), CS1(8), CS2(16), CS3(24), CS4(32), CS5(40), EF(46), CS6(48)
+- **Cross-Platform**: Works on Linux, Windows, and macOS with graceful fallbacks
+- **Policy Compliance**: Exports detailed QoS policy compliance results in JSON
+- **CLI Usage**: `--qos --qos_mode full` or `--qos --qos_mode specific --qos_dscp 46`
+
 ### Network and Security Features
 
 #### IPv4/IPv6 Dual-Stack Support (Status: complete)
@@ -114,10 +123,14 @@ netsplain --server --api_address 0.0.0.0:5200 --api_key your-secret-key --verbos
 netsplain --client 192.168.1.10:5201
 
 # Comprehensive test suite
-netsplain --client 192.168.1.10 --tcp --udp --quic --mtu_discovery --parallel 4 --duration 30
+netsplain --client 192.168.1.10 --tcp --udp --quic --mtu_discovery --qos --qos_mode full --parallel 4 --duration 30
 
 # UDP performance test
 netsplain --client 192.168.1.10 --udp --udp_bandwidth 1000 --udp_packet 1470 --duration 10
+
+# QoS/DSCP validation tests
+netsplain --client 192.168.1.10 --qos --qos_mode full --qos_bandwidth 100 --duration 15
+netsplain --client 192.168.1.10 --qos --qos_mode specific --qos_dscp 46 --duration 10
 
 # QUIC with result export
 netsplain --client example.com --quic --export_results results.json --json
@@ -142,6 +155,7 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 - `--udp` - Run UDP tests (default: false)
 - `--quic` - Run QUIC tests (default: false)
 - `--mtu_discovery` - Run MTU discovery (default: false)
+- `--qos` - Run QoS/DSCP validation tests (default: false)
 - `--parallel` - Parallel connections (default: 1)
 - `--duration` - Test duration in seconds (default: 10)
 
@@ -149,6 +163,11 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 - `--tcp_buffer` - TCP buffer size in KB (default: 128)
 - `--udp_packet` - UDP packet size in bytes (default: 1470)
 - `--udp_bandwidth` - UDP target bandwidth in Mbps (default: 1000)
+
+#### QoS/DSCP Options
+- `--qos_mode` - QoS test mode: disabled, default, specific, full (default: "disabled")
+- `--qos_dscp` - Specific DSCP value to test (0-63, default: 0)
+- `--qos_bandwidth` - QoS test bandwidth in Mbps (default: 100)
 
 #### Security Options
 - `--use_tls` - Enable TLS encryption (default: false)
@@ -170,7 +189,56 @@ The API supports role-based access, per-client request limits, and audit logging
 
 ## Roadmap Features
 
+### Recently Completed
+- **QoS / DSCP Validation Mode** - Tag generated packets with specific DSCP/PCP values and verify whether they arrive unchanged, are remarked, or experience preferential treatment (Status: complete)
+
 ### Planned Enhancements
+
+#### Smart Auto-Tuning & Recommendations (Status: planned)
+- During (or after) a test, NetSplain analyses kernel TCP parameters, NIC off-loads, queue lengths, and buffer sizes on both ends and emits concrete "sysctl / ethtool" suggestions to reach the measured line-rate
+- CLI flag: `--auto_tune` or API endpoint `/advice`
+- Helps users turn raw metrics into actionable performance improvements
+
+#### Layer-7 Application Profiles (Synthetic Workloads) (Status: planned)
+- Simulate realistic traffic patterns for web browsing, bulk HTTPS, VoIP (RTP), video streaming, or gaming
+- Lets engineers measure "quality-of-experience" under DPI or QoS devices, not just raw throughput
+- CLI: `--profile http|voip|video --concurrency 50`
+
+#### Integrated Packet Capture & PCAP Export (Status: planned)
+- While a test runs, NetSplain can mirror frames to a ring-buffer using libpcap / AF_PACKET / XDP and write a filtered PCAP file that aligns frame timestamps with test phases
+- CLI: `--pcap /tmp/capture.pcap --pcap_filter "tcp port 5201"`
+- Great for deep-dive debugging without requiring tcpdump to be pre-installed
+
+#### Adaptive Traffic Shaping / Impairment Injection (Status: planned)
+- Client can intentionally vary bandwidth, induce delay, jitter, reorder, or drop packets to emulate congested or lossy links (think "tc netem" but portable and cross-platform)
+- Useful for validating application resilience or SD-WAN fail-over
+- CLI: `--impair loss=0.5%,delay=50ms,jitter=10ms`
+
+#### BPF/XDP-Powered Inline Metrics (Status: planned)
+- For Linux servers, attach eBPF programs to collect per-flow RTT, retransmits, queueing delay, and kernel drop reasons with near-zero overhead
+- Results merged into NetSplain's JSON output
+- Option: `--use_bpf true` (falls back gracefully on unsupported OS)
+
+#### Interactive Curses-Based TUI ("ncurseplain") (Status: planned)
+- A full-screen terminal UI that shows live throughput graphs, per-stream stats, and colored alerts without needing a browser
+- Works over SSH in low-bandwidth environments
+- CLI: `netsplain top` or `netsplain --tui`
+
+#### Cloud & Container Orchestrator Plugins (Status: planned)
+- Helm chart for Kubernetes and Terraform module for AWS/GCP/Azure that spin up ephemeral NetSplain agents, run tests across pods / regions, then auto-destroy
+- API first design: `/k8s/deploy`, `/k8s/run`, `/k8s/collect`
+
+#### Public Reference Node Directory (Opt-In) (Status: planned)
+- A hosted service listing volunteer or corporate NetSplain servers world-wide
+- CLI: `netsplain discover --location "Frankfurt"` to retrieve reachable endpoints for benchmarking against the Internet "edge"
+- Encourages community collaboration and produces broader comparative data
+
+#### Machine-Learning Anomaly Detection & Alerting (Status: planned)
+- When scheduled or continuous tests are running, NetSplain learns a baseline and raises alerts (webhook / e-mail / Slack) when jitter, loss, or RTT deviates beyond an adaptive threshold
+- Requires a lightweight embedded model (e.g., Holt-Winters or Facebook Prophet) so it can run offline
+- Config: `--anomaly_alert --alert_webhook https://hooks.example.com/net`
+
+### Planned features
 - **Web UI Dashboard** - Real-time visualization and control interface (Status: planned)
 - **Scheduled Testing** - Automated testing with result storage and trending (Status: planned)
 - **Export Formats** - CSV, InfluxDB, Prometheus integration (Status: planned)
@@ -223,6 +291,12 @@ curl -X POST http://localhost:5200/api/test/tcp \
   -H "X-API-Key: test-key-123" \
   -H "Content-Type: application/json" \
   -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "large", "duration": 10}'
+
+# Run QoS test via API
+curl -X POST http://localhost:5200/api/test/qos \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "localhost", "server_udp_port": 5202, "mode": "specific", "dscp": 46, "duration": 10, "bandwidth": 100}'
 ```
 
 ## Configuration File
@@ -243,6 +317,10 @@ NetSplain supports configuration via `netsplain.json`:
   "udp": false,
   "quic": false,
   "mtu_discovery": false,
+  "qos": false,
+  "qos_mode": "disabled",
+  "qos_dscp": 0,
+  "qos_bandwidth": 100,
   "use_ipv6": true,
   "use_tls": false,
   "api_address": "0.0.0.0:5200",
@@ -275,8 +353,20 @@ netsplain --server --use_tls --tls_cert server.crt --tls_key server.key
 netsplain --client secure-server.example.com --tcp --quic --use_tls
 ```
 
+### QoS/DSCP Policy Validation
+```bash
+# Full QoS validation testing all major DSCP values
+netsplain --client qos-server.example.com --qos --qos_mode full --export_results qos-compliance.json
+
+# Test specific DSCP value (EF - Expedited Forwarding)
+netsplain --client firewall.example.com --qos --qos_mode specific --qos_dscp 46 --verbose
+
+# Default QoS sampling with regular traffic
+netsplain --client router.example.com --qos --qos_mode default --tcp --udp
+```
+
 ### Automated Testing
 ```bash
 # JSON output for automation
-netsplain --client test-server --tcp --udp --json --export_results "results-$(date +%Y%m%d-%H%M%S).json"
+netsplain --client test-server --tcp --udp --qos --qos_mode full --json --export_results "results-$(date +%Y%m%d-%H%M%S).json"
 ```

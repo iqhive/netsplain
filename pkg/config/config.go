@@ -38,6 +38,11 @@ type Config struct {
 
 	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
 
+	QoSTest      func() bool   `cfggo:"qos" default:"false" help:"Run QoS/DSCP validation tests"`
+	QoSMode      func() string `cfggo:"qos_mode" default:"disabled" help:"QoS test mode: disabled, default, specific, full"`
+	QoSDSCP      func() int    `cfggo:"qos_dscp" default:"0" help:"Specific DSCP value to test (0-63)"`
+	QoSBandwidth func() int    `cfggo:"qos_bandwidth" default:"100" help:"QoS test bandwidth in Mbps"`
+
 	ExportResults func() string `cfggo:"export_results" default:"" help:"Export results to the specified JSON file"`
 
 	MTUDiscovery func() bool `cfggo:"mtu_discovery" default:"false" help:"Run MTU discovery"`
