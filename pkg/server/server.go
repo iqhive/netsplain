@@ -155,7 +155,7 @@ func (s *Server) Start() error {
 		udpAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.udpPort)
 
 	default:
-		udpAddrStr = tcpAddr
+		udpAddrStr = net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.udpPort))
 	}
 
 	udpAddr, err := net.ResolveUDPAddr(udpNetwork, udpAddrStr)
@@ -245,9 +245,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		Parallel    int             `json:"parallel"`
 		Duration    int             `json:"duration"`
 		BufferSize  int             `json:"buffer_size"`
+		UploadEOF   bool            `json:"upload-eof,omitempty"`
 		UseFastOpen bool            `json:"use_fast_open,omitempty"`
 		MTUHint     int             `json:"mtu_hint,omitempty"`
-		UploadEOF   bool            `json:"upload-eof,omitempty"`
 	}
 
 	decoder := json.NewDecoder(conn)
@@ -366,7 +366,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 						deadline = quiet
 					}
 				}
-				_ = conn.SetReadDeadline(deadline)
+				conn.SetReadDeadline(deadline)
 				n, err := conn.Read(buffer)
 				if n > 0 {
 					if bytesReceived == 0 {
@@ -380,7 +380,6 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			}
 			finish()
 			return
-
 		default:
 			if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 				log.Printf("Error setting read deadline: %v", err)

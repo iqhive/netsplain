@@ -4,7 +4,6 @@ package client
 
 import (
 	"net"
-	"syscall"
 )
 
 func enableTCPFastOpen(conn net.Conn) error {

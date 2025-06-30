@@ -191,7 +191,10 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
+	samplerDone := make(chan struct{})
+	defer func() { cancel(); <-samplerDone }()
 	go func() {
+		defer close(samplerDone)
 		ticker := time.NewTicker(time.Duration(monitoringInterval) * time.Second)
 		defer ticker.Stop()
 
@@ -290,7 +293,14 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
 	}
 
-	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
+	if totalResult.Duration > 0 {
+		totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
+		if len(totalResult.IntervalMetrics) == 0 {
+			totalResult.MinThroughput = totalResult.MeanThroughput
+			totalResult.MedianThroughput = totalResult.MeanThroughput
+			totalResult.MaxThroughput = totalResult.MeanThroughput
+		}
+	}
 	return &totalResult, nil
 }
 
@@ -386,7 +396,6 @@ func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, parallel 
 		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
 	}
 
-	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
 	return &totalResult, nil
 }
 
@@ -592,7 +601,6 @@ func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, parallel 
 		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
 	}
 
-	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
 	return &totalResult, nil
 }
 
@@ -643,9 +651,7 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testType common.TestType, 
 		Buffer      int             `json:"buffer_size"`
 		UseFastOpen bool            `json:"use_fast_open"`
 		MTUHint     int             `json:"mtu_hint"`
-		UploadEOF   bool            `json:"upload-eof,omitempty"`
 	}{
-		UploadEOF:   true,
 		Type:        testType,
 		Size:        size,
 		Parallel:    parallel,
@@ -685,15 +691,6 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testType common.TestType, 
 				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
 			}
 
-			if ack["upload-eof"] == "true" {
-				// Send EOF on the upload side while keeping the result stream readable.
-				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
-					if err := cw.CloseWrite(); err != nil {
-						return nil, err
-					}
-				}
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)
@@ -856,9 +853,7 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testType common.TestType, 
 		Buffer      int             `json:"buffer_size"`
 		UseFastOpen bool            `json:"use_fast_open"`
 		MTUHint     int             `json:"mtu_hint"`
-		UploadEOF   bool            `json:"upload-eof,omitempty"`
 	}{
-		UploadEOF:   true,
 		Type:        testType,
 		Size:        size,
 		Parallel:    parallel,
@@ -898,15 +893,6 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testType common.TestType, 
 				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
 			}
 
-			if ack["upload-eof"] == "true" {
-				// Send EOF on the upload side while keeping the result stream readable.
-				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
-					if err := cw.CloseWrite(); err != nil {
-						return nil, err
-					}
-				}
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)
@@ -990,22 +976,20 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 	}
 
 	testParams := struct {
-		Type      common.TestType `json:"type"`
-		Size      common.TestSize `json:"size"`
-		Parallel  int             `json:"parallel"`
-		Duration  int             `json:"duration"`
-		Buffer    int             `json:"buffer_size"`
-		UploadEOF bool            `json:"upload-eof,omitempty"`
+		Type     common.TestType `json:"type"`
+		Size     common.TestSize `json:"size"`
+		Parallel int             `json:"parallel"`
+		Duration int             `json:"duration"`
+		Buffer   int             `json:"buffer_size"`
 	}{
-		UploadEOF: true,
-		Type:      testType,
-		Size:      size,
-		Parallel:  parallel,
-		Duration:  duration,
-		Buffer:    bufferSize,
+		Type:     testType,
+		Size:     size,
+		Parallel: parallel,
+		Duration: duration,
+		Buffer:   bufferSize,
 	}
 
-	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
+	if err := encodeUploadRequest(conn, testParams); err != nil {
 		return nil, fmt.Errorf("failed to send test parameters: %w", err)
 	}
 
@@ -1021,7 +1005,7 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
-	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), uploadDataDuration(duration, ack))
 	defer dataCancel()
 
 	bytesSent := int64(0)
@@ -1059,13 +1043,13 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 
 			if ack["upload-eof"] == "true" {
 				// Send EOF on the upload side while keeping the result stream readable.
-				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
-					if err := cw.CloseWrite(); err != nil {
+				if half, ok := conn.(interface{ CloseWrite() error }); ok {
+					if err := half.CloseWrite(); err != nil {
 						return nil, err
 					}
 				}
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)
@@ -1162,22 +1146,20 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 	}
 
 	testParams := struct {
-		Type      common.TestType `json:"type"`
-		Size      common.TestSize `json:"size"`
-		Parallel  int             `json:"parallel"`
-		Duration  int             `json:"duration"`
-		Buffer    int             `json:"buffer_size"`
-		UploadEOF bool            `json:"upload-eof,omitempty"`
+		Type     common.TestType `json:"type"`
+		Size     common.TestSize `json:"size"`
+		Parallel int             `json:"parallel"`
+		Duration int             `json:"duration"`
+		Buffer   int             `json:"buffer_size"`
 	}{
-		UploadEOF: true,
-		Type:      testType,
-		Size:      size,
-		Parallel:  parallel,
-		Duration:  duration,
-		Buffer:    bufferSize,
+		Type:     testType,
+		Size:     size,
+		Parallel: parallel,
+		Duration: duration,
+		Buffer:   bufferSize,
 	}
 
-	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
+	if err := encodeUploadRequest(conn, testParams); err != nil {
 		return nil, fmt.Errorf("failed to send test parameters: %w", err)
 	}
 
@@ -1193,7 +1175,7 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
-	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), uploadDataDuration(duration, ack))
 	defer dataCancel()
 
 	bytesSent := int64(0)
@@ -1231,13 +1213,13 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 
 			if ack["upload-eof"] == "true" {
 				// Send EOF on the upload side while keeping the result stream readable.
-				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
-					if err := cw.CloseWrite(); err != nil {
+				if half, ok := conn.(interface{ CloseWrite() error }); ok {
+					if err := half.CloseWrite(); err != nil {
 						return nil, err
 					}
 				}
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			var result common.TestResult
 			if err := json.NewDecoder(conn).Decode(&result); err != nil {
 				return nil, fmt.Errorf("failed to receive test result: %w", err)

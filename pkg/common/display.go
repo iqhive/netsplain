@@ -3,10 +3,9 @@ package common
 
 import (
 	"fmt"
+	"golang.org/x/term"
 	"os"
 	"strings"
-	"syscall"
-	"unsafe"
 )
 
 const (
@@ -437,17 +436,7 @@ func getTotalPacketsReceived(results []TestResult) int64 {
 	return total
 }
 
-func isTerminal() bool {
-	fd := int(os.Stdout.Fd())
-
-	var stat syscall.Stat_t
-	err := syscall.Fstat(fd, &stat)
-	if err != nil {
-		return false
-	}
-
-	return (stat.Mode & syscall.S_IFMT) == syscall.S_IFCHR
-}
+func isTerminal() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
 
 func PrintProgress(progress TestProgress) {
 	if !isTerminal() {
@@ -504,33 +493,14 @@ func ClearProgress() {
 	fmt.Printf("\r\033[K")
 }
 
-func getTerminalWidth() int {
-	type winsize struct {
-		Row    uint16
-		Col    uint16
-		Xpixel uint16
-		Ypixel uint16
-	}
-
-	ws := &winsize{}
-
-	_, _, err := syscall.Syscall(syscall.SYS_IOCTL,
-		uintptr(os.Stdout.Fd()),
-		tiocgwinsz,
-		uintptr(unsafe.Pointer(ws)))
-
-	if err != 0 {
+func getTerminalWidth() int { return terminalWidth(int(os.Stdout.Fd())) }
+func terminalWidth(fd int) int {
+	width, _, err := term.GetSize(fd)
+	if err != nil || width <= 0 {
 		return 78
 	}
-
-	if ws.Col == 0 {
-		return 78
-	}
-
-	width := int(ws.Col)
 	if width > 78 {
-		width = 78
+		return 78
 	}
-
 	return width
 }

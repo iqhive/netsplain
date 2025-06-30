@@ -20,6 +20,8 @@ func TestMeasurementAcceptance(t *testing.T) {
 				t.Fatalf("start measurement server: %v", err)
 			}
 			defer s.Stop()
+			tlsPort := 0
+			_ = tlsPort
 			tcpPort := s.tcpListener.Addr().(*net.TCPAddr).Port
 			udpPort := s.udpConn.LocalAddr().(*net.UDPAddr).Port
 			_ = udpPort
