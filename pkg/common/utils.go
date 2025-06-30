@@ -89,12 +89,41 @@ func CalculateJitterStatistics(latencies []float64) (min, mean, median, max, p95
 	return min, mean, median, max, p95, p99
 }
 
+// CalculateIntervalStatistics summarises interval throughput and uses only positive latencies for the latency statistics.
+func CalculateIntervalStatistics(intervals []IntervalMetric) (minThroughput, avgThroughput, maxThroughput float64, minLatency, avgLatency, maxLatency float64) {
+	if len(intervals) == 0 {
+		return 0, 0, 0, 0, 0, 0
+	}
+
+	throughputs := make([]float64, 0, len(intervals))
+	latencies := make([]float64, 0, len(intervals))
+
+	for _, interval := range intervals {
+		if interval.Throughput > 0 {
+			throughputs = append(throughputs, interval.Throughput)
+		}
+		if interval.Latency > 0 {
+			latencies = append(latencies, interval.Latency)
+		}
+	}
+
+	if len(throughputs) > 0 {
+		minThroughput, avgThroughput, _, maxThroughput = CalculateStatistics(throughputs)
+	}
+
+	if len(latencies) > 0 {
+		minLatency, avgLatency, _, maxLatency = CalculateStatistics(latencies)
+	}
+
+	return minThroughput, avgThroughput, maxThroughput, minLatency, avgLatency, maxLatency
+}
+
 // BytesToMbps converts the byte count over an interval in seconds to megabits per second.
 func BytesToMbps(bytes int64, durationSeconds float64) float64 {
 	bits := float64(bytes) * 8
 	mbits := bits / 1000000
 	mbps := mbits / durationSeconds
-	return math.Round(mbps*100) / 100
+	return mbps
 }
 
 // FormatDuration selects a unit from nanoseconds through minutes for display.
@@ -143,6 +172,36 @@ func FormatThroughput(mbps float64) string {
 	default:
 		return fmt.Sprintf("%.2f Gbps", mbps/1000)
 	}
+}
+
+// FormatThroughputDual formats throughput in both bytes per second and bits per second
+func FormatThroughputDual(bytes int64, durationSeconds float64) string {
+	if durationSeconds <= 0 {
+		return "0 MB/s (0 Mbps)"
+	}
+
+	bytesPerSecond := float64(bytes) / durationSeconds
+
+	// Format bytes per second (MB/s, KB/s, GB/s)
+	var bytesStr string
+	switch {
+	case bytesPerSecond < 1024:
+		bytesStr = fmt.Sprintf("%.2f B/s", bytesPerSecond)
+
+	case bytesPerSecond < 1024*1024:
+		bytesStr = fmt.Sprintf("%.2f KB/s", bytesPerSecond/1024)
+
+	case bytesPerSecond < 1024*1024*1024:
+		bytesStr = fmt.Sprintf("%.2f MB/s", bytesPerSecond/(1024*1024))
+
+	default:
+		bytesStr = fmt.Sprintf("%.2f GB/s", bytesPerSecond/(1024*1024*1024))
+	}
+
+	mbps := BytesToMbps(bytes, durationSeconds)
+	bitsStr := FormatThroughput(mbps)
+
+	return fmt.Sprintf("%s (%s)", bytesStr, bitsStr)
 }
 
 // ExportResultsToFile writes the summary as indented JSON, creating parent directories as needed.

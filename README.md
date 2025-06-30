@@ -26,6 +26,15 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Configuration**: Adjustable test duration, buffer size, and parallelism
 - **CLI Usage**: `--tcp --parallel 4 --duration 30 --tcp_buffer 256`
 
+#### TCP Fast Open Testing (Status: complete)
+- **Protocol Enhancement**: RFC 7413 TCP Fast Open for reduced connection latency
+- **Platform Support**: Linux native implementation with graceful fallbacks on other platforms
+- **TLS Integration**: Fast Open with TLS 1.3 including 0-RTT and 1-RTT session resumption
+- **MTU Optimization**: Intelligent MTU discovery with hinting from TCP MSS+40 bytes
+- **Success Detection**: Validates actual Fast Open usage vs. standard 3-way handshake
+- **Cross-Platform**: Userspace fallback implementation when kernel support unavailable
+- **CLI Usage**: `--tcp_fastopen --tls_fastopen --mtu_hint 1450`
+
 #### UDP Performance Testing (Status: complete)
 - **Packet Sizes**: Small (128B), Medium (512B), Large (1470B) packets
 - **Metrics**: Throughput, packet loss, corruption statistics, delay analysis
@@ -40,9 +49,11 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 
 #### MTU Discovery (Status: complete)
 - **Algorithm**: Binary search for optimal Maximum Transmission Unit
+- **Intelligent Hinting**: Uses TCP MSS+40 bytes as starting point for faster discovery
 - **Bidirectional**: Tests path MTU in both directions
-- **Integration**: Works with all supported protocols
-- **CLI Usage**: `--mtu_discovery`
+- **Fast Open Integration**: Specialized MTU testing for TCP Fast Open connections
+- **Interface Detection**: Automatically detects interface MTU as upper bound
+- **CLI Usage**: `--mtu_discovery --mtu_hint 1450`
 
 #### QoS/DSCP Validation Testing (Status: complete)
 - **Four Test Modes**: Disabled (default), default sampling, specific DSCP, full validation
@@ -123,7 +134,7 @@ netsplain --server --api_address 0.0.0.0:5200 --api_key your-secret-key --verbos
 netsplain --client 192.168.1.10:5201
 
 # Comprehensive test suite
-netsplain --client 192.168.1.10 --tcp --udp --quic --mtu_discovery --qos --qos_mode full --parallel 4 --duration 30
+netsplain --client 192.168.1.10 --tcp --tcp_fastopen --tls_fastopen --udp --quic --mtu_discovery --qos --qos_mode full --parallel 4 --duration 30
 
 # UDP performance test
 netsplain --client 192.168.1.10 --udp --udp_bandwidth 1000 --udp_packet 1470 --duration 10
@@ -134,6 +145,12 @@ netsplain --client 192.168.1.10 --qos --qos_mode specific --qos_dscp 46 --durati
 
 # QUIC with result export
 netsplain --client example.com --quic --export_results results.json --json
+
+# TCP Fast Open performance testing
+netsplain --client 192.168.1.10 --tcp_fastopen --mtu_hint 1450 --parallel 2 --duration 15
+
+# TLS Fast Open with session resumption
+netsplain --client 192.168.1.10 --tls_fastopen --tls_session_resume --duration 10
 
 # IPv4-only testing
 netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
@@ -152,9 +169,12 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 
 #### Test Configuration
 - `--tcp` - Run TCP tests (default: true)
+- `--tcp_fastopen` - Run TCP Fast Open tests (default: false)
+- `--tls_fastopen` - Run TLS with TCP Fast Open tests (default: false)
 - `--udp` - Run UDP tests (default: false)
 - `--quic` - Run QUIC tests (default: false)
 - `--mtu_discovery` - Run MTU discovery (default: false)
+- `--mtu_hint` - MTU hint for testing in bytes (0 = auto-detect from TCP MSS, default: 0)
 - `--qos` - Run QoS/DSCP validation tests (default: false)
 - `--parallel` - Parallel connections (default: 1)
 - `--duration` - Test duration in seconds (default: 10)
@@ -173,6 +193,8 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 - `--use_tls` - Enable TLS encryption (default: false)
 - `--tls_cert` - Path to TLS certificate file
 - `--tls_key` - Path to TLS private key file
+- `--tls_verify_cert` - Verify TLS certificates (default: false)
+- `--tls_session_resume` - Enable TLS session resumption for Fast Open (default: true)
 - `--api_key` - API key for HTTP API authentication
 
 #### Output Options
@@ -271,8 +293,8 @@ netsplain --server --api_address 0.0.0.0:5200 --api_key test-key-123
 # Terminal 2: Basic TCP test
 netsplain --client localhost:5201
 
-# Comprehensive test suite
-netsplain --client localhost --tcp --udp --quic --mtu_discovery --export_results results.json
+# Comprehensive test suite with Fast Open
+netsplain --client localhost --tcp --tcp_fastopen --tls_fastopen --udp --quic --mtu_discovery --export_results results.json
 
 # Performance testing with custom parameters
 netsplain --client localhost --tcp --parallel 8 --duration 60 --tcp_buffer 512
@@ -291,6 +313,18 @@ curl -X POST http://localhost:5200/api/test/tcp \
   -H "X-API-Key: test-key-123" \
   -H "Content-Type: application/json" \
   -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "large", "duration": 10}'
+
+# Run TCP Fast Open test via API
+curl -X POST http://localhost:5200/api/test/tcp_fastopen \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "large", "duration": 10, "mtu_hint": 1450}'
+
+# Run TLS Fast Open test via API
+curl -X POST http://localhost:5200/api/test/tls_fastopen \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "medium", "duration": 10, "tls_verify_cert": false, "tls_session_resume": true}'
 
 # Run QoS test via API
 curl -X POST http://localhost:5200/api/test/qos \
@@ -335,7 +369,10 @@ NetSplain supports configuration via `netsplain.json`:
 ### Network Performance Baseline
 ```bash
 # Establish baseline performance between two hosts
-netsplain --client production-server.example.com --tcp --udp --parallel 4 --duration 30 --export_results baseline.json
+netsplain --client production-server.example.com --tcp --tcp_fastopen --udp --parallel 4 --duration 30 --export_results baseline.json
+
+# TCP Fast Open latency optimization testing
+netsplain --client production-server.example.com --tcp_fastopen --tls_fastopen --mtu_hint 1450 --duration 15 --export_results fastopen-baseline.json
 ```
 
 ### IPv6 Performance Comparison

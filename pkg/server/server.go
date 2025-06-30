@@ -2,14 +2,21 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"math/big"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -64,18 +71,32 @@ func (s *Server) Start() error {
 
 	switch {
 	case s.useTLS:
-		if s.tlsCertFile == "" || s.tlsKeyFile == "" {
-			return fmt.Errorf("TLS cert and key files must be provided when TLS is enabled")
-		}
+		var cert tls.Certificate
+		var err error
 
-		cert, err := tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
-		if err != nil {
-			return fmt.Errorf("failed to load TLS certificates: %w", err)
+		switch {
+		case s.tlsCertFile == "" || s.tlsKeyFile == "":
+			if s.verbose {
+				log.Printf("No TLS cert/key files provided, generating self-signed certificate")
+			}
+			cert, err = s.generateSelfSignedCert()
+			if err != nil {
+				return fmt.Errorf("failed to generate self-signed certificate: %w", err)
+			}
+
+		default:
+			cert, err = tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
+			if err != nil {
+				return fmt.Errorf("failed to load TLS certificates: %w", err)
+			}
 		}
 
 		tlsConfig := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
+			Certificates:           []tls.Certificate{cert},
+			MinVersion:             tls.VersionTLS13,
+			MaxVersion:             tls.VersionTLS13,
+			SessionTicketsDisabled: false,
+			ClientSessionCache:     nil,
 		}
 
 		listener, err = tls.Listen("tcp", tcpAddr, tlsConfig)
@@ -90,6 +111,16 @@ func (s *Server) Start() error {
 		}
 	}
 	s.tcpListener = listener
+
+	switch err := enableTCPFastOpenListener(listener); {
+	case err != nil:
+		if s.verbose {
+			log.Printf("Warning: Failed to enable TCP Fast Open on listener: %v", err)
+		}
+
+	case s.verbose && isTCPFastOpenSupported():
+		log.Printf("TCP Fast Open enabled on listener")
+	}
 
 	var udpNetwork string
 	var ipAddress string
@@ -203,9 +234,21 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer conn.Close()
 
 	clientAddr := conn.RemoteAddr().String()
+
+	connectionStart := time.Now()
+
 	log.Printf("New TCP connection from %s", clientAddr)
 
-	var testParams common.TCPTestParams
+	var testParams struct {
+		Type        common.TestType `json:"type"`
+		Size        common.TestSize `json:"size"`
+		Parallel    int             `json:"parallel"`
+		Duration    int             `json:"duration"`
+		BufferSize  int             `json:"buffer_size"`
+		UseFastOpen bool            `json:"use_fast_open,omitempty"`
+		MTUHint     int             `json:"mtu_hint,omitempty"`
+		UploadEOF   bool            `json:"upload-eof,omitempty"`
+	}
 
 	decoder := json.NewDecoder(conn)
 	if err := decoder.Decode(&testParams); err != nil {
@@ -213,18 +256,38 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		return
 	}
 
-	log.Printf("TCP test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB",
-		testParams.Size, testParams.Parallel, testParams.Duration, testParams.BufferSize)
+	tcpParams := common.TCPTestParams{
+		Size:        testParams.Size,
+		Parallel:    testParams.Parallel,
+		Duration:    testParams.Duration,
+		BufferSize:  testParams.BufferSize,
+		UseFastOpen: testParams.UseFastOpen,
+		MTUHint:     testParams.MTUHint,
+	}
+
+	testTypeStr := "TCP"
+	switch {
+	case testParams.Type == common.TCPFastOpenTest:
+		testTypeStr = "TCP Fast Open"
+
+	case testParams.Type == common.TLSFastOpenTest:
+		testTypeStr = "TLS Fast Open"
+	}
+
+	log.Printf("%s test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB, FastOpen=%v, MTUHint=%d",
+		testTypeStr, tcpParams.Size, tcpParams.Parallel, tcpParams.Duration, tcpParams.BufferSize, tcpParams.UseFastOpen, tcpParams.MTUHint)
 
 	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready", "upload-eof": fmt.Sprint(testParams.UploadEOF)}); err != nil {
 		log.Printf("Error sending acknowledgment: %v", err)
 		return
 	}
 
-	if testParams.BufferSize > 0 {
-		bufSize := testParams.BufferSize * 1024
-		if err := tcpSocket(conn).SetReadBuffer(bufSize); err != nil {
-			log.Printf("Error setting read buffer size: %v", err)
+	if tcpParams.BufferSize > 0 {
+		bufSize := tcpParams.BufferSize * 1024
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			if err := tcpConn.SetReadBuffer(bufSize); err != nil {
+				log.Printf("Error setting read buffer size: %v", err)
+			}
 		}
 	}
 
@@ -232,7 +295,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	firstByteTime := time.Time{}
 	bytesReceived := int64(0)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(testParams.Duration)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tcpParams.Duration)*time.Second)
 	defer cancel()
 
 	buffer := make([]byte, 64*1024)
@@ -240,19 +303,30 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	finish := func() {
 		endTime := time.Now()
 		duration := time.Since(startTime).Seconds()
-		throughput := float64(bytesReceived) / duration / 1024 / 1024
 
-		log.Printf("TCP test completed: Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%.2f MB/s",
-			testParams.Size, testParams.Parallel, duration, float64(bytesReceived)/1024/1024, throughput)
+		log.Printf("%s test completed: Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%s",
+			testTypeStr, tcpParams.Size, tcpParams.Parallel, duration, float64(bytesReceived)/1024/1024, common.FormatThroughputDual(bytesReceived, duration))
 
 		result := common.TestResult{
-			Type:          common.TCPTest,
-			Size:          testParams.Size,
-			Parallel:      testParams.Parallel,
+			Type:          testParams.Type,
+			Size:          tcpParams.Size,
+			Parallel:      tcpParams.Parallel,
 			StartTime:     startTime,
 			EndTime:       endTime,
 			Duration:      duration,
 			BytesReceived: bytesReceived,
+			MTUHint:       tcpParams.MTUHint,
+		}
+
+		if tcpParams.UseFastOpen {
+			fastOpenDetected := !firstByteTime.IsZero() && firstByteTime.Sub(connectionStart) < 5*time.Millisecond
+			result.FastOpenSuccessful = fastOpenDetected
+			result.FastOpenDataSent = bytesReceived // Server perspective: data received
+
+			if s.verbose {
+				log.Printf("Fast Open detection: first byte at %v after connection, detected=%v",
+					firstByteTime.Sub(connectionStart), fastOpenDetected)
+			}
 		}
 
 		if !firstByteTime.IsZero() {
@@ -261,6 +335,20 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		if err := json.NewEncoder(conn).Encode(result); err != nil {
 			log.Printf("Error sending result: %v", err)
+		}
+
+		switch tcpConn, ok := conn.(*net.TCPConn); {
+		case ok:
+
+			if err := tcpConn.CloseWrite(); err != nil {
+				log.Printf("Error closing write side of TCP connection: %v", err)
+			}
+
+			time.Sleep(200 * time.Millisecond)
+
+		default:
+
+			time.Sleep(200 * time.Millisecond)
 		}
 		return
 
@@ -323,6 +411,74 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			bytesReceived += int64(n)
 		}
 	}
+}
+
+func (s *Server) generateSelfSignedCert() (tls.Certificate, error) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to generate private key: %w", err)
+	}
+
+	notBefore := time.Now()
+	notAfter := notBefore.Add(24 * time.Hour)
+
+	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to generate serial number: %w", err)
+	}
+
+	template := x509.Certificate{
+		SerialNumber: serialNumber,
+		Subject: pkix.Name{
+			Organization: []string{"NetSplain Server"},
+		},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:              []string{"localhost"},
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to create certificate: %w", err)
+	}
+
+	certFile, err := os.CreateTemp("", "netsplain-cert-*.pem")
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to create temp cert file: %w", err)
+	}
+	defer os.Remove(certFile.Name())
+
+	keyFile, err := os.CreateTemp("", "netsplain-key-*.pem")
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to create temp key file: %w", err)
+	}
+	defer os.Remove(keyFile.Name())
+
+	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to write certificate: %w", err)
+	}
+	certFile.Close()
+
+	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to marshal private key: %w", err)
+	}
+	if err := pem.Encode(keyFile, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to write private key: %w", err)
+	}
+	keyFile.Close()
+
+	cert, err := tls.LoadX509KeyPair(certFile.Name(), keyFile.Name())
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to load generated certificate: %w", err)
+	}
+
+	return cert, nil
 }
 
 func (s *Server) handleUDPPackets() {
@@ -509,14 +665,14 @@ func (s *Server) handleUDPPackets() {
 				if result.DSCPRemarked {
 					dscpStatus = fmt.Sprintf("remarked (%d→%d)", result.DSCPSent, result.DSCPReceived)
 				}
-				log.Printf("QoS test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s, DSCP=%s",
+				log.Printf("QoS test completed for %s: Duration=%.2fs, Received=%.2f MB, Throughput=%s, Packets=%d, Corrupted=%d, Loss=%s, DSCP=%s",
 					addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
-					result.PacketsReceived, result.Corrupted, packetLossStr, dscpStatus)
+					common.FormatThroughputDual(result.BytesReceived, result.Duration), result.PacketsReceived, result.Corrupted, packetLossStr, dscpStatus)
 
 			default:
-				log.Printf("UDP test completed for %s: Duration=%.2fs, Received=%.2f MB, Packets=%d, Corrupted=%d, Loss=%s",
+				log.Printf("UDP test completed for %s: Duration=%.2fs, Received=%.2f MB, Throughput=%s, Packets=%d, Corrupted=%d, Loss=%s",
 					addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
-					result.PacketsReceived, result.Corrupted, packetLossStr)
+					common.FormatThroughputDual(result.BytesReceived, result.Duration), result.PacketsReceived, result.Corrupted, packetLossStr)
 			}
 		}
 

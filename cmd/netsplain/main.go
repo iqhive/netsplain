@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,12 +18,21 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
 	"github.com/iqhive/netsplain/pkg/server"
+	"github.com/iqhive/netsplain/pkg/ui"
 )
 
 func main() {
 	cfg, err := config.NewConfig()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
+	}
+
+	if cfg.CLIUI() {
+		printBanner()
+		if err := ui.RunInteractiveUI(cfg); err != nil {
+			log.Fatalf("Failed to run interactive UI: %v", err)
+		}
+		return
 	}
 
 	if cfg.ServerMode() {
@@ -40,18 +50,18 @@ func main() {
 	printBanner()
 	fmt.Println("Usage:")
 	fmt.Println("  Server mode: netsplain --server [options]")
-	fmt.Println("  Client mode: netsplain --client --target <server> [options]")
+	fmt.Println("  Client mode: netsplain --client <server> [options]")
 	fmt.Println("\nExamples:")
 	fmt.Println("  Start server:  netsplain --server --server_port 5201")
 	fmt.Println("  Start server with API:  netsplain --server --server_port 5201 --api_key=your_secret_key")
-	fmt.Println("  Run TCP test:   netsplain --client --target 192.168.1.10 --tcp")
-	fmt.Println("  Run UDP test:   netsplain --client --target 192.168.1.10 --udp")
-	fmt.Println("  Run QUIC test:  netsplain --client --target 192.168.1.10 --quic")
-	fmt.Println("  Run MTU test:   netsplain --client --target 192.168.1.10 --mtu_discovery")
-	fmt.Println("  Run DNS test:   netsplain --client --target 192.168.1.10 --dns --dns_server 8.8.8.8 --dns_queries 20")
+	fmt.Println("  Run TCP test:   netsplain --client 192.168.1.10 --tcp")
+	fmt.Println("  Run UDP test:   netsplain --client 192.168.1.10 --udp")
+	fmt.Println("  Run QUIC test:  netsplain --client 192.168.1.10 --quic")
+	fmt.Println("  Run MTU test:   netsplain --client 192.168.1.10 --mtu_discovery")
+	fmt.Println("  Run DNS test:   netsplain --client 192.168.1.10 --dns --dns_server 8.8.8.8 --dns_queries 20")
 	fmt.Println("  Run HTTP test:  netsplain --client --http --http_method GET --http_url https://httpbin.org/get")
-	fmt.Println("  Run QoS test:   netsplain --client --target 192.168.1.10 --qos --qos_mode full")
-	fmt.Println("  Run QoS DSCP:   netsplain --client --target 192.168.1.10 --qos --qos_mode specific --qos_dscp 46")
+	fmt.Println("  Run QoS test:   netsplain --client 192.168.1.10 --qos --qos_mode full")
+	fmt.Println("  Run QoS DSCP:   netsplain --client 192.168.1.10 --qos --qos_mode specific --qos_dscp 46")
 	fmt.Println("\nFor more options, use --help")
 }
 
@@ -165,7 +175,7 @@ func runClient(cfg *config.Config) {
 	switch {
 	case cfg.Client() == "" && (cfg.DNSTest() || cfg.HTTPTest()):
 		fmt.Println("Running standalone DNS/HTTP tests...")
-		c := client.NewClient("", 0, 0, 0, cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6())
+		c := client.NewClient("", 0, 0, 0, cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
 		if cfg.DNSTest() {
 			fmt.Println("\nRunning DNS tests...")
@@ -182,7 +192,7 @@ func runClient(cfg *config.Config) {
 
 			default:
 				summary.Results = append(summary.Results, *result)
-				printDNSResult(result)
+				fmt.Printf("✓ DNS test completed\n")
 			}
 		}
 
@@ -203,7 +213,7 @@ func runClient(cfg *config.Config) {
 
 			default:
 				summary.Results = append(summary.Results, *result)
-				printHTTPResult(result)
+				fmt.Printf("✓ HTTP test completed\n")
 			}
 		}
 
@@ -227,152 +237,271 @@ func runClient(cfg *config.Config) {
 				continue
 			}
 			fmt.Printf("\n--- Testing %s address: %s ---\n", a.label, a.addr)
-			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6())
+			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
 			if cfg.TCPTest() {
 				fmt.Println("\nRunning TCP tests...")
 
-				fmt.Println("- Small transfer size test")
-				result, err := c.RunTCPTest(common.TCPTestParams{
+				result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:       common.SmallTest,
 					Parallel:   cfg.Parallel(),
 					Duration:   cfg.Duration(),
 					BufferSize: cfg.TCPBufferSize(),
-				})
+					MTUHint:    cfg.MTUHint(),
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Small TCP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printTCPResult(result)
+					fmt.Printf("✓ Small TCP test completed\n")
 				}
 
-				fmt.Println("- Medium transfer size test")
-				result, err = c.RunTCPTest(common.TCPTestParams{
+				result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:       common.MediumTest,
 					Parallel:   cfg.Parallel(),
 					Duration:   cfg.Duration(),
 					BufferSize: cfg.TCPBufferSize(),
-				})
+					MTUHint:    cfg.MTUHint(),
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Medium TCP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printTCPResult(result)
+					fmt.Printf("✓ Medium TCP test completed\n")
 				}
 
-				fmt.Println("- Large transfer size test")
-				result, err = c.RunTCPTest(common.TCPTestParams{
+				result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:       common.LargeTest,
 					Parallel:   cfg.Parallel(),
 					Duration:   cfg.Duration(),
 					BufferSize: cfg.TCPBufferSize(),
-				})
+					MTUHint:    cfg.MTUHint(),
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Large TCP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printTCPResult(result)
+					fmt.Printf("✓ Large TCP test completed\n")
+				}
+			}
+
+			if cfg.TCPFastOpenTest() {
+				fmt.Println("\nRunning TCP Fast Open tests...")
+
+				result, err := c.RunTCPTest(common.TCPTestParams{
+					Size:        common.SmallTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Small TCP Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TCPFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Small TCP Fast Open test completed\n")
+				}
+
+				result, err = c.RunTCPTest(common.TCPTestParams{
+					Size:        common.MediumTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Medium TCP Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TCPFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Medium TCP Fast Open test completed\n")
+				}
+
+				result, err = c.RunTCPTest(common.TCPTestParams{
+					Size:        common.LargeTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Large TCP Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TCPFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Large TCP Fast Open test completed\n")
+				}
+			}
+
+			if cfg.TLSFastOpenTest() {
+				fmt.Println("\nRunning TLS Fast Open tests...")
+
+				result, err := c.RunTCPTest(common.TCPTestParams{
+					Size:        common.SmallTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Small TLS Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TLSFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Small TLS Fast Open test completed\n")
+				}
+
+				result, err = c.RunTCPTest(common.TCPTestParams{
+					Size:        common.MediumTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Medium TLS Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TLSFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Medium TLS Fast Open test completed\n")
+				}
+
+				result, err = c.RunTCPTest(common.TCPTestParams{
+					Size:        common.LargeTest,
+					Parallel:    cfg.Parallel(),
+					Duration:    cfg.Duration(),
+					BufferSize:  cfg.TCPBufferSize(),
+					UseFastOpen: true,
+					MTUHint:     cfg.MTUHint(),
+				})
+				switch {
+				case err != nil:
+					log.Printf("Large TLS Fast Open test failed for %s: %v", a.label, err)
+
+				default:
+					result.Type = common.TLSFastOpenTest
+					summary.Results = append(summary.Results, *result)
+					fmt.Printf("✓ Large TLS Fast Open test completed\n")
 				}
 			}
 
 			if cfg.UDPTest() {
 				fmt.Println("\nRunning UDP tests...")
 
-				fmt.Println("- Small packet size test")
-				result, err := c.RunUDPTest(common.UDPTestParams{
+				result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
 					Size:      common.SmallTest,
 					Duration:  cfg.Duration(),
 					Bandwidth: cfg.UDPBandwidth(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Small UDP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printUDPResult(result)
+					fmt.Printf("✓ Small UDP test completed\n")
 				}
 
-				fmt.Println("- Medium packet size test")
-				result, err = c.RunUDPTest(common.UDPTestParams{
+				result, err = c.RunUDPTestWithProgress(common.UDPTestParams{
 					Size:      common.MediumTest,
 					Duration:  cfg.Duration(),
 					Bandwidth: cfg.UDPBandwidth(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Medium UDP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printUDPResult(result)
+					fmt.Printf("✓ Medium UDP test completed\n")
 				}
 
-				fmt.Println("- Large packet size test")
-				result, err = c.RunUDPTest(common.UDPTestParams{
+				result, err = c.RunUDPTestWithProgress(common.UDPTestParams{
 					Size:      common.LargeTest,
 					Duration:  cfg.Duration(),
 					Bandwidth: cfg.UDPBandwidth(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Large UDP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printUDPResult(result)
+					fmt.Printf("✓ Large UDP test completed\n")
 				}
 			}
 
 			if cfg.QUICTest() {
 				fmt.Println("\nRunning QUIC tests...")
 
-				fmt.Println("- Small transfer size test")
-				result, err := c.RunQUICTest(common.QUICTestParams{
+				result, err := c.RunQUICTestWithProgress(common.QUICTestParams{
 					Size:     common.SmallTest,
 					Duration: cfg.Duration(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Small QUIC test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printQUICResult(result)
+					fmt.Printf("✓ Small QUIC test completed\n")
 				}
 
-				fmt.Println("- Medium transfer size test")
-				result, err = c.RunQUICTest(common.QUICTestParams{
+				result, err = c.RunQUICTestWithProgress(common.QUICTestParams{
 					Size:     common.MediumTest,
 					Duration: cfg.Duration(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Medium QUIC test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printQUICResult(result)
+					fmt.Printf("✓ Medium QUIC test completed\n")
 				}
 
-				fmt.Println("- Large transfer size test")
-				result, err = c.RunQUICTest(common.QUICTestParams{
+				result, err = c.RunQUICTestWithProgress(common.QUICTestParams{
 					Size:     common.LargeTest,
 					Duration: cfg.Duration(),
-				})
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					log.Printf("Large QUIC test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printQUICResult(result)
+					fmt.Printf("✓ Large QUIC test completed\n")
 				}
 			}
 
@@ -391,7 +520,7 @@ func runClient(cfg *config.Config) {
 						EndTime:   time.Now(),
 					}
 					summary.Results = append(summary.Results, result)
-					fmt.Printf("Path MTU: %d bytes\n", mtu)
+					fmt.Printf("✓ MTU discovery completed\n")
 				}
 			}
 
@@ -410,7 +539,7 @@ func runClient(cfg *config.Config) {
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printDNSResult(result)
+					fmt.Printf("✓ DNS test completed\n")
 				}
 			}
 
@@ -428,7 +557,7 @@ func runClient(cfg *config.Config) {
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					printQoSResult(result)
+					fmt.Printf("✓ QoS test completed\n")
 				}
 			}
 		}
@@ -436,13 +565,26 @@ func runClient(cfg *config.Config) {
 
 	summary.EndTime = time.Now()
 
+	if len(summary.Results) > 0 {
+		fmt.Println("\n" + strings.Repeat("=", 100))
+		fmt.Println("                                           TEST RESULTS SUMMARY")
+		fmt.Println(strings.Repeat("=", 100))
+
+		grouped := common.GroupResultsByType(summary.Results)
+		common.PrintGroupedResults(grouped)
+
+		fmt.Printf("Total tests completed: %d\n", len(summary.Results))
+		fmt.Printf("Total test duration: %.1f seconds\n", summary.EndTime.Sub(summary.StartTime).Seconds())
+		fmt.Println()
+	}
+
 	if cfg.ExportResults() != "" {
 		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {
 		case err != nil:
 			log.Printf("Failed to export results to %s: %v", cfg.ExportResults(), err)
 
 		default:
-			fmt.Printf("\nResults exported to %s\n", cfg.ExportResults())
+			fmt.Printf("Results exported to %s\n", cfg.ExportResults())
 		}
 	}
 
@@ -457,178 +599,4 @@ func runClient(cfg *config.Config) {
 			fmt.Println(string(jsonData))
 		}
 	}
-}
-
-func printTCPResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                   TCP TEST RESULTS                   │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Data Transferred          │ %-23s │\n", common.FormatBytes(result.BytesSent))
-	fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
-
-	if result.TimeToFirstByte > 0 {
-		fmt.Printf("  │ Time to First Byte        │ %-23.2f ms │\n", result.TimeToFirstByte)
-	}
-
-	if result.Parallel > 1 {
-		fmt.Printf("  │ Parallel Connections      │ %-23d │\n", result.Parallel)
-		fmt.Printf("  │ Min Throughput            │ %-23s │\n", common.FormatThroughput(result.MinThroughput))
-		fmt.Printf("  │ Median Throughput         │ %-23s │\n", common.FormatThroughput(result.MedianThroughput))
-		fmt.Printf("  │ Max Throughput            │ %-23s │\n", common.FormatThroughput(result.MaxThroughput))
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
-}
-
-func printUDPResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                   UDP TEST RESULTS                   │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Data Transferred          │ %-23s │\n", common.FormatBytes(result.BytesSent))
-	fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
-	fmt.Printf("  │ Packets Sent              │ %-23d │\n", result.PacketsSent)
-	fmt.Printf("  │ Packets Received          │ %-23d │\n", result.PacketsReceived)
-
-	if result.PacketLoss > 0 {
-		fmt.Printf("  │ Packet Loss               │ %-23.2f%% │\n", result.PacketLoss)
-	}
-
-	if result.Corrupted > 0 {
-		fmt.Printf("  │ Corrupted Packets         │ %-23d │\n", result.Corrupted)
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
-}
-
-func printQUICResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                  QUIC TEST RESULTS                   │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Data Transferred          │ %-23s │\n", common.FormatBytes(result.BytesSent))
-	fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
-
-	if result.TimeToFirstByte > 0 {
-		fmt.Printf("  │ Time to First Byte        │ %-23.2f ms │\n", result.TimeToFirstByte)
-	}
-
-	if result.MinLatency > 0 {
-		fmt.Printf("  │ Min Latency               │ %-23.2f ms │\n", result.MinLatency)
-		fmt.Printf("  │ Mean Latency              │ %-23.2f ms │\n", result.MeanLatency)
-		fmt.Printf("  │ Median Latency            │ %-23.2f ms │\n", result.MedianLatency)
-		fmt.Printf("  │ Max Latency               │ %-23.2f ms │\n", result.MaxLatency)
-	}
-
-	if result.MinJitter > 0 {
-		fmt.Printf("  │ Min Jitter                │ %-23.2f ms │\n", result.MinJitter)
-		fmt.Printf("  │ Mean Jitter               │ %-23.2f ms │\n", result.MeanJitter)
-		fmt.Printf("  │ Median Jitter             │ %-23.2f ms │\n", result.MedianJitter)
-		fmt.Printf("  │ Max Jitter                │ %-23.2f ms │\n", result.MaxJitter)
-		fmt.Printf("  │ 95th Percentile Jitter    │ %-23.2f ms │\n", result.JitterP95)
-		fmt.Printf("  │ 99th Percentile Jitter    │ %-23.2f ms │\n", result.JitterP99)
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
-}
-
-func printDNSResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                   DNS TEST RESULTS                   │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Queries Sent              │ %-23d │\n", result.PacketsSent)
-	fmt.Printf("  │ Queries Successful        │ %-23d │\n", result.PacketsReceived)
-
-	if result.PacketLoss > 0 {
-		fmt.Printf("  │ Query Failure Rate        │ %-23.2f%% │\n", result.PacketLoss)
-	}
-
-	if result.MeanLatency > 0 {
-		fmt.Printf("  │ Min Response Time         │ %-23.2f ms │\n", result.MinLatency)
-		fmt.Printf("  │ Mean Response Time        │ %-23.2f ms │\n", result.MeanLatency)
-		fmt.Printf("  │ Median Response Time      │ %-23.2f ms │\n", result.MedianLatency)
-		fmt.Printf("  │ Max Response Time         │ %-23.2f ms │\n", result.MaxLatency)
-	}
-
-	if result.MeanJitter > 0 {
-		fmt.Printf("  │ Mean Jitter               │ %-23.2f ms │\n", result.MeanJitter)
-		fmt.Printf("  │ 95th Percentile Jitter    │ %-23.2f ms │\n", result.JitterP95)
-		fmt.Printf("  │ 99th Percentile Jitter    │ %-23.2f ms │\n", result.JitterP99)
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
-}
-
-func printHTTPResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                  HTTP TEST RESULTS                   │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Requests Sent             │ %-23d │\n", result.PacketsSent)
-	fmt.Printf("  │ Requests Successful       │ %-23d │\n", result.PacketsReceived)
-
-	if result.PacketLoss > 0 {
-		fmt.Printf("  │ Request Failure Rate      │ %-23.2f%% │\n", result.PacketLoss)
-	}
-
-	if result.MeanLatency > 0 {
-		fmt.Printf("  │ Min Response Time         │ %-23.2f ms │\n", result.MinLatency)
-		fmt.Printf("  │ Mean Response Time        │ %-23.2f ms │\n", result.MeanLatency)
-		fmt.Printf("  │ Median Response Time      │ %-23.2f ms │\n", result.MedianLatency)
-		fmt.Printf("  │ Max Response Time         │ %-23.2f ms │\n", result.MaxLatency)
-	}
-
-	if result.MeanThroughput > 0 {
-		fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
-}
-
-func printQoSResult(result *common.TestResult) {
-	fmt.Println("  ┌─────────────────────────────────────────────────────┐")
-	fmt.Println("  │                  QoS TEST RESULTS                    │")
-	fmt.Println("  ├───────────────────────────┬─────────────────────────┤")
-	fmt.Printf("  │ Test Duration             │ %-23.2f s │\n", result.Duration)
-	fmt.Printf("  │ Data Transferred          │ %-23s │\n", common.FormatBytes(result.BytesSent))
-	fmt.Printf("  │ Average Throughput        │ %-23s │\n", common.FormatThroughput(result.MeanThroughput))
-	fmt.Printf("  │ Packets Sent              │ %-23d │\n", result.PacketsSent)
-	fmt.Printf("  │ Packets Received          │ %-23d │\n", result.PacketsReceived)
-
-	if result.PacketLoss > 0 {
-		fmt.Printf("  │ Packet Loss               │ %-23.2f%% │\n", result.PacketLoss)
-	}
-
-	if result.DSCPSent >= 0 {
-		fmt.Printf("  │ DSCP Sent                 │ %-23d │\n", result.DSCPSent)
-	}
-
-	switch {
-	case result.DSCPReceived >= 0:
-		fmt.Printf("  │ DSCP Received             │ %-23d │\n", result.DSCPReceived)
-
-	default:
-		fmt.Printf("  │ DSCP Received             │ %-23s │\n", "Unknown")
-	}
-
-	if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
-		switch {
-		case result.DSCPRemarked:
-			fmt.Printf("  │ DSCP Status               │ %-23s │\n", "Remarked")
-
-		default:
-			fmt.Printf("  │ DSCP Status               │ %-23s │\n", "Unchanged")
-		}
-	}
-
-	if len(result.QoSResults) > 0 {
-		fmt.Printf("  │ QoS Test Mode             │ %-23s │\n", result.QoSResults["mode"])
-		if testedValues, ok := result.QoSResults["tested_dscp_values"]; ok {
-			fmt.Printf("  │ Tested DSCP Values        │ %-23v │\n", testedValues)
-		}
-	}
-
-	fmt.Println("  └───────────────────────────┴─────────────────────────┘")
 }

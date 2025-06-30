@@ -25,29 +25,35 @@ import (
 
 // Client holds the configuration and state for measurement requests.
 type Client struct {
-	serverAddr     string
-	serverTCPPort  int
-	serverUDPPort  int
-	serverQUICPort int
-	serverDNSPort  int
-	dnsServer      string
-	verbose        bool
-	useTLS         bool
-	useIPv6        bool
+	serverAddr       string
+	serverTCPPort    int
+	serverUDPPort    int
+	serverQUICPort   int
+	serverDNSPort    int
+	dnsServer        string
+	verbose          bool
+	useTLS           bool
+	useIPv6          bool
+	tlsVerifyCert    bool
+	tlsSessionResume bool
+	config           interface{}
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
-func NewClient(serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, dnsServer string, verbose bool, useTLS bool, useIPv6 bool) *Client {
+func NewClient(serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, dnsServer string, verbose bool, useTLS bool, useIPv6 bool, tlsVerifyCert bool, tlsSessionResume bool, config interface{}) *Client {
 	return &Client{
-		serverAddr:     serverAddr,
-		serverTCPPort:  serverTCPPort,
-		serverUDPPort:  serverUDPPort,
-		serverQUICPort: serverQUICPort,
-		serverDNSPort:  serverDNSPort,
-		dnsServer:      dnsServer,
-		verbose:        verbose,
-		useTLS:         useTLS,
-		useIPv6:        useIPv6,
+		serverAddr:       serverAddr,
+		serverTCPPort:    serverTCPPort,
+		serverUDPPort:    serverUDPPort,
+		serverQUICPort:   serverQUICPort,
+		serverDNSPort:    serverDNSPort,
+		dnsServer:        dnsServer,
+		verbose:          verbose,
+		useTLS:           useTLS,
+		useIPv6:          useIPv6,
+		tlsVerifyCert:    tlsVerifyCert,
+		tlsSessionResume: tlsSessionResume,
+		config:           config,
 	}
 }
 
@@ -85,6 +91,11 @@ func (c *Client) resolveAddresses(host string) ([]string, error) {
 
 // RunTCPTest measures TCP transfer performance for the requested test settings.
 func (c *Client) RunTCPTest(params common.TCPTestParams) (*common.TestResult, error) {
+	return c.RunTCPTestWithProgress(params, nil)
+}
+
+// RunTCPTestWithProgress measures TCP throughput. Pass a nil progress callback for a result without progress updates.
+func (c *Client) RunTCPTestWithProgress(params common.TCPTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -96,7 +107,22 @@ func (c *Client) RunTCPTest(params common.TCPTestParams) (*common.TestResult, er
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runTCPTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize)
+		var result *common.TestResult
+		var err error
+
+		switch {
+		case params.UseFastOpen:
+			switch {
+			case c.useTLS:
+				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
+
+			default:
+				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
+			}
+
+		default:
+			result, err = c.runTCPTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, progressCallback)
+		}
 
 		c.serverAddr = originalAddr
 
@@ -127,10 +153,22 @@ func (c *Client) RunTCPTest(params common.TCPTestParams) (*common.TestResult, er
 	return combinedResult, nil
 }
 
-func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int) (*common.TestResult, error) {
+func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	var wg sync.WaitGroup
 	results := make(chan *common.TestResult, parallel)
 	errors := make(chan error, parallel)
+
+	monitoringInterval := 1
+	if c.config != nil {
+		if configWithInterval, ok := c.config.(interface{ MonitoringInterval() int }); ok {
+			monitoringInterval = configWithInterval.MonitoringInterval()
+		}
+	}
+
+	var intervalMutex sync.Mutex
+	var intervalMetrics []common.IntervalMetric
+	var totalBytesSent int64
+	var totalPacketsSent int64
 
 	var dataSize int
 	switch size {
@@ -149,12 +187,41 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 		log.Printf("Error generating random data: %v", err)
 	}
 
+	startTime := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	defer cancel()
+
+	go func() {
+		ticker := time.NewTicker(time.Duration(monitoringInterval) * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				intervalMutex.Lock()
+				currentTime := time.Now()
+				elapsed := currentTime.Sub(startTime).Seconds()
+				currentThroughput := common.BytesToMbps(totalBytesSent, elapsed)
+
+				intervalMetrics = append(intervalMetrics, common.IntervalMetric{
+					Timestamp:   currentTime,
+					Throughput:  currentThroughput,
+					PacketsSent: totalPacketsSent,
+					BytesSent:   totalBytesSent,
+				})
+				intervalMutex.Unlock()
+			}
+		}
+	}()
+
 	for i := 0; i < parallel; i++ {
 		wg.Add(1)
 		go func(connID int) {
 			defer wg.Done()
 
-			result, err := c.runSingleTCPTest(connID, common.TCPTest, size, parallel, duration, bufferSize, data)
+			result, err := c.runSingleTCPTestWithIntervals(connID, common.TCPTest, size, parallel, duration, bufferSize, data, progressCallback, &intervalMutex, &totalBytesSent, &totalPacketsSent)
 			if err != nil {
 				errors <- err
 				return
@@ -200,6 +267,113 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 	totalResult.Parallel = parallel
 	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
 
+	intervalMutex.Lock()
+	totalResult.IntervalMetrics = intervalMetrics
+	intervalMutex.Unlock()
+
+	switch {
+	case len(intervalMetrics) > 0:
+		minThroughput, avgThroughput, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
+		totalResult.MinThroughput = minThroughput
+		totalResult.MeanThroughput = avgThroughput
+		totalResult.MaxThroughput = maxThroughput
+
+	case len(throughputs) > 0:
+		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
+	}
+
+	if len(latencies) > 0 {
+		totalResult.MinLatency, totalResult.MeanLatency, totalResult.MedianLatency, totalResult.MaxLatency = common.CalculateStatistics(latencies)
+	}
+
+	if len(ttfbs) > 0 {
+		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
+	}
+
+	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
+	return &totalResult, nil
+}
+
+func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
+	var wg sync.WaitGroup
+	results := make(chan *common.TestResult, parallel)
+	errors := make(chan error, parallel)
+
+	var dataSize int
+	switch size {
+	case common.SmallTest:
+		dataSize = 1 * 1024
+	case common.MediumTest:
+		dataSize = 64 * 1024
+	case common.LargeTest:
+		dataSize = 1024 * 1024
+	default:
+		return nil, fmt.Errorf("invalid test size: %s", size)
+	}
+
+	data := make([]byte, dataSize)
+	if _, err := rand.Read(data); err != nil {
+		log.Printf("Error generating random data: %v", err)
+	}
+
+	for i := 0; i < parallel; i++ {
+		wg.Add(1)
+		go func(connID int) {
+			defer wg.Done()
+
+			result, err := c.runSingleTCPFastOpenTest(connID, common.TCPFastOpenTest, size, parallel, duration, bufferSize, data, mtuHint)
+			if err != nil {
+				errors <- err
+				return
+			}
+			results <- result
+		}(i)
+	}
+
+	wg.Wait()
+	close(results)
+	close(errors)
+
+	if len(errors) > 0 {
+		return nil, <-errors
+	}
+
+	var totalResult common.TestResult
+	var throughputs []float64
+	var latencies []float64
+	var ttfbs []float64
+	var fastOpenSuccessCount int
+
+	for result := range results {
+		if totalResult.StartTime.IsZero() || result.StartTime.Before(totalResult.StartTime) {
+			totalResult.StartTime = result.StartTime
+		}
+		if totalResult.EndTime.IsZero() || result.EndTime.After(totalResult.EndTime) {
+			totalResult.EndTime = result.EndTime
+		}
+		totalResult.BytesSent += result.BytesSent
+		totalResult.BytesReceived += result.BytesReceived
+		totalResult.FastOpenDataSent += result.FastOpenDataSent
+
+		throughputs = append(throughputs, result.MeanThroughput)
+		if result.MeanLatency > 0 {
+			latencies = append(latencies, result.MeanLatency)
+		}
+		if result.TimeToFirstByte > 0 {
+			ttfbs = append(ttfbs, result.TimeToFirstByte)
+		}
+		if result.FastOpenSuccessful {
+			fastOpenSuccessCount++
+		}
+	}
+
+	totalResult.Type = common.TCPFastOpenTest
+	totalResult.Size = size
+	totalResult.Parallel = parallel
+	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
+	totalResult.FastOpenSuccessful = fastOpenSuccessCount > 0
+	totalResult.MTUHint = mtuHint
+
 	if len(throughputs) > 0 {
 		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
 	}
@@ -216,7 +390,574 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 	return &totalResult, nil
 }
 
-func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte) (*common.TestResult, error) {
+func (c *Client) RunTCPFastOpenMTUTest(params common.TCPTestParams) (*common.TestResult, error) {
+	mtuSizes := []int{1400, 1450, 1500}
+
+	addresses, err := c.resolveAddresses(c.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	var bestResult *common.TestResult
+	var mtuResults []common.TestResult
+
+	for _, addr := range addresses {
+		originalAddr := c.serverAddr
+		c.serverAddr = addr
+
+		for _, mtuSize := range mtuSizes {
+			if c.verbose {
+				log.Printf("Testing TCP Fast Open with MTU size: %d bytes", mtuSize)
+			}
+
+			var result *common.TestResult
+			switch {
+			case c.useTLS:
+				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, mtuSize)
+
+			default:
+				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, mtuSize)
+			}
+
+			if err != nil {
+				if c.verbose {
+					log.Printf("TCP Fast Open test failed at MTU %d: %v", mtuSize, err)
+				}
+				continue
+			}
+
+			result.MTU = mtuSize
+			result.MTUHint = mtuSize
+			mtuResults = append(mtuResults, *result)
+
+			if bestResult == nil || result.FastOpenSuccessful {
+				bestResult = result
+			}
+
+			if c.verbose {
+				successRate := "failed"
+				if result.FastOpenSuccessful {
+					successRate = "successful"
+				}
+				log.Printf("TCP Fast Open at MTU %d: %s (TTFB: %.2fms, Throughput: %.2f Mbps)",
+					mtuSize, successRate, result.TimeToFirstByte, result.MeanThroughput)
+			}
+		}
+
+		c.serverAddr = originalAddr
+	}
+
+	if bestResult == nil {
+		return nil, fmt.Errorf("TCP Fast Open failed at all MTU sizes")
+	}
+
+	if bestResult.FastOpenSuccessful {
+		optimalMTU, err := c.binarySearchFastOpenMTU(params, 1400, 1500)
+		if err == nil && optimalMTU > bestResult.MTU {
+			bestResult.MTU = optimalMTU
+			bestResult.MTUHint = optimalMTU
+		}
+	}
+
+	return bestResult, nil
+}
+
+func (c *Client) binarySearchFastOpenMTU(params common.TCPTestParams, minMTU, maxMTU int) (int, error) {
+	lastSuccessful := minMTU
+
+	for minMTU <= maxMTU {
+		testMTU := (minMTU + maxMTU) / 2
+
+		var result *common.TestResult
+		var err error
+
+		switch {
+		case c.useTLS:
+			result, err = c.runTLSFastOpenTestSingleAddress(params.Size, 1, 5, params.BufferSize, testMTU)
+
+		default:
+			result, err = c.runTCPFastOpenTestSingleAddress(params.Size, 1, 5, params.BufferSize, testMTU)
+		}
+
+		switch {
+		case err != nil || !result.FastOpenSuccessful:
+			maxMTU = testMTU - 1
+
+		default:
+			lastSuccessful = testMTU
+			minMTU = testMTU + 1
+		}
+
+		if c.verbose {
+			status := "failed"
+			if err == nil && result.FastOpenSuccessful {
+				status = "successful"
+			}
+			log.Printf("Binary search Fast Open MTU %d: %s", testMTU, status)
+		}
+	}
+
+	return lastSuccessful, nil
+}
+
+func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
+	var wg sync.WaitGroup
+	results := make(chan *common.TestResult, parallel)
+	errors := make(chan error, parallel)
+
+	var dataSize int
+	switch size {
+	case common.SmallTest:
+		dataSize = 1 * 1024
+	case common.MediumTest:
+		dataSize = 64 * 1024
+	case common.LargeTest:
+		dataSize = 1024 * 1024
+	default:
+		return nil, fmt.Errorf("invalid test size: %s", size)
+	}
+
+	data := make([]byte, dataSize)
+	if _, err := rand.Read(data); err != nil {
+		log.Printf("Error generating random data: %v", err)
+	}
+
+	for i := 0; i < parallel; i++ {
+		wg.Add(1)
+		go func(connID int) {
+			defer wg.Done()
+
+			result, err := c.runSingleTLSFastOpenTest(connID, common.TLSFastOpenTest, size, parallel, duration, bufferSize, data, mtuHint)
+			if err != nil {
+				errors <- err
+				return
+			}
+			results <- result
+		}(i)
+	}
+
+	wg.Wait()
+	close(results)
+	close(errors)
+
+	if len(errors) > 0 {
+		return nil, <-errors
+	}
+
+	var totalResult common.TestResult
+	var throughputs []float64
+	var latencies []float64
+	var ttfbs []float64
+	var fastOpenSuccessCount int
+
+	for result := range results {
+		if totalResult.StartTime.IsZero() || result.StartTime.Before(totalResult.StartTime) {
+			totalResult.StartTime = result.StartTime
+		}
+		if totalResult.EndTime.IsZero() || result.EndTime.After(totalResult.EndTime) {
+			totalResult.EndTime = result.EndTime
+		}
+		totalResult.BytesSent += result.BytesSent
+		totalResult.BytesReceived += result.BytesReceived
+		totalResult.FastOpenDataSent += result.FastOpenDataSent
+
+		throughputs = append(throughputs, result.MeanThroughput)
+		if result.MeanLatency > 0 {
+			latencies = append(latencies, result.MeanLatency)
+		}
+		if result.TimeToFirstByte > 0 {
+			ttfbs = append(ttfbs, result.TimeToFirstByte)
+		}
+		if result.FastOpenSuccessful {
+			fastOpenSuccessCount++
+		}
+	}
+
+	totalResult.Type = common.TLSFastOpenTest
+	totalResult.Size = size
+	totalResult.Parallel = parallel
+	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
+	totalResult.FastOpenSuccessful = fastOpenSuccessCount > 0
+	totalResult.MTUHint = mtuHint
+
+	if len(throughputs) > 0 {
+		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
+	}
+
+	if len(latencies) > 0 {
+		totalResult.MinLatency, totalResult.MeanLatency, totalResult.MedianLatency, totalResult.MaxLatency = common.CalculateStatistics(latencies)
+	}
+
+	if len(ttfbs) > 0 {
+		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
+	}
+
+	totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
+	return &totalResult, nil
+}
+
+func (c *Client) runSingleTCPFastOpenTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte, mtuHint int) (*common.TestResult, error) {
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
+
+	dialer := &net.Dialer{
+		Timeout: 30 * time.Second,
+	}
+	setupTCPFastOpenDialer(dialer)
+
+	startTime := time.Now()
+	conn, err := dialer.Dial("tcp", serverAddr)
+	connectTime := time.Since(startTime)
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to server: %w", err)
+	}
+	defer conn.Close()
+
+	fastOpenSuccessful := false
+	if tcpInfo, err := getTCPInfo(conn); err == nil && tcpInfo != nil {
+		fastOpenSuccessful = connectTime < 5*time.Millisecond
+		if supported, ok := tcpInfo["fast_open_supported"].(bool); ok && supported {
+			fastOpenSuccessful = true
+		}
+	}
+
+	if c.verbose {
+		log.Printf("Connection %d: Connected to %s (Fast Open: %v, Connect Time: %v)",
+			connID, serverAddr, fastOpenSuccessful, connectTime)
+	}
+
+	if bufferSize > 0 {
+		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			if err := tcpConn.SetWriteBuffer(bufSizeBytes); err != nil {
+				log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+			}
+		}
+	}
+
+	testParams := struct {
+		Type        common.TestType `json:"type"`
+		Size        common.TestSize `json:"size"`
+		Parallel    int             `json:"parallel"`
+		Duration    int             `json:"duration"`
+		Buffer      int             `json:"buffer_size"`
+		UseFastOpen bool            `json:"use_fast_open"`
+		MTUHint     int             `json:"mtu_hint"`
+		UploadEOF   bool            `json:"upload-eof,omitempty"`
+	}{
+		UploadEOF:   true,
+		Type:        testType,
+		Size:        size,
+		Parallel:    parallel,
+		Duration:    duration,
+		Buffer:      bufferSize,
+		UseFastOpen: true,
+		MTUHint:     mtuHint,
+	}
+
+	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
+		return nil, fmt.Errorf("failed to send test parameters: %w", err)
+	}
+
+	var ack map[string]string
+	if err := json.NewDecoder(conn).Decode(&ack); err != nil {
+		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+	}
+
+	if ack["status"] != "ready" {
+		return nil, fmt.Errorf("server not ready: %s", ack["status"])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	defer cancel()
+
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	defer dataCancel()
+
+	bytesSent := int64(0)
+	dataSendingComplete := false
+	firstByteTime := time.Time{}
+
+	for {
+		select {
+		case <-ctx.Done():
+			if c.verbose {
+				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
+			}
+
+			if ack["upload-eof"] == "true" {
+				// Send EOF on the upload side while keeping the result stream readable.
+				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
+					if err := cw.CloseWrite(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var result common.TestResult
+			if err := json.NewDecoder(conn).Decode(&result); err != nil {
+				return nil, fmt.Errorf("failed to receive test result: %w", err)
+			}
+
+			result.BytesSent = bytesSent
+			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
+			result.MeanThroughput = result.MinThroughput
+			result.MedianThroughput = result.MinThroughput
+			result.MaxThroughput = result.MinThroughput
+			result.FastOpenSuccessful = fastOpenSuccessful
+			result.FastOpenDataSent = bytesSent
+			result.TCPConnectTime = connectTime.Seconds()
+			result.MTUHint = mtuHint
+
+			if !firstByteTime.IsZero() {
+				result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000 // Convert to milliseconds
+			}
+
+			return &result, nil
+
+		case <-dataCtx.Done():
+			if !dataSendingComplete {
+				dataSendingComplete = true
+				if c.verbose {
+					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+
+		default:
+			switch {
+			case !dataSendingComplete:
+				n, err := conn.Write(data)
+				if err != nil {
+					return nil, fmt.Errorf("failed to send data: %w", err)
+				}
+				bytesSent += int64(n)
+
+				if firstByteTime.IsZero() && bytesSent > 0 {
+					firstByteTime = time.Now()
+				}
+
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+}
+
+func (c *Client) runSingleTLSFastOpenTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte, mtuHint int) (*common.TestResult, error) {
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
+
+	dialer := &net.Dialer{
+		Timeout: 30 * time.Second,
+	}
+	setupTCPFastOpenDialer(dialer)
+
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify:     !c.tlsVerifyCert,
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: false,
+		ClientSessionCache:     tls.NewLRUClientSessionCache(64),
+	}
+
+	var conn *tls.Conn
+	var err error
+	var sessionResumed bool
+	var fastOpenSuccessful bool
+	var connectTime time.Duration
+	var startTime time.Time
+
+	switch {
+	case c.tlsSessionResume:
+		startTime = time.Now()
+		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
+		firstConnectTime := time.Since(startTime)
+
+		if err != nil {
+			return nil, fmt.Errorf("failed to establish initial TLS connection: %w", err)
+		}
+
+		firstState := conn.ConnectionState()
+		if c.verbose {
+			log.Printf("Connection %d: Initial TLS connection established (Version: %x, Connect Time: %v)",
+				connID, firstState.Version, firstConnectTime)
+		}
+
+		conn.Close()
+
+		startTime = time.Now()
+		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
+		connectTime = time.Since(startTime)
+
+		if err != nil {
+			return nil, fmt.Errorf("failed to establish TLS connection with resumption: %w", err)
+		}
+
+		tlsState := conn.ConnectionState()
+		sessionResumed = tlsState.DidResume
+
+		if c.verbose {
+			resumeType := "1-RTT"
+			switch {
+			case sessionResumed && connectTime < 5*time.Millisecond:
+				resumeType = "0-RTT (early data)"
+
+			case sessionResumed:
+				resumeType = "1-RTT (session resumed)"
+			}
+			log.Printf("Connection %d: TLS resumption test - %s (Session Resumed: %v, Connect Time: %v)",
+				connID, resumeType, sessionResumed, connectTime)
+		}
+
+	default:
+		startTime = time.Now()
+		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
+		connectTime = time.Since(startTime)
+
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to server with TLS: %w", err)
+		}
+
+		tlsState := conn.ConnectionState()
+		sessionResumed = tlsState.DidResume
+	}
+	defer conn.Close()
+
+	if tcpConn := conn.NetConn(); tcpConn != nil {
+		if tcpInfo, err := getTCPInfo(tcpConn); err == nil && tcpInfo != nil {
+			fastOpenSuccessful = connectTime < 10*time.Millisecond
+			if supported, ok := tcpInfo["fast_open_supported"].(bool); ok && supported {
+				fastOpenSuccessful = true
+			}
+		}
+	}
+
+	if c.verbose {
+		log.Printf("Connection %d: Connected to %s with TLS Fast Open (Fast Open: %v, Session Resumed: %v, Connect Time: %v)",
+			connID, serverAddr, fastOpenSuccessful, sessionResumed, connectTime)
+	}
+
+	if bufferSize > 0 {
+		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
+		if tcpConn := conn.NetConn(); tcpConn != nil {
+			if tcpConnTyped, ok := tcpConn.(*net.TCPConn); ok {
+				if err := tcpConnTyped.SetWriteBuffer(bufSizeBytes); err != nil {
+					log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+				}
+			}
+		}
+	}
+
+	testParams := struct {
+		Type        common.TestType `json:"type"`
+		Size        common.TestSize `json:"size"`
+		Parallel    int             `json:"parallel"`
+		Duration    int             `json:"duration"`
+		Buffer      int             `json:"buffer_size"`
+		UseFastOpen bool            `json:"use_fast_open"`
+		MTUHint     int             `json:"mtu_hint"`
+		UploadEOF   bool            `json:"upload-eof,omitempty"`
+	}{
+		UploadEOF:   true,
+		Type:        testType,
+		Size:        size,
+		Parallel:    parallel,
+		Duration:    duration,
+		Buffer:      bufferSize,
+		UseFastOpen: true,
+		MTUHint:     mtuHint,
+	}
+
+	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
+		return nil, fmt.Errorf("failed to send test parameters: %w", err)
+	}
+
+	var ack map[string]string
+	if err := json.NewDecoder(conn).Decode(&ack); err != nil {
+		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+	}
+
+	if ack["status"] != "ready" {
+		return nil, fmt.Errorf("server not ready: %s", ack["status"])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	defer cancel()
+
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	defer dataCancel()
+
+	bytesSent := int64(0)
+	dataSendingComplete := false
+	firstByteTime := time.Time{}
+
+	for {
+		select {
+		case <-ctx.Done():
+			if c.verbose {
+				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
+			}
+
+			if ack["upload-eof"] == "true" {
+				// Send EOF on the upload side while keeping the result stream readable.
+				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
+					if err := cw.CloseWrite(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var result common.TestResult
+			if err := json.NewDecoder(conn).Decode(&result); err != nil {
+				return nil, fmt.Errorf("failed to receive test result: %w", err)
+			}
+
+			result.BytesSent = bytesSent
+			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
+			result.MeanThroughput = result.MinThroughput
+			result.MedianThroughput = result.MinThroughput
+			result.MaxThroughput = result.MinThroughput
+			result.FastOpenSuccessful = fastOpenSuccessful
+			result.FastOpenDataSent = bytesSent
+			result.TCPConnectTime = connectTime.Seconds()
+			result.MTUHint = mtuHint
+
+			if !firstByteTime.IsZero() {
+				result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000 // Convert to milliseconds
+			}
+
+			return &result, nil
+
+		case <-dataCtx.Done():
+			if !dataSendingComplete {
+				dataSendingComplete = true
+				if c.verbose {
+					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+
+		default:
+			switch {
+			case !dataSendingComplete:
+				n, err := conn.Write(data)
+				if err != nil {
+					return nil, fmt.Errorf("failed to send data: %w", err)
+				}
+				bytesSent += int64(n)
+
+				if firstByteTime.IsZero() && bytesSent > 0 {
+					firstByteTime = time.Now()
+				}
+
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+}
+
+func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte, progressCallback common.ProgressCallback, intervalMutex *sync.Mutex, totalBytesSent *int64, totalPacketsSent *int64) (*common.TestResult, error) {
 	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
 	var conn net.Conn
 	var err error
@@ -280,13 +1021,40 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
 
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	defer dataCancel()
+
 	bytesSent := int64(0)
+	dataSendingComplete := false
+	startTime := time.Now()
+	lastProgressUpdate := startTime
+
+	if progressCallback != nil && connID == 0 { // Only update progress from first connection
+		progressCallback(common.TestProgress{
+			TestType:    testType,
+			TestSize:    size,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "connecting",
+		})
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			if c.verbose {
 				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
+			}
+
+			if progressCallback != nil && connID == 0 { // Only update progress from first connection
+				progressCallback(common.TestProgress{
+					TestType:    testType,
+					TestSize:    size,
+					Progress:    100.0,
+					ElapsedTime: time.Since(startTime).Seconds(),
+					BytesSent:   bytesSent,
+					Status:      "finishing",
+				})
 			}
 
 			if ack["upload-eof"] == "true" {
@@ -311,18 +1079,233 @@ func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size com
 
 			return &result, nil
 
-		default:
-			n, err := conn.Write(data)
-			if err != nil {
-				return nil, fmt.Errorf("failed to send data: %w", err)
+		case <-dataCtx.Done():
+			if !dataSendingComplete {
+				dataSendingComplete = true
+				if c.verbose {
+					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
+				}
 			}
-			bytesSent += int64(n)
+			time.Sleep(10 * time.Millisecond)
+
+		default:
+			switch {
+			case !dataSendingComplete:
+				n, err := conn.Write(data)
+				if err != nil {
+					return nil, fmt.Errorf("failed to send data: %w", err)
+				}
+				bytesSent += int64(n)
+
+				intervalMutex.Lock()
+				*totalBytesSent += int64(n)
+				*totalPacketsSent++
+				intervalMutex.Unlock()
+
+				if time.Since(lastProgressUpdate) >= 100*time.Millisecond {
+					if progressCallback != nil && connID == 0 { // Only update progress from first connection
+						elapsed := time.Since(startTime).Seconds()
+						progress := (elapsed / float64(duration)) * 100
+						if progress > 100 {
+							progress = 100
+						}
+
+						progressCallback(common.TestProgress{
+							TestType:    testType,
+							TestSize:    size,
+							Progress:    progress,
+							ElapsedTime: elapsed,
+							BytesSent:   bytesSent,
+							Status:      "running",
+						})
+					}
+					lastProgressUpdate = time.Now()
+				}
+
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+}
+
+func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
+	var conn net.Conn
+	var err error
+
+	switch {
+	case c.useTLS:
+		tlsConfig := &tls.Config{
+			InsecureSkipVerify: true,
+		}
+		conn, err = tls.Dial("tcp", serverAddr, tlsConfig)
+
+	default:
+		conn, err = net.Dial("tcp", serverAddr)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to server: %w", err)
+	}
+	defer conn.Close()
+
+	if c.verbose {
+		log.Printf("Connection %d: Connected to %s", connID, serverAddr)
+	}
+
+	if bufferSize > 0 {
+		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
+		if err := tcpSocket(conn).SetWriteBuffer(bufSizeBytes); err != nil {
+			log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+		}
+	}
+
+	testParams := struct {
+		Type      common.TestType `json:"type"`
+		Size      common.TestSize `json:"size"`
+		Parallel  int             `json:"parallel"`
+		Duration  int             `json:"duration"`
+		Buffer    int             `json:"buffer_size"`
+		UploadEOF bool            `json:"upload-eof,omitempty"`
+	}{
+		UploadEOF: true,
+		Type:      testType,
+		Size:      size,
+		Parallel:  parallel,
+		Duration:  duration,
+		Buffer:    bufferSize,
+	}
+
+	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
+		return nil, fmt.Errorf("failed to send test parameters: %w", err)
+	}
+
+	var ack map[string]string
+	if err := json.NewDecoder(conn).Decode(&ack); err != nil {
+		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+	}
+
+	if ack["status"] != "ready" {
+		return nil, fmt.Errorf("server not ready: %s", ack["status"])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	defer cancel()
+
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second-200*time.Millisecond)
+	defer dataCancel()
+
+	bytesSent := int64(0)
+	dataSendingComplete := false
+	startTime := time.Now()
+	lastProgressUpdate := startTime
+
+	if progressCallback != nil && connID == 0 { // Only update progress from first connection
+		progressCallback(common.TestProgress{
+			TestType:    testType,
+			TestSize:    size,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "connecting",
+		})
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			if c.verbose {
+				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
+			}
+
+			if progressCallback != nil && connID == 0 { // Only update progress from first connection
+				progressCallback(common.TestProgress{
+					TestType:    testType,
+					TestSize:    size,
+					Progress:    100.0,
+					ElapsedTime: time.Since(startTime).Seconds(),
+					BytesSent:   bytesSent,
+					Status:      "finishing",
+				})
+			}
+
+			if ack["upload-eof"] == "true" {
+				// Send EOF on the upload side while keeping the result stream readable.
+				if cw, ok := interface{}(conn).(interface{ CloseWrite() error }); ok {
+					if err := cw.CloseWrite(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var result common.TestResult
+			if err := json.NewDecoder(conn).Decode(&result); err != nil {
+				return nil, fmt.Errorf("failed to receive test result: %w", err)
+			}
+
+			result.BytesSent = bytesSent
+			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
+			result.MeanThroughput = result.MinThroughput
+			result.MedianThroughput = result.MinThroughput
+			result.MaxThroughput = result.MinThroughput
+
+			return &result, nil
+
+		case <-dataCtx.Done():
+
+			if !dataSendingComplete {
+				dataSendingComplete = true
+				if c.verbose {
+					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
+				}
+			}
+
+			time.Sleep(10 * time.Millisecond)
+
+		default:
+			switch {
+			case !dataSendingComplete:
+				n, err := conn.Write(data)
+				if err != nil {
+					return nil, fmt.Errorf("failed to send data: %w", err)
+				}
+				bytesSent += int64(n)
+
+				if progressCallback != nil && connID == 0 && time.Since(lastProgressUpdate) > 100*time.Millisecond {
+					elapsed := time.Since(startTime).Seconds()
+					progress := (elapsed / float64(duration)) * 100.0
+					if progress > 100.0 {
+						progress = 100.0
+					}
+					currentRate := common.BytesToMbps(bytesSent, elapsed)
+
+					progressCallback(common.TestProgress{
+						TestType:    testType,
+						TestSize:    size,
+						Progress:    progress,
+						ElapsedTime: elapsed,
+						CurrentRate: currentRate,
+						BytesSent:   bytesSent,
+						Status:      "running",
+					})
+					lastProgressUpdate = time.Now()
+				}
+
+			default:
+
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 	}
 }
 
 // RunUDPTest measures UDP transfer and packet-delivery performance.
 func (c *Client) RunUDPTest(params common.UDPTestParams) (*common.TestResult, error) {
+	return c.RunUDPTestWithProgress(params, nil)
+}
+
+// RunUDPTestWithProgress measures UDP delivery and throughput with optional progress updates.
+func (c *Client) RunUDPTestWithProgress(params common.UDPTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -334,7 +1317,7 @@ func (c *Client) RunUDPTest(params common.UDPTestParams) (*common.TestResult, er
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runUDPTestSingleAddress(params.Size, params.Duration, params.Bandwidth)
+		result, err := c.runUDPTestSingleAddress(params.Size, params.Duration, params.Bandwidth, progressCallback)
 
 		c.serverAddr = originalAddr
 
@@ -365,7 +1348,7 @@ func (c *Client) RunUDPTest(params common.UDPTestParams) (*common.TestResult, er
 	return combinedResult, nil
 }
 
-func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, bandwidth int) (*common.TestResult, error) {
+func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, bandwidth int, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	var packetSize int
 	switch size {
 	case common.SmallTest:
@@ -423,6 +1406,67 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 
 	bytesSent := int64(0)
 	packetsSent := uint32(0)
+	startTime := time.Now()
+	lastProgressUpdate := startTime
+
+	var intervalMetrics []common.IntervalMetric
+	var intervalMutex sync.Mutex
+	var lastIntervalTime time.Time = startTime
+	var lastIntervalBytes int64 = 0
+	var lastIntervalPackets uint32 = 0
+
+	monitoringInterval := 1 * time.Second
+	if c.config != nil {
+		if configWithInterval, ok := c.config.(interface{ MonitoringInterval() int }); ok {
+			monitoringInterval = time.Duration(configWithInterval.MonitoringInterval()) * time.Second
+		}
+	}
+
+	intervalDone := make(chan bool)
+	go func() {
+		intervalTicker := time.NewTicker(monitoringInterval)
+		defer intervalTicker.Stop()
+
+		for {
+			select {
+			case <-intervalDone:
+				return
+			case <-intervalTicker.C:
+				intervalMutex.Lock()
+				now := time.Now()
+				intervalDuration := now.Sub(lastIntervalTime).Seconds()
+
+				if intervalDuration > 0 {
+					intervalBytes := bytesSent - lastIntervalBytes
+					intervalPackets := packetsSent - lastIntervalPackets
+					intervalThroughput := common.BytesToMbps(intervalBytes, intervalDuration)
+
+					metric := common.IntervalMetric{
+						Timestamp:   now,
+						Throughput:  intervalThroughput,
+						PacketsSent: int64(intervalPackets),
+						BytesSent:   intervalBytes,
+					}
+					intervalMetrics = append(intervalMetrics, metric)
+
+					lastIntervalTime = now
+					lastIntervalBytes = bytesSent
+					lastIntervalPackets = packetsSent
+				}
+				intervalMutex.Unlock()
+			}
+		}
+	}()
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.UDPTest,
+			TestSize:    size,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "connecting",
+		})
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
@@ -433,8 +1477,23 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 	for {
 		select {
 		case <-ctx.Done():
+
+			close(intervalDone)
+
 			if c.verbose {
 				log.Printf("UDP: Test completed, sent %d packets (%d bytes)", packetsSent, bytesSent)
+			}
+
+			if progressCallback != nil {
+				progressCallback(common.TestProgress{
+					TestType:    common.UDPTest,
+					TestSize:    size,
+					Progress:    100.0,
+					ElapsedTime: time.Since(startTime).Seconds(),
+					PacketsSent: int64(packetsSent),
+					BytesSent:   bytesSent,
+					Status:      "finishing",
+				})
 			}
 
 			controlPacket := make([]byte, 12)
@@ -465,12 +1524,25 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 			result.BytesSent = bytesSent
 			result.PacketsSent = int64(packetsSent)
 
+			intervalMutex.Lock()
+			result.IntervalMetrics = intervalMetrics
+			intervalMutex.Unlock()
+
 			receivedMbps := common.BytesToMbps(result.BytesReceived, result.Duration)
 
-			result.MinThroughput = receivedMbps
-			result.MeanThroughput = receivedMbps
-			result.MedianThroughput = receivedMbps
-			result.MaxThroughput = receivedMbps
+			switch {
+			case len(intervalMetrics) > 0:
+				minThroughput, avgThroughput, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
+				result.MinThroughput = minThroughput
+				result.MeanThroughput = avgThroughput
+				result.MaxThroughput = maxThroughput
+
+			default:
+				result.MinThroughput = receivedMbps
+				result.MeanThroughput = receivedMbps
+				result.MedianThroughput = receivedMbps
+				result.MaxThroughput = receivedMbps
+			}
 
 			return &result, nil
 
@@ -485,12 +1557,38 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 
 			bytesSent += int64(n)
 			packetsSent++
+
+			if progressCallback != nil && time.Since(lastProgressUpdate) > 100*time.Millisecond {
+				elapsed := time.Since(startTime).Seconds()
+				progress := (elapsed / float64(duration)) * 100.0
+				if progress > 100.0 {
+					progress = 100.0
+				}
+				currentRate := common.BytesToMbps(bytesSent, elapsed)
+
+				progressCallback(common.TestProgress{
+					TestType:    common.UDPTest,
+					TestSize:    size,
+					Progress:    progress,
+					ElapsedTime: elapsed,
+					CurrentRate: currentRate,
+					PacketsSent: int64(packetsSent),
+					BytesSent:   bytesSent,
+					Status:      "running",
+				})
+				lastProgressUpdate = time.Now()
+			}
 		}
 	}
 }
 
 // DiscoverMTU runs the path-MTU probe sequence.
 func (c *Client) DiscoverMTU() (int, error) {
+	return c.DiscoverMTUWithHint(0)
+}
+
+// DiscoverMTUWithHint probes the path MTU in bytes, using the supplied hint to guide the search.
+func (c *Client) DiscoverMTUWithHint(mtuHint int) (int, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return 0, err
@@ -503,7 +1601,7 @@ func (c *Client) DiscoverMTU() (int, error) {
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		mtu, err := c.discoverMTUSingleAddress()
+		mtu, err := c.discoverMTUSingleAddressWithHint(mtuHint)
 
 		c.serverAddr = originalAddr
 
@@ -535,19 +1633,67 @@ func (c *Client) DiscoverMTU() (int, error) {
 }
 
 func (c *Client) discoverMTUSingleAddress() (int, error) {
-	minMTU := 576
-	maxMTU := 9000
+	return c.discoverMTUSingleAddressWithHint(0)
+}
 
+func (c *Client) discoverMTUSingleAddressWithHint(mtuHint int) (int, error) {
+	if mtuHint <= 0 {
+		mtuHint = 576
+	}
+
+	interfaceMTU, err := c.getInterfaceMTU()
+	if err != nil {
+		if c.verbose {
+			log.Printf("Could not determine interface MTU, using default maximum: %v", err)
+		}
+		interfaceMTU = 9000
+	}
+
+	if c.verbose {
+		log.Printf("MTU discovery: hint=%d, interface=%d", mtuHint, interfaceMTU)
+	}
+
+	success, err := c.testMTU(mtuHint)
+	if err != nil {
+		return 0, err
+	}
+
+	if !success {
+		if c.verbose {
+			log.Printf("MTU hint %d failed, falling back to binary search from minimum", mtuHint)
+		}
+		return c.binarySearchMTU(576, interfaceMTU)
+	}
+
+	success, err = c.testMTU(interfaceMTU)
+	if err != nil {
+		return 0, err
+	}
+
+	if success {
+		if c.verbose {
+			log.Printf("Interface MTU %d works, using it", interfaceMTU)
+		}
+		return interfaceMTU, nil
+	}
+
+	if c.verbose {
+		log.Printf("Interface MTU %d failed, binary searching between %d and %d", interfaceMTU, mtuHint, interfaceMTU-1)
+	}
+
+	return c.binarySearchMTU(mtuHint, interfaceMTU-1)
+}
+
+func (c *Client) binarySearchMTU(minMTU, maxMTU int) (int, error) {
 	for minMTU <= maxMTU {
 		currentMTU := (minMTU + maxMTU) / 2
-
-		if c.verbose {
-			log.Printf("Testing MTU: %d", currentMTU)
-		}
-
 		success, err := c.testMTU(currentMTU)
 		if err != nil {
 			return 0, err
+		}
+
+		if c.verbose {
+			log.Printf("Testing MTU %d: %v", currentMTU, success)
 		}
 
 		switch {
@@ -557,6 +1703,33 @@ func (c *Client) discoverMTUSingleAddress() (int, error) {
 		default:
 			maxMTU = currentMTU - 1
 		}
+	}
+
+	if maxMTU < 576 {
+		return 0, fmt.Errorf("server did not acknowledge any MTU probe")
+	}
+	return maxMTU, nil
+}
+
+func (c *Client) getInterfaceMTU() (int, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get network interfaces: %w", err)
+	}
+
+	var maxMTU int
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+
+		if iface.MTU > maxMTU {
+			maxMTU = iface.MTU
+		}
+	}
+
+	if maxMTU == 0 {
+		return 0, fmt.Errorf("no suitable network interface found")
 	}
 
 	if maxMTU < 576 {

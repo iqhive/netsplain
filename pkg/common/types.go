@@ -1,4 +1,3 @@
-// Package common defines measurement results, options, and shared utilities.
 package common
 
 import (
@@ -9,9 +8,11 @@ import (
 type TestType string
 
 const (
-	TCPTest TestType = "tcp"
-	UDPTest TestType = "udp"
-	MTUTest TestType = "mtu"
+	TCPTest         TestType = "tcp"
+	TCPFastOpenTest TestType = "tcp_fastopen"
+	TLSFastOpenTest TestType = "tls_fastopen"
+	UDPTest         TestType = "udp"
+	MTUTest         TestType = "mtu"
 )
 
 // TestSize selects a configured measurement payload size.
@@ -74,18 +75,34 @@ type TestResult struct {
 	ResponseSize     int64   `json:"response_size_bytes,omitempty"`
 	RequestSize      int64   `json:"request_size_bytes,omitempty"`
 
+	FastOpenSuccessful bool  `json:"fast_open_successful,omitempty"`
+	FastOpenDataSent   int64 `json:"fast_open_data_sent,omitempty"`
+	MTUHint            int   `json:"mtu_hint,omitempty"`
+
 	DSCPSent     int                    `json:"dscp_sent,omitempty"`
 	DSCPReceived int                    `json:"dscp_received,omitempty"`
 	DSCPRemarked bool                   `json:"dscp_remarked,omitempty"`
 	QoSResults   map[string]interface{} `json:"qos_results,omitempty"`
+
+	IntervalMetrics []IntervalMetric `json:"interval_metrics,omitempty"`
+}
+
+type IntervalMetric struct {
+	Timestamp   time.Time `json:"timestamp"`
+	Throughput  float64   `json:"throughput_mbps"`
+	Latency     float64   `json:"latency_ms,omitempty"`
+	Jitter      float64   `json:"jitter_ms,omitempty"`
+	PacketsSent int64     `json:"packets_sent"`
+	BytesSent   int64     `json:"bytes_sent"`
 }
 
 type TCPTestParams struct {
-	UploadEOF  bool     `json:"upload-eof,omitempty"`
-	Size       TestSize `json:"size"`
-	Parallel   int      `json:"parallel"`
-	Duration   int      `json:"duration"`
-	BufferSize int      `json:"buffer_size"`
+	Size        TestSize `json:"size"`
+	Parallel    int      `json:"parallel"`
+	Duration    int      `json:"duration"`
+	BufferSize  int      `json:"buffer_size"`
+	UseFastOpen bool     `json:"use_fast_open,omitempty"`
+	MTUHint     int      `json:"mtu_hint,omitempty"`
 }
 
 type UDPTestParams struct {
@@ -123,6 +140,19 @@ type QoSTestParams struct {
 	Duration  int    `json:"duration"`
 	Bandwidth int    `json:"bandwidth"`
 }
+
+type TestProgress struct {
+	TestType    TestType `json:"test_type"`
+	TestSize    TestSize `json:"test_size"`
+	Progress    float64  `json:"progress"`
+	ElapsedTime float64  `json:"elapsed_time"`
+	CurrentRate float64  `json:"current_rate_mbps"`
+	PacketsSent int64    `json:"packets_sent"`
+	BytesSent   int64    `json:"bytes_sent"`
+	Status      string   `json:"status"`
+}
+
+type ProgressCallback func(progress TestProgress)
 
 // TestSummary collects the results of a measurement run.
 type TestSummary struct {

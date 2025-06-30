@@ -9,13 +9,20 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/quic-go/quic-go"
 )
 
+// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunQUICTest(params common.QUICTestParams) (*common.TestResult, error) {
+	return c.RunQUICTestWithProgress(params, nil)
+}
+
+// RunQUICTestWithProgress measures QUIC throughput with optional progress updates.
+func (c *Client) RunQUICTestWithProgress(params common.QUICTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -27,7 +34,7 @@ func (c *Client) RunQUICTest(params common.QUICTestParams) (*common.TestResult, 
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
-		result, err := c.runQUICTestSingleAddress(params.Size, params.Duration)
+		result, err := c.runQUICTestSingleAddress(params.Size, params.Duration, progressCallback)
 
 		c.serverAddr = originalAddr
 
@@ -56,7 +63,7 @@ func (c *Client) RunQUICTest(params common.QUICTestParams) (*common.TestResult, 
 	return combinedResult, nil
 }
 
-func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*common.TestResult, error) {
+func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	var dataSize int
 	switch size {
 	case common.SmallTest:
@@ -136,6 +143,83 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 	startTime := time.Now()
 	bytesSent := int64(0)
 	latencies := make([]float64, 0)
+	lastProgressUpdate := startTime
+
+	var intervalMetrics []common.IntervalMetric
+	var intervalMutex sync.Mutex
+	var lastIntervalTime time.Time = startTime
+	var lastIntervalBytes int64 = 0
+	var lastIntervalLatencies []float64
+
+	monitoringInterval := 1 * time.Second
+	if c.config != nil {
+		if configWithInterval, ok := c.config.(interface{ MonitoringInterval() int }); ok {
+			monitoringInterval = time.Duration(configWithInterval.MonitoringInterval()) * time.Second
+		}
+	}
+
+	intervalDone := make(chan bool)
+	go func() {
+		intervalTicker := time.NewTicker(monitoringInterval)
+		defer intervalTicker.Stop()
+
+		for {
+			select {
+			case <-intervalDone:
+				return
+			case <-intervalTicker.C:
+				intervalMutex.Lock()
+				now := time.Now()
+				intervalDuration := now.Sub(lastIntervalTime).Seconds()
+
+				if intervalDuration > 0 {
+					intervalBytes := bytesSent - lastIntervalBytes
+					intervalThroughput := common.BytesToMbps(intervalBytes, intervalDuration)
+
+					var intervalLatency, intervalJitter float64
+					if len(latencies) > len(lastIntervalLatencies) {
+						newLatencies := latencies[len(lastIntervalLatencies):]
+						if len(newLatencies) > 0 {
+							var sum float64
+							for _, lat := range newLatencies {
+								sum += lat
+							}
+							intervalLatency = sum / float64(len(newLatencies))
+
+							if len(newLatencies) >= 2 {
+								_, _, _, _, _, intervalJitter = common.CalculateJitterStatistics(newLatencies)
+							}
+						}
+					}
+
+					metric := common.IntervalMetric{
+						Timestamp:  now,
+						Throughput: intervalThroughput,
+						Latency:    intervalLatency,
+						Jitter:     intervalJitter,
+						BytesSent:  intervalBytes,
+					}
+					intervalMetrics = append(intervalMetrics, metric)
+
+					lastIntervalTime = now
+					lastIntervalBytes = bytesSent
+					lastIntervalLatencies = make([]float64, len(latencies))
+					copy(lastIntervalLatencies, latencies)
+				}
+				intervalMutex.Unlock()
+			}
+		}
+	}()
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.QUICTest,
+			TestSize:    size,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "connecting",
+		})
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
 	defer cancel()
@@ -143,8 +227,22 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 	for {
 		select {
 		case <-ctx.Done():
+
+			close(intervalDone)
+
 			if c.verbose {
 				log.Printf("QUIC: Test completed, sent %d bytes", bytesSent)
+			}
+
+			if progressCallback != nil {
+				progressCallback(common.TestProgress{
+					TestType:    common.QUICTest,
+					TestSize:    size,
+					Progress:    100.0,
+					ElapsedTime: time.Since(startTime).Seconds(),
+					BytesSent:   bytesSent,
+					Status:      "finishing",
+				})
 			}
 
 			endMarker := struct {
@@ -168,10 +266,26 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 			result.EndTime = time.Now()
 			result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
 
-			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-			result.MeanThroughput = result.MinThroughput
-			result.MedianThroughput = result.MinThroughput
-			result.MaxThroughput = result.MinThroughput
+			intervalMutex.Lock()
+			result.IntervalMetrics = intervalMetrics
+			intervalMutex.Unlock()
+
+			switch {
+			case len(intervalMetrics) > 0:
+				minThroughput, avgThroughput, maxThroughput, minLatency, avgLatency, maxLatency := common.CalculateIntervalStatistics(intervalMetrics)
+				result.MinThroughput = minThroughput
+				result.MeanThroughput = avgThroughput
+				result.MaxThroughput = maxThroughput
+				result.MinLatency = minLatency
+				result.MeanLatency = avgLatency
+				result.MaxLatency = maxLatency
+
+			default:
+				result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
+				result.MeanThroughput = result.MinThroughput
+				result.MedianThroughput = result.MinThroughput
+				result.MaxThroughput = result.MinThroughput
+			}
 
 			if len(latencies) >= 2 {
 				result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latencies)
@@ -203,6 +317,26 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int) (*
 
 			rtt := float64(time.Now().UnixNano()-packetWithTimestamp.Timestamp) / float64(time.Millisecond)
 			latencies = append(latencies, rtt)
+
+			if progressCallback != nil && time.Since(lastProgressUpdate) > 100*time.Millisecond {
+				elapsed := time.Since(startTime).Seconds()
+				progress := (elapsed / float64(duration)) * 100.0
+				if progress > 100.0 {
+					progress = 100.0
+				}
+				currentRate := common.BytesToMbps(bytesSent, elapsed)
+
+				progressCallback(common.TestProgress{
+					TestType:    common.QUICTest,
+					TestSize:    size,
+					Progress:    progress,
+					ElapsedTime: elapsed,
+					CurrentRate: currentRate,
+					BytesSent:   bytesSent,
+					Status:      "running",
+				})
+				lastProgressUpdate = time.Now()
+			}
 
 			time.Sleep(10 * time.Millisecond)
 		}

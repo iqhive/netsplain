@@ -6,7 +6,7 @@ import (
 )
 
 func TestResolveAddresses(t *testing.T) {
-	c := NewClient("localhost", 5201, 5202, 5203, 53, "8.8.8.8", false, false, true)
+	c := NewClient("localhost", 5201, 5202, 5203, 53, "8.8.8.8", false, false, true, false, true, nil)
 
 	addresses, err := c.resolveAddresses("localhost")
 	if err != nil {
@@ -40,7 +40,7 @@ func TestResolveAddresses(t *testing.T) {
 		t.Log("No IPv6 address found for localhost - this is expected on some systems")
 	}
 
-	c = NewClient("localhost", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
+	c = NewClient("localhost", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
 	addresses, err = c.resolveAddresses("localhost")
 	if err != nil {
 		t.Fatalf("Failed to resolve localhost with IPv6 disabled: %v", err)
@@ -50,7 +50,7 @@ func TestResolveAddresses(t *testing.T) {
 		t.Errorf("Expected ['localhost'] with IPv6 disabled, got %v", addresses)
 	}
 
-	c = NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, true)
+	c = NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, true, false, true, nil)
 	addresses, err = c.resolveAddresses("127.0.0.1")
 	if err != nil {
 		t.Fatalf("Failed to resolve IP address: %v", err)

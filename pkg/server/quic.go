@@ -88,15 +88,17 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 		return
 	}
 
+	startTime := time.Now()
 	result := common.TestResult{
 		Type:      common.QUICTest,
 		Size:      testParams.Size,
-		StartTime: time.Now(),
+		StartTime: startTime,
 	}
 
 	bytesReceived := int64(0)
 	packetsReceived := int64(0)
 	latencies := make([]float64, 0)
+	firstByteTime := time.Time{}
 
 	for {
 		var packet struct {
@@ -117,6 +119,10 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 		receivedTime := time.Now().UnixNano()
 		bytesReceived += int64(len(packet.Data))
 		packetsReceived++
+
+		if bytesReceived == int64(len(packet.Data)) && len(packet.Data) > 0 {
+			firstByteTime = time.Now()
+		}
 
 		ackPacket := struct {
 			Received  int64 `json:"received"`
@@ -139,6 +145,10 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
 	result.BytesReceived = bytesReceived
 	result.PacketsReceived = packetsReceived
+
+	if !firstByteTime.IsZero() {
+		result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000
+	}
 
 	if len(latencies) > 0 {
 		result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(latencies)
@@ -169,8 +179,8 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	time.Sleep(200 * time.Millisecond)
 
 	if s.verbose {
-		log.Printf("QUIC test completed: %d bytes received in %.2f seconds (%.2f Mbps)",
-			bytesReceived, result.Duration, result.MeanThroughput)
+		log.Printf("QUIC test completed: %d bytes received in %.2f seconds, Throughput=%s",
+			bytesReceived, result.Duration, common.FormatThroughputDual(bytesReceived, result.Duration))
 	}
 }
 

@@ -7,7 +7,7 @@ import (
 )
 
 func TestRunQUICTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false)
+	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunQUICTest(common.QUICTestParams{
 		Size:     "invalid",
 		Duration: 1,
@@ -18,7 +18,7 @@ func TestRunQUICTest_InvalidSize(t *testing.T) {
 }
 
 func TestRunQUICTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 59997, 53, "8.8.8.8", false, false, false)
+	c := NewClient("127.0.0.1", 5201, 5202, 59997, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunQUICTest(common.QUICTestParams{
 		Size:     common.SmallTest,
 		Duration: 1,

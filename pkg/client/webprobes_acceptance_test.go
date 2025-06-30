@@ -46,7 +46,7 @@ func TestConfiguredDNSAndHTTPMeasurements(t *testing.T) {
 			sock.WriteToUDP(answer, a)
 		}
 	}()
-	c := NewClient("127.0.0.1", 0, 0, 0, sock.LocalAddr().(*net.UDPAddr).Port, "127.0.0.1", false, false, false)
+	c := NewClient("127.0.0.1", 0, 0, 0, sock.LocalAddr().(*net.UDPAddr).Port, "127.0.0.1", false, false, false, false, true, nil)
 	result, err := c.RunDNSTest(common.DNSTestParams{Queries: 2, Serial: 1, Parallel: 1, RecordType: "A", RecordName: "netsplain.test"})
 	if err != nil {
 		t.Fatalf("run DNS probe: %v", err)

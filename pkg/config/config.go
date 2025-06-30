@@ -29,8 +29,12 @@ type Config struct {
 	Duration func() int    `cfggo:"duration" default:"10" help:"Test duration in seconds"`
 	Parallel func() int    `cfggo:"parallel" default:"1" help:"Number of parallel connections"`
 
-	TCPTest       func() bool `cfggo:"tcp" default:"true" help:"Run TCP tests"`
-	TCPBufferSize func() int  `cfggo:"tcp_buffer" default:"128" help:"TCP buffer size in KB"`
+	TCPTest           func() bool `cfggo:"tcp" default:"true" help:"Run TCP tests"`
+	TCPFastOpenTest   func() bool `cfggo:"tcp_fastopen" default:"false" help:"Run TCP Fast Open tests"`
+	TLSFastOpenTest   func() bool `cfggo:"tls_fastopen" default:"false" help:"Run TLS with TCP Fast Open tests"`
+	TCPBufferSize     func() int  `cfggo:"tcp_buffer" default:"128" help:"TCP buffer size in KB"`
+	MTUHint           func() int  `cfggo:"mtu_hint" default:"0" help:"MTU hint for testing (0 = auto-detect from TCP MSS)"`
+	FastOpenUserSpace func() bool `cfggo:"fastopen_userspace" default:"false" help:"Use userspace TCP Fast Open implementation when available"`
 
 	UDPTest       func() bool `cfggo:"udp" default:"false" help:"Run UDP tests"`
 	UDPPacketSize func() int  `cfggo:"udp_packet" default:"1470" help:"UDP packet size in bytes"`
@@ -65,9 +69,11 @@ type Config struct {
 	HTTPSerial      func() int    `cfggo:"http_serial" default:"1" help:"Number of serial requests to send first"`
 	HTTPParallel    func() int    `cfggo:"http_parallel" default:"5" help:"Number of parallel requests to send"`
 
-	UseTLS      func() bool   `cfggo:"use_tls" default:"false" help:"Use TLS for encrypted tests"`
-	TLSCertFile func() string `cfggo:"tls_cert" default:"" help:"Path to TLS certificate file"`
-	TLSKeyFile  func() string `cfggo:"tls_key" default:"" help:"Path to TLS key file"`
+	UseTLS           func() bool   `cfggo:"use_tls" default:"false" help:"Use TLS for encrypted tests"`
+	TLSCertFile      func() string `cfggo:"tls_cert" default:"" help:"Path to TLS certificate file"`
+	TLSKeyFile       func() string `cfggo:"tls_key" default:"" help:"Path to TLS key file"`
+	TLSVerifyCert    func() bool   `cfggo:"tls_verify_cert" default:"false" help:"Verify TLS certificate (default: skip verification)"`
+	TLSSessionResume func() bool   `cfggo:"tls_session_resume" default:"true" help:"Enable TLS session resumption for 0-RTT/1-RTT"`
 
 	UseIPv6 func() bool `cfggo:"use_ipv6" default:"true" help:"Test IPv6 addresses when hostname is provided"`
 
@@ -77,8 +83,10 @@ type Config struct {
 	APIAuditLog  func() string `cfggo:"api_audit_log" default:"" help:"Path to API audit log file"`
 	APIAdminKey  func() string `cfggo:"api_admin_key" default:"" help:"Admin API key with elevated privileges"`
 
-	JSONOutput func() bool `cfggo:"json" default:"false" help:"Output results in JSON format"`
-	Verbose    func() bool `cfggo:"verbose" default:"false" help:"Verbose output"`
+	JSONOutput         func() bool `cfggo:"json" default:"false" help:"Output results in JSON format"`
+	Verbose            func() bool `cfggo:"verbose" default:"false" help:"Verbose output"`
+	CLIUI              func() bool `cfggo:"cli-ui" default:"false" help:"Run interactive CLI user interface"`
+	MonitoringInterval func() int  `cfggo:"monitoring_interval" default:"1" help:"Performance monitoring interval in seconds"`
 }
 
 func parseHostPort(s string, defaultPort int) (string, int, error) {
@@ -126,7 +134,7 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
 	log.Printf("host: %s", host)
-	ip, err := netip.ParseAddr(address)
+	ip, err := netip.ParseAddr(host)
 	if err == nil {
 		if ip.Is4() {
 			return host, ip, netip.Addr{}, nil
