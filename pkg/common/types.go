@@ -13,6 +13,7 @@ const (
 	TLSFastOpenTest TestType = "tls_fastopen"
 	UDPTest         TestType = "udp"
 	MTUTest         TestType = "mtu"
+	MSSClampTest    TestType = "mss_clamp"
 )
 
 // TestSize selects a configured measurement payload size.
@@ -84,6 +85,19 @@ type TestResult struct {
 	DSCPRemarked bool                   `json:"dscp_remarked,omitempty"`
 	QoSResults   map[string]interface{} `json:"qos_results,omitempty"`
 
+	TCPRetransmissions        uint32 `json:"tcp_retransmissions,omitempty"`
+	TCPTotalRetransmissions   uint32 `json:"tcp_total_retransmissions,omitempty"`
+	TCPFastRetransmissions    uint32 `json:"tcp_fast_retransmissions,omitempty"`
+	TCPTimeoutRetransmissions uint32 `json:"tcp_timeout_retransmissions,omitempty"`
+	TCPRTOTimeouts            uint16 `json:"tcp_rto_timeouts,omitempty"`
+	TCPRTORecoveries          uint16 `json:"tcp_rto_recoveries,omitempty"`
+	TCPRTORecoveryTime        uint32 `json:"tcp_rto_recovery_time_ms,omitempty"`
+	TCPRetransmitMethod       string `json:"tcp_retransmit_method,omitempty"`
+
+	MSSClampDetected bool                `json:"mss_clamp_detected,omitempty"`
+	MSSClampHop      int                 `json:"mss_clamp_hop,omitempty"`
+	MSSClampResults  []MSSClampHopResult `json:"mss_clamp_results,omitempty"`
+
 	IntervalMetrics []IntervalMetric `json:"interval_metrics,omitempty"`
 }
 
@@ -98,6 +112,7 @@ type IntervalMetric struct {
 
 type TCPTestParams struct {
 	Size        TestSize `json:"size"`
+	PayloadSize int      `json:"payload_size"`
 	Parallel    int      `json:"parallel"`
 	Duration    int      `json:"duration"`
 	BufferSize  int      `json:"buffer_size"`
@@ -106,9 +121,10 @@ type TCPTestParams struct {
 }
 
 type UDPTestParams struct {
-	Size      TestSize `json:"size"`
-	Duration  int      `json:"duration"`
-	Bandwidth int      `json:"bandwidth"`
+	Size        TestSize `json:"size"`
+	PayloadSize int      `json:"payload_size"`
+	Duration    int      `json:"duration"`
+	Bandwidth   int      `json:"bandwidth"`
 }
 
 type QUICTestParams struct {
@@ -139,6 +155,20 @@ type QoSTestParams struct {
 	DSCP      int    `json:"dscp"`
 	Duration  int    `json:"duration"`
 	Bandwidth int    `json:"bandwidth"`
+}
+
+type MSSClampTestParams struct {
+	OriginalMSS int `json:"original_mss"`
+	MaxTTL      int `json:"max_ttl"`
+}
+
+type MSSClampHopResult struct {
+	TTL         int    `json:"ttl"`
+	HopAddress  string `json:"hop_address,omitempty"`
+	OriginalMSS int    `json:"original_mss"`
+	ReceivedMSS int    `json:"received_mss"`
+	Clamped     bool   `json:"clamped"`
+	Error       string `json:"error,omitempty"`
 }
 
 type TestProgress struct {

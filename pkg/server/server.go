@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/pcap"
 	"github.com/quic-go/quic-go"
 )
 
@@ -40,6 +41,7 @@ type Server struct {
 	useTLS       bool
 	tlsCertFile  string
 	tlsKeyFile   string
+	pcapCapture  *pcap.LiveCapture
 }
 
 // NewServer constructs the configured measurement server.
@@ -580,7 +582,8 @@ func (s *Server) handleUDPPackets() {
 			session.expectedSeq = seq + 1
 		}
 
-		if flags&1 != 0 {
+		switch {
+		case flags&1 != 0:
 			// Exclude the control datagram from the throughput and loss totals.
 			session.bytesReceived -= int64(n)
 			session.packetsReceived--
@@ -673,8 +676,86 @@ func (s *Server) handleUDPPackets() {
 					addr.String(), result.Duration, float64(result.BytesReceived)/1024/1024,
 					common.FormatThroughputDual(result.BytesReceived, result.Duration), result.PacketsReceived, result.Corrupted, packetLossStr)
 			}
+
+		case flags&2 != 0:
+
+			if s.verbose {
+				log.Printf("MTU test packet received from %s, size: %d bytes", addr.String(), n)
+			}
+
+			response := make([]byte, 4)
+			binary.BigEndian.PutUint32(response[0:4], 1) // Status 1 = success
+
+			_, err := s.udpConn.WriteToUDP(response, addr)
+			switch {
+			case err != nil:
+				log.Printf("Error sending MTU test response to %s: %v", addr.String(), err)
+
+			case s.verbose:
+				log.Printf("MTU test response sent to %s", addr.String())
+			}
 		}
 
 		sessionsMu.Unlock()
 	}
+}
+
+func (s *Server) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
+	if s.pcapCapture != nil {
+		return fmt.Errorf("PCAP capture already active")
+	}
+
+	enabledTestStrings := make([]string, len(enabledTests))
+	for i, test := range enabledTests {
+		enabledTestStrings[i] = string(test)
+	}
+	filter := pcap.GenerateAutoFilter(s.tcpPort, s.udpPort, s.quicPort, s.address, enabledTestStrings)
+
+	config := pcap.CaptureConfig{
+		OutputFile:     outputFile,
+		Filter:         filter,
+		RingBufferSize: 10000,
+		MaxFileSize:    100 * 1024 * 1024,
+	}
+
+	liveCapture, err := pcap.NewLiveCapture(config)
+	if err != nil {
+		return fmt.Errorf("failed to create PCAP capture: %w", err)
+	}
+
+	if err := liveCapture.StartLiveCapture(); err != nil {
+		return fmt.Errorf("failed to start PCAP capture: %w", err)
+	}
+
+	s.pcapCapture = liveCapture
+
+	if s.verbose {
+		log.Printf("Started server PCAP capture to %s with filter: %s", outputFile, filter)
+	}
+
+	return nil
+}
+
+// StopPCAPCapture stops the server capture. It also succeeds when no capture was started.
+func (s *Server) StopPCAPCapture() error {
+	if s.pcapCapture == nil {
+		return nil
+	}
+
+	if err := s.pcapCapture.StopLiveCapture(); err != nil {
+		return fmt.Errorf("failed to stop PCAP capture: %w", err)
+	}
+
+	if s.verbose {
+		packetCount, fileSize := s.pcapCapture.GetStats()
+		log.Printf("Stopped server PCAP capture: %d packets, %d bytes written", packetCount, fileSize)
+	}
+
+	s.pcapCapture = nil
+	return nil
+}
+
+// IsPCAPActive reports whether the server is currently capturing packets.
+func (s *Server) IsPCAPActive() bool {
+	return s.pcapCapture != nil && s.pcapCapture.IsActive()
 }

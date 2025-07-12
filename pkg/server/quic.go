@@ -170,11 +170,6 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 		log.Printf("Error sending test result: %v", err)
 		return
 	}
-	_ = stream.Close()
-	select {
-	case <-session.Context().Done():
-	case <-time.After(5 * time.Second):
-	}
 
 	time.Sleep(200 * time.Millisecond)
 

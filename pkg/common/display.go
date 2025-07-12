@@ -3,13 +3,7 @@ package common
 
 import (
 	"fmt"
-	"golang.org/x/term"
-	"os"
 	"strings"
-)
-
-const (
-	tiocgwinsz = 0x5413
 )
 
 type GroupedResults struct {
@@ -87,8 +81,8 @@ func PrintGroupedResults(grouped GroupedResults) {
 }
 
 func printTCPGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                 TCP TEST RESULTS                                        │")
+	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                 TCP TEST RESULTS                                  │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┤")
 	fmt.Println("│ Metric                   │   Small (1KB)    │  Medium (64KB)   │  Large (1MB)     │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
@@ -132,8 +126,8 @@ func printTCPGroupedResults(results []TestResult) {
 }
 
 func printUDPGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                 UDP TEST RESULTS                                        │")
+	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                 UDP TEST RESULTS                                  │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┤")
 	fmt.Println("│ Metric                   │  Small (128B)    │  Medium (512B)   │  Large (1470B)   │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
@@ -177,8 +171,8 @@ func printUDPGroupedResults(results []TestResult) {
 }
 
 func printQUICGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                QUIC TEST RESULTS                                        │")
+	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                QUIC TEST RESULTS                                  │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┤")
 	fmt.Println("│ Metric                   │   Small (1KB)    │  Medium (64KB)   │  Large (1MB)     │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
@@ -237,22 +231,19 @@ func printQUICGroupedResults(results []TestResult) {
 }
 
 func printDNSGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                          DNS TEST RESULTS                                                   │")
+	fmt.Println("┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                          DNS TEST RESULTS                                               │")
 	fmt.Println("├──────────────────────────┬──────────────────────────────────────────────────────────────────────────────┤")
 	fmt.Println("│ Metric                   │                              Value                                           │")
 	fmt.Println("├──────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤")
 
 	if len(results) > 0 {
 		result := results[0]
-
 		printSimpleTableRow("Queries Sent", fmt.Sprintf("%d", result.PacketsSent))
 		printSimpleTableRow("Successful Queries", fmt.Sprintf("%d", result.PacketsReceived))
-
 		if result.PacketLoss > 0 {
 			printSimpleTableRow("Query Failure Rate (%)", fmt.Sprintf("%.2f", result.PacketLoss))
 		}
-
 		if result.MeanLatency > 0 {
 			printSimpleTableRow("Min Response Time (ms)", fmt.Sprintf("%.2f", result.MinLatency))
 			printSimpleTableRow("Mean Response Time (ms)", fmt.Sprintf("%.2f", result.MeanLatency))
@@ -264,28 +255,24 @@ func printDNSGroupedResults(results []TestResult) {
 }
 
 func printHTTPGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                         HTTP TEST RESULTS                                                   │")
+	fmt.Println("┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                         HTTP TEST RESULTS                                               │")
 	fmt.Println("├──────────────────────────┬──────────────────────────────────────────────────────────────────────────────┤")
 	fmt.Println("│ Metric                   │                              Value                                           │")
 	fmt.Println("├──────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤")
 
 	if len(results) > 0 {
 		result := results[0]
-
 		printSimpleTableRow("Requests Sent", fmt.Sprintf("%d", result.PacketsSent))
 		printSimpleTableRow("Successful Requests", fmt.Sprintf("%d", result.PacketsReceived))
-
 		if result.PacketLoss > 0 {
 			printSimpleTableRow("Request Failure Rate (%)", fmt.Sprintf("%.2f", result.PacketLoss))
 		}
-
 		if result.MeanLatency > 0 {
 			printSimpleTableRow("Min Response Time (ms)", fmt.Sprintf("%.2f", result.MinLatency))
 			printSimpleTableRow("Mean Response Time (ms)", fmt.Sprintf("%.2f", result.MeanLatency))
 			printSimpleTableRow("Max Response Time (ms)", fmt.Sprintf("%.2f", result.MaxLatency))
 		}
-
 		if result.MeanThroughput > 0 {
 			printSimpleTableRow("Average Throughput (Mbps)", fmt.Sprintf("%.2f", result.MeanThroughput))
 		}
@@ -295,8 +282,8 @@ func printHTTPGroupedResults(results []TestResult) {
 }
 
 func printQoSGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                          QoS TEST RESULTS                                                   │")
+	fmt.Println("┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                          QoS TEST RESULTS                                               │")
 	fmt.Println("├──────────────────────────┬──────────────────────────────────────────────────────────────────────────────┤")
 	fmt.Println("│ Metric                   │                              Value                                           │")
 	fmt.Println("├──────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤")
@@ -333,8 +320,8 @@ func printQoSGroupedResults(results []TestResult) {
 }
 
 func printMTUGroupedResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                          MTU DISCOVERY RESULTS                                              │")
+	fmt.Println("┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                          MTU DISCOVERY RESULTS                                          │")
 	fmt.Println("├──────────────────────────┬──────────────────────────────────────────────────────────────────────────────┤")
 	fmt.Println("│ Metric                   │                              Value                                           │")
 	fmt.Println("├──────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤")
@@ -386,7 +373,7 @@ func getPacketsOrDash(value int64) string {
 
 func getPacketLossOrDash(value float64) string {
 	if value > 0 {
-		return fmt.Sprintf("%.1f", value)
+		return fmt.Sprintf("%.3f", value)
 	}
 	return "-"
 }
@@ -411,32 +398,6 @@ func getJitterOrDash(value float64) string {
 	}
 	return "-"
 }
-
-func getTotalBytes(results []TestResult) int64 {
-	var total int64
-	for _, result := range results {
-		total += result.BytesSent
-	}
-	return total
-}
-
-func getTotalPacketsSent(results []TestResult) int64 {
-	var total int64
-	for _, result := range results {
-		total += result.PacketsSent
-	}
-	return total
-}
-
-func getTotalPacketsReceived(results []TestResult) int64 {
-	var total int64
-	for _, result := range results {
-		total += result.PacketsReceived
-	}
-	return total
-}
-
-func isTerminal() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
 
 func PrintProgress(progress TestProgress) {
 	if !isTerminal() {
@@ -491,16 +452,4 @@ func ClearProgress() {
 	}
 
 	fmt.Printf("\r\033[K")
-}
-
-func getTerminalWidth() int { return terminalWidth(int(os.Stdout.Fd())) }
-func terminalWidth(fd int) int {
-	width, _, err := term.GetSize(fd)
-	if err != nil || width <= 0 {
-		return 78
-	}
-	if width > 78 {
-		return 78
-	}
-	return width
 }

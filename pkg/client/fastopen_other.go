@@ -6,10 +6,6 @@ import (
 	"net"
 )
 
-func enableTCPFastOpen(conn net.Conn) error {
-	return nil
-}
-
 func getTCPInfo(conn net.Conn) (map[string]interface{}, error) {
 	return nil, nil
 }

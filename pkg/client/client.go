@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/pcap"
+	"github.com/libp2p/go-netroute"
 )
 
 // Client holds the configuration and state for measurement requests.
@@ -37,6 +39,7 @@ type Client struct {
 	tlsVerifyCert    bool
 	tlsSessionResume bool
 	config           interface{}
+	pcapCapture      *pcap.LiveCapture
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
@@ -114,10 +117,10 @@ func (c *Client) RunTCPTestWithProgress(params common.TCPTestParams, progressCal
 		case params.UseFastOpen:
 			switch {
 			case c.useTLS:
-				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
+				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.PayloadSize, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
 
 			default:
-				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
+				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.PayloadSize, params.Parallel, params.Duration, params.BufferSize, params.MTUHint)
 			}
 
 		default:
@@ -276,10 +279,10 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 
 	switch {
 	case len(intervalMetrics) > 0:
-		minThroughput, avgThroughput, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
+		minThroughput, _, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
 		totalResult.MinThroughput = minThroughput
-		totalResult.MeanThroughput = avgThroughput
 		totalResult.MaxThroughput = maxThroughput
+		totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
 
 	case len(throughputs) > 0:
 		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
@@ -304,7 +307,7 @@ func (c *Client) runTCPTestSingleAddress(size common.TestSize, parallel int, dur
 	return &totalResult, nil
 }
 
-func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
+func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
 	var wg sync.WaitGroup
 	results := make(chan *common.TestResult, parallel)
 	errors := make(chan error, parallel)
@@ -313,10 +316,13 @@ func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, parallel 
 	switch size {
 	case common.SmallTest:
 		dataSize = 1 * 1024
+		dataSize = payloadSize
 	case common.MediumTest:
 		dataSize = 64 * 1024
+		dataSize = payloadSize
 	case common.LargeTest:
 		dataSize = 1024 * 1024
+		dataSize = payloadSize
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", size)
 	}
@@ -408,7 +414,6 @@ func (c *Client) RunTCPFastOpenMTUTest(params common.TCPTestParams) (*common.Tes
 	}
 
 	var bestResult *common.TestResult
-	var mtuResults []common.TestResult
 
 	for _, addr := range addresses {
 		originalAddr := c.serverAddr
@@ -422,10 +427,10 @@ func (c *Client) RunTCPFastOpenMTUTest(params common.TCPTestParams) (*common.Tes
 			var result *common.TestResult
 			switch {
 			case c.useTLS:
-				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, mtuSize)
+				result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.PayloadSize, params.Parallel, params.Duration, params.BufferSize, mtuSize)
 
 			default:
-				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.Parallel, params.Duration, params.BufferSize, mtuSize)
+				result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.PayloadSize, params.Parallel, params.Duration, params.BufferSize, mtuSize)
 			}
 
 			if err != nil {
@@ -437,7 +442,6 @@ func (c *Client) RunTCPFastOpenMTUTest(params common.TCPTestParams) (*common.Tes
 
 			result.MTU = mtuSize
 			result.MTUHint = mtuSize
-			mtuResults = append(mtuResults, *result)
 
 			if bestResult == nil || result.FastOpenSuccessful {
 				bestResult = result
@@ -482,10 +486,10 @@ func (c *Client) binarySearchFastOpenMTU(params common.TCPTestParams, minMTU, ma
 
 		switch {
 		case c.useTLS:
-			result, err = c.runTLSFastOpenTestSingleAddress(params.Size, 1, 5, params.BufferSize, testMTU)
+			result, err = c.runTLSFastOpenTestSingleAddress(params.Size, params.PayloadSize, 1, 5, params.BufferSize, testMTU)
 
 		default:
-			result, err = c.runTCPFastOpenTestSingleAddress(params.Size, 1, 5, params.BufferSize, testMTU)
+			result, err = c.runTCPFastOpenTestSingleAddress(params.Size, params.PayloadSize, 1, 5, params.BufferSize, testMTU)
 		}
 
 		switch {
@@ -509,7 +513,7 @@ func (c *Client) binarySearchFastOpenMTU(params common.TCPTestParams, minMTU, ma
 	return lastSuccessful, nil
 }
 
-func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
+func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, mtuHint int) (*common.TestResult, error) {
 	var wg sync.WaitGroup
 	results := make(chan *common.TestResult, parallel)
 	errors := make(chan error, parallel)
@@ -518,10 +522,13 @@ func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, parallel 
 	switch size {
 	case common.SmallTest:
 		dataSize = 1 * 1024
+		dataSize = payloadSize
 	case common.MediumTest:
 		dataSize = 64 * 1024
+		dataSize = payloadSize
 	case common.LargeTest:
 		dataSize = 1024 * 1024
+		dataSize = payloadSize
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", size)
 	}
@@ -697,10 +704,11 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testType common.TestType, 
 			}
 
 			result.BytesSent = bytesSent
-			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-			result.MeanThroughput = result.MinThroughput
-			result.MedianThroughput = result.MinThroughput
-			result.MaxThroughput = result.MinThroughput
+			throughput := common.BytesToMbps(bytesSent, result.Duration)
+			result.MinThroughput = throughput
+			result.MeanThroughput = throughput
+			result.MedianThroughput = throughput
+			result.MaxThroughput = throughput
 			result.FastOpenSuccessful = fastOpenSuccessful
 			result.FastOpenDataSent = bytesSent
 			result.TCPConnectTime = connectTime.Seconds()
@@ -899,10 +907,11 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testType common.TestType, 
 			}
 
 			result.BytesSent = bytesSent
-			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-			result.MeanThroughput = result.MinThroughput
-			result.MedianThroughput = result.MinThroughput
-			result.MaxThroughput = result.MinThroughput
+			throughput := common.BytesToMbps(bytesSent, result.Duration)
+			result.MinThroughput = throughput
+			result.MeanThroughput = throughput
+			result.MedianThroughput = throughput
+			result.MaxThroughput = throughput
 			result.FastOpenSuccessful = fastOpenSuccessful
 			result.FastOpenDataSent = bytesSent
 			result.TCPConnectTime = connectTime.Seconds()
@@ -970,8 +979,22 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 
 	if bufferSize > 0 {
 		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
-		if err := tcpSocket(conn).SetWriteBuffer(bufSizeBytes); err != nil {
-			log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+		var tcpConn *net.TCPConn
+		switch v := conn.(type) {
+		case *net.TCPConn:
+			tcpConn = v
+		case *tls.Conn:
+			var ok bool
+			tcpConn, ok = v.NetConn().(*net.TCPConn)
+			if !ok {
+				log.Printf("Connection %d: Warning - unable to set buffer size, connection is not a TCP connection", connID)
+			}
+		}
+
+		if tcpConn != nil {
+			if err := tcpConn.SetWriteBuffer(bufSizeBytes); err != nil {
+				log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+			}
 		}
 	}
 
@@ -1056,10 +1079,15 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 			}
 
 			result.BytesSent = bytesSent
-			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-			result.MeanThroughput = result.MinThroughput
-			result.MedianThroughput = result.MinThroughput
-			result.MaxThroughput = result.MinThroughput
+			throughput := common.BytesToMbps(bytesSent, result.Duration)
+			result.MinThroughput = throughput
+			result.MeanThroughput = throughput
+			result.MedianThroughput = throughput
+			result.MaxThroughput = throughput
+
+			if retransmitStats := c.collectTCPRetransmissions(conn); retransmitStats != nil {
+				retransmitStats.applyToTestResult(&result)
+			}
 
 			return &result, nil
 
@@ -1107,174 +1135,6 @@ func (c *Client) runSingleTCPTestWithIntervals(connID int, testType common.TestT
 				}
 
 			default:
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
-	}
-}
-
-func (c *Client) runSingleTCPTest(connID int, testType common.TestType, size common.TestSize, parallel int, duration int, bufferSize int, data []byte, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverTCPPort))
-	var conn net.Conn
-	var err error
-
-	switch {
-	case c.useTLS:
-		tlsConfig := &tls.Config{
-			InsecureSkipVerify: true,
-		}
-		conn, err = tls.Dial("tcp", serverAddr, tlsConfig)
-
-	default:
-		conn, err = net.Dial("tcp", serverAddr)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to server: %w", err)
-	}
-	defer conn.Close()
-
-	if c.verbose {
-		log.Printf("Connection %d: Connected to %s", connID, serverAddr)
-	}
-
-	if bufferSize > 0 {
-		bufSizeBytes := bufferSize * 1024 // Convert KB to bytes
-		if err := tcpSocket(conn).SetWriteBuffer(bufSizeBytes); err != nil {
-			log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
-		}
-	}
-
-	testParams := struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Parallel int             `json:"parallel"`
-		Duration int             `json:"duration"`
-		Buffer   int             `json:"buffer_size"`
-	}{
-		Type:     testType,
-		Size:     size,
-		Parallel: parallel,
-		Duration: duration,
-		Buffer:   bufferSize,
-	}
-
-	if err := encodeUploadRequest(conn, testParams); err != nil {
-		return nil, fmt.Errorf("failed to send test parameters: %w", err)
-	}
-
-	var ack map[string]string
-	if err := json.NewDecoder(conn).Decode(&ack); err != nil {
-		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
-	}
-
-	if ack["status"] != "ready" {
-		return nil, fmt.Errorf("server not ready: %s", ack["status"])
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
-	defer cancel()
-
-	dataCtx, dataCancel := context.WithTimeout(context.Background(), uploadDataDuration(duration, ack))
-	defer dataCancel()
-
-	bytesSent := int64(0)
-	dataSendingComplete := false
-	startTime := time.Now()
-	lastProgressUpdate := startTime
-
-	if progressCallback != nil && connID == 0 { // Only update progress from first connection
-		progressCallback(common.TestProgress{
-			TestType:    testType,
-			TestSize:    size,
-			Progress:    0.0,
-			ElapsedTime: 0.0,
-			Status:      "connecting",
-		})
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			if c.verbose {
-				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
-			}
-
-			if progressCallback != nil && connID == 0 { // Only update progress from first connection
-				progressCallback(common.TestProgress{
-					TestType:    testType,
-					TestSize:    size,
-					Progress:    100.0,
-					ElapsedTime: time.Since(startTime).Seconds(),
-					BytesSent:   bytesSent,
-					Status:      "finishing",
-				})
-			}
-
-			if ack["upload-eof"] == "true" {
-				// Send EOF on the upload side while keeping the result stream readable.
-				if half, ok := conn.(interface{ CloseWrite() error }); ok {
-					if err := half.CloseWrite(); err != nil {
-						return nil, err
-					}
-				}
-			}
-			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			var result common.TestResult
-			if err := json.NewDecoder(conn).Decode(&result); err != nil {
-				return nil, fmt.Errorf("failed to receive test result: %w", err)
-			}
-
-			result.BytesSent = bytesSent
-			result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-			result.MeanThroughput = result.MinThroughput
-			result.MedianThroughput = result.MinThroughput
-			result.MaxThroughput = result.MinThroughput
-
-			return &result, nil
-
-		case <-dataCtx.Done():
-
-			if !dataSendingComplete {
-				dataSendingComplete = true
-				if c.verbose {
-					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
-				}
-			}
-
-			time.Sleep(10 * time.Millisecond)
-
-		default:
-			switch {
-			case !dataSendingComplete:
-				n, err := conn.Write(data)
-				if err != nil {
-					return nil, fmt.Errorf("failed to send data: %w", err)
-				}
-				bytesSent += int64(n)
-
-				if progressCallback != nil && connID == 0 && time.Since(lastProgressUpdate) > 100*time.Millisecond {
-					elapsed := time.Since(startTime).Seconds()
-					progress := (elapsed / float64(duration)) * 100.0
-					if progress > 100.0 {
-						progress = 100.0
-					}
-					currentRate := common.BytesToMbps(bytesSent, elapsed)
-
-					progressCallback(common.TestProgress{
-						TestType:    testType,
-						TestSize:    size,
-						Progress:    progress,
-						ElapsedTime: elapsed,
-						CurrentRate: currentRate,
-						BytesSent:   bytesSent,
-						Status:      "running",
-					})
-					lastProgressUpdate = time.Now()
-				}
-
-			default:
-
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
@@ -1514,14 +1374,14 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 
 			switch {
 			case len(intervalMetrics) > 0:
-				minThroughput, avgThroughput, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
+				minThroughput, _, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
 				result.MinThroughput = minThroughput
-				result.MeanThroughput = avgThroughput
 				result.MaxThroughput = maxThroughput
+				result.MeanThroughput = common.BytesToMbps(result.BytesReceived, result.Duration)
 
 			default:
 				result.MinThroughput = receivedMbps
-				result.MeanThroughput = receivedMbps
+				result.MeanThroughput = common.BytesToMbps(result.BytesReceived, result.Duration)
 				result.MedianThroughput = receivedMbps
 				result.MaxThroughput = receivedMbps
 			}
@@ -1608,116 +1468,149 @@ func (c *Client) DiscoverMTUWithHint(mtuHint int) (int, error) {
 		return 0, fmt.Errorf("failed to discover MTU on any resolved address")
 	}
 
-	if maxMTU < 576 {
-		return 0, fmt.Errorf("server did not acknowledge any MTU probe")
-	}
 	return maxMTU, nil
 }
 
-func (c *Client) discoverMTUSingleAddress() (int, error) {
-	return c.discoverMTUSingleAddressWithHint(0)
-}
-
 func (c *Client) discoverMTUSingleAddressWithHint(mtuHint int) (int, error) {
+	interfaceMTU, err := c.getRouteAwareMTU(c.serverAddr)
+	if err != nil {
+		if c.verbose {
+			log.Printf("Could not determine route-aware interface MTU, using default: %v", err)
+		}
+		interfaceMTU = 1500
+	}
+
 	if mtuHint <= 0 {
+		mtuHint = interfaceMTU
+	}
+	switch {
+	case mtuHint > 65535:
+		mtuHint = 65535
+
+	case mtuHint <= 0:
 		mtuHint = 576
 	}
 
-	interfaceMTU, err := c.getInterfaceMTU()
-	if err != nil {
-		if c.verbose {
-			log.Printf("Could not determine interface MTU, using default maximum: %v", err)
-		}
-		interfaceMTU = 9000
-	}
-
-	if c.verbose {
-		log.Printf("MTU discovery: hint=%d, interface=%d", mtuHint, interfaceMTU)
-	}
-
-	success, err := c.testMTU(mtuHint)
+	optimalMTU, err := c.binarySearchMTU(576, mtuHint, interfaceMTU)
 	if err != nil {
 		return 0, err
 	}
 
-	if !success {
-		if c.verbose {
-			log.Printf("MTU hint %d failed, falling back to binary search from minimum", mtuHint)
-		}
-		return c.binarySearchMTU(576, interfaceMTU)
-	}
-
-	success, err = c.testMTU(interfaceMTU)
-	if err != nil {
-		return 0, err
-	}
-
-	if success {
-		if c.verbose {
-			log.Printf("Interface MTU %d works, using it", interfaceMTU)
-		}
-		return interfaceMTU, nil
-	}
-
 	if c.verbose {
-		log.Printf("Interface MTU %d failed, binary searching between %d and %d", interfaceMTU, mtuHint, interfaceMTU-1)
+		log.Printf("Binary search found optimal MTU: %d (hint was %d)", optimalMTU, mtuHint)
 	}
 
-	return c.binarySearchMTU(mtuHint, interfaceMTU-1)
+	return optimalMTU, nil
 }
 
-func (c *Client) binarySearchMTU(minMTU, maxMTU int) (int, error) {
-	for minMTU <= maxMTU {
-		currentMTU := (minMTU + maxMTU) / 2
-		success, err := c.testMTU(currentMTU)
-		if err != nil {
-			return 0, err
-		}
+func (c *Client) binarySearchMTU(minMTU, startMTU, maxMTU int) (int, error) {
+	if startMTU >= 65536 {
+		startMTU = 65535
+	}
+	if maxMTU >= 65536 {
+		maxMTU = 65535
+	}
 
+	origMinMTU := minMTU
+	origMaxMTU := maxMTU
+	if minMTU <= 576 {
+		minMTU = 66
+	}
+	if startMTU == 0 {
+		startMTU = maxMTU
+	}
+
+	currentMTU := startMTU
+	var lastMTU int
+	for minMTU <= maxMTU {
+		var err error
+		success, err := c.testMTU(currentMTU)
 		if c.verbose {
-			log.Printf("Testing MTU %d: %v", currentMTU, success)
+			log.Printf("Testing MTU %d: success:%v, err: %v", currentMTU, success, err)
 		}
 
 		switch {
 		case success:
 			minMTU = currentMTU + 1
+			if lastMTU == currentMTU || currentMTU == maxMTU {
+				return currentMTU, nil
+			}
 
 		default:
 			maxMTU = currentMTU - 1
 		}
+		lastMTU = currentMTU
+		currentMTU = (minMTU + maxMTU) / 2
+		if currentMTU < 576 {
+			currentMTU = 576
+
+		}
+		if lastMTU == currentMTU {
+			return 0, fmt.Errorf("no working MTU found in range %d-%d", origMinMTU, origMaxMTU)
+		}
+	}
+	if maxMTU < minMTU || maxMTU < 576 {
+		return 0, fmt.Errorf("no working MTU found in the range %d-%d", origMinMTU, origMaxMTU)
 	}
 
-	if maxMTU < 576 {
-		return 0, fmt.Errorf("server did not acknowledge any MTU probe")
-	}
 	return maxMTU, nil
 }
 
-func (c *Client) getInterfaceMTU() (int, error) {
+func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
+	ip := net.ParseIP(targetAddr)
+	if ip == nil {
+		return 0, fmt.Errorf("invalid target address: %s", targetAddr)
+	}
+
+	r, err := netroute.New()
+	switch {
+	case err == nil:
+		iface, _, _, err := r.Route(ip)
+		if err == nil && iface != nil {
+			if c.verbose {
+				log.Printf("Found route to %s via interface %s (MTU: %d)", targetAddr, iface.Name, iface.MTU)
+			}
+			return iface.MTU, nil
+		}
+		if c.verbose && err != nil {
+			log.Printf("Routing table lookup failed for %s: %v", targetAddr, err)
+		}
+
+	case c.verbose:
+		log.Printf("Failed to initialize routing table: %v", err)
+	}
+
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return 0, fmt.Errorf("failed to get network interfaces: %w", err)
 	}
 
-	var maxMTU int
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
 			continue
 		}
 
-		if iface.MTU > maxMTU {
-			maxMTU = iface.MTU
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+
+		for _, addr := range addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok {
+				if ipnet.Contains(ip) {
+					if c.verbose {
+						log.Printf("Found %s in subnet %s on interface %s (MTU: %d)", targetAddr, ipnet.String(), iface.Name, iface.MTU)
+					}
+					return iface.MTU, nil
+				}
+			}
 		}
 	}
 
-	if maxMTU == 0 {
-		return 0, fmt.Errorf("no suitable network interface found")
+	if c.verbose {
+		log.Printf("No specific route or subnet found for %s, using default MTU 1500", targetAddr)
 	}
-
-	if maxMTU < 576 {
-		return 0, fmt.Errorf("server did not acknowledge any MTU probe")
-	}
-	return maxMTU, nil
+	return 1500, nil
 }
 
 func (c *Client) testMTU(mtuSize int) (bool, error) {
@@ -1757,7 +1650,7 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 
 	_, err = conn.Write(packet)
 	if err != nil {
-		return false, fmt.Errorf("failed to send MTU test packet: %w", err)
+		return false, fmt.Errorf("failed to send MTU (%d) test packet: %w", mtuSize, err)
 	}
 
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -1767,7 +1660,7 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	n, _, err := conn.ReadFromUDP(responseBuffer)
 
 	if err != nil {
-		return false, fmt.Errorf("failed to receive MTU test response: %w", err)
+		return false, fmt.Errorf("failed to receive MTU (%d) test response: %w", mtuSize, err)
 	}
 
 	if n >= 4 {
@@ -1790,6 +1683,29 @@ func isIPv6ConnectionError(err error) bool {
 		strings.Contains(errorMsg, "cannot assign requested address") ||
 		strings.Contains(errorMsg, "address family not supported by protocol") ||
 		strings.Contains(errorMsg, "no suitable IPv6 address found")
+}
+
+func (c *Client) RunMSSClampTest(params common.MSSClampTestParams) (*common.TestResult, error) {
+	if c.verbose {
+		fmt.Printf("Starting MSS clamping detection test (Original MSS: %d, Max TTL: %d)\n", params.OriginalMSS, params.MaxTTL)
+	}
+
+	result, err := c.runMSSClampTestImpl(params)
+	if err != nil {
+		return nil, fmt.Errorf("MSS clamping detection failed: %w", err)
+	}
+
+	if c.verbose {
+		switch {
+		case result.MSSClampDetected:
+			fmt.Printf("MSS clamping detected at hop %d\n", result.MSSClampHop)
+
+		default:
+			fmt.Printf("No MSS clamping detected\n")
+		}
+	}
+
+	return result, nil
 }
 
 func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, error) {
@@ -2620,7 +2536,7 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 
 			receivedMbps := common.BytesToMbps(result.BytesReceived, result.Duration)
 			result.MinThroughput = receivedMbps
-			result.MeanThroughput = receivedMbps
+			result.MeanThroughput = common.BytesToMbps(result.BytesReceived, result.Duration)
 			result.MedianThroughput = receivedMbps
 			result.MaxThroughput = receivedMbps
 
@@ -2639,4 +2555,82 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 			packetsSent++
 		}
 	}
+}
+
+func (c *Client) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
+	if c.pcapCapture != nil {
+		return fmt.Errorf("PCAP capture already active")
+	}
+
+	var customFilter string
+	if configWithPCAP, ok := c.config.(interface{ PCAPFilter() string }); ok {
+		customFilter = configWithPCAP.PCAPFilter()
+	}
+
+	var bufferSize int = 10000
+	if configWithBuffer, ok := c.config.(interface{ PCAPBufferSize() int }); ok {
+		bufferSize = configWithBuffer.PCAPBufferSize()
+	}
+
+	var maxSize int64 = 100 * 1024 * 1024
+	if configWithMaxSize, ok := c.config.(interface{ PCAPMaxSize() int64 }); ok {
+		maxSize = configWithMaxSize.PCAPMaxSize()
+	}
+
+	filter := customFilter
+	if filter == "" {
+		enabledTestStrings := make([]string, len(enabledTests))
+		for i, test := range enabledTests {
+			enabledTestStrings[i] = string(test)
+		}
+		filter = pcap.GenerateAutoFilter(c.serverTCPPort, c.serverUDPPort, c.serverQUICPort, c.serverAddr, enabledTestStrings)
+	}
+
+	config := pcap.CaptureConfig{
+		OutputFile:     outputFile,
+		Filter:         filter,
+		RingBufferSize: bufferSize,
+		MaxFileSize:    maxSize,
+	}
+
+	liveCapture, err := pcap.NewLiveCapture(config)
+	if err != nil {
+		return fmt.Errorf("failed to create PCAP capture: %w", err)
+	}
+
+	if err := liveCapture.StartLiveCapture(); err != nil {
+		return fmt.Errorf("failed to start PCAP capture: %w", err)
+	}
+
+	c.pcapCapture = liveCapture
+
+	if c.verbose {
+		log.Printf("Started PCAP capture to %s with filter: %s", outputFile, filter)
+	}
+
+	return nil
+}
+
+// StopPCAPCapture stops the client capture. It also succeeds when no capture was started.
+func (c *Client) StopPCAPCapture() error {
+	if c.pcapCapture == nil {
+		return nil
+	}
+
+	if err := c.pcapCapture.StopLiveCapture(); err != nil {
+		return fmt.Errorf("failed to stop PCAP capture: %w", err)
+	}
+
+	if c.verbose {
+		packetCount, fileSize := c.pcapCapture.GetStats()
+		log.Printf("Stopped PCAP capture: %d packets, %d bytes written", packetCount, fileSize)
+	}
+
+	c.pcapCapture = nil
+	return nil
+}
+
+// IsPCAPActive reports whether the client is currently capturing packets.
+func (c *Client) IsPCAPActive() bool {
+	return c.pcapCapture != nil && c.pcapCapture.IsActive()
 }

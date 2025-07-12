@@ -58,6 +58,8 @@ type model struct {
 	completedTests int
 	testProgress   float64
 	currentStats   string
+
+	skippedMainMenu bool
 }
 
 type testCompleteMsg struct {
@@ -97,21 +99,41 @@ var (
 
 // NewModel initialises the terminal interface from the configured connection settings.
 func NewModel(cfg *config.Config) model {
+	clientTarget := cfg.Client()
+	var initialScreen screen
+	var serverAddr string
+	var skippedMainMenu bool
+
+	switch {
+	case clientTarget != "":
+
+		initialScreen = testSelectionScreen
+		serverAddr = clientTarget
+		skippedMainMenu = true
+
+	default:
+
+		initialScreen = connectionModeScreen
+		serverAddr = "localhost:5201"
+		skippedMainMenu = false
+	}
+
 	return model{
-		cfg:            cfg,
-		currentScreen:  connectionModeScreen,
-		selected:       make(map[int]struct{}),
-		serverAddr:     "localhost:5201",
-		mode:           localMode,
-		apiEndpoint:    "http://localhost:5200",
-		apiKey:         "",
-		inputBuffer:    "",
-		inputMode:      "",
-		currentTest:    "",
-		totalTests:     0,
-		completedTests: 0,
-		testProgress:   0.0,
-		currentStats:   "",
+		cfg:             cfg,
+		currentScreen:   initialScreen,
+		selected:        make(map[int]struct{}),
+		serverAddr:      serverAddr,
+		mode:            localMode,
+		apiEndpoint:     "http://localhost:5200",
+		apiKey:          "",
+		inputBuffer:     "",
+		inputMode:       "",
+		currentTest:     "",
+		totalTests:      0,
+		completedTests:  0,
+		testProgress:    0.0,
+		currentStats:    "",
+		skippedMainMenu: skippedMainMenu,
 	}
 }
 
@@ -260,7 +282,14 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c", "q":
 		return m, tea.Quit
 	case "esc":
-		m.currentScreen = mainMenuScreen
+		switch {
+		case m.skippedMainMenu:
+			m.currentScreen = connectionModeScreen
+			m.cursor = 0
+
+		default:
+			m.currentScreen = mainMenuScreen
+		}
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -787,7 +816,15 @@ func (m model) viewTestSelection() string {
 		s += fmt.Sprintf("%s %s\n", cursor, test)
 	}
 
-	s += "\n" + helpStyle.Render("Use ↑/↓ to navigate, Space to select/deselect, Enter to run, Esc to go back")
+	var helpText string
+	switch {
+	case m.skippedMainMenu:
+		helpText = "Use ↑/↓ to navigate, Space to select/deselect, Enter to run, Esc to change mode"
+
+	default:
+		helpText = "Use ↑/↓ to navigate, Space to select/deselect, Enter to run, Esc to go back"
+	}
+	s += "\n" + helpStyle.Render(helpText)
 	return s
 }
 

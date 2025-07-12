@@ -48,22 +48,24 @@ func (a *API) StopServer() error {
 	return err
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunTCPTest(common.TCPTestParams{
-		Size:       size,
-		Parallel:   parallel,
-		Duration:   duration,
-		BufferSize: bufferSize,
+		Size:        size,
+		PayloadSize: payloadSize,
+		Parallel:    parallel,
+		Duration:    duration,
+		BufferSize:  bufferSize,
 	})
 }
 
-func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunUDPTest(common.UDPTestParams{
-		Size:      size,
-		Duration:  duration,
-		Bandwidth: bandwidth,
+		Size:        size,
+		PayloadSize: payloadSize,
+		Duration:    duration,
+		Bandwidth:   bandwidth,
 	})
 }
 
@@ -74,10 +76,11 @@ func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort 
 }
 
 // RunTCPFastOpenMTUTest runs TCP Fast Open measurements with a range of MTU sizes.
-func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunTCPFastOpenMTUTest(common.TCPTestParams{
 		Size:        size,
+		PayloadSize: payloadSize,
 		Parallel:    parallel,
 		Duration:    duration,
 		BufferSize:  bufferSize,
@@ -322,6 +325,7 @@ func (a *API) HTTPHandler() http.Handler {
 			ServerUDPPort  int             `json:"server_udp_port"`
 			ServerQUICPort int             `json:"server_quic_port"`
 			Size           common.TestSize `json:"size"`
+			PayloadSize    int             `json:"payload_size"`
 			Parallel       int             `json:"parallel"`
 			Duration       int             `json:"duration"`
 			BufferSize     int             `json:"buffer_size"`
@@ -340,6 +344,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.ServerAddr,
 			params.ServerTCPPort,
 			params.Size,
+			params.PayloadSize,
 			params.Parallel,
 			params.Duration,
 			params.BufferSize,
@@ -371,6 +376,7 @@ func (a *API) HTTPHandler() http.Handler {
 			ServerUDPPort  int             `json:"server_udp_port"`
 			ServerQUICPort int             `json:"server_quic_port"`
 			Size           common.TestSize `json:"size"`
+			PayloadSize    int             `json:"payload_size"`
 			Duration       int             `json:"duration"`
 			Bandwidth      int             `json:"bandwidth"`
 			Verbose        bool            `json:"verbose"`
@@ -388,6 +394,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.ServerAddr,
 			params.ServerUDPPort,
 			params.Size,
+			params.PayloadSize,
 			params.Duration,
 			params.Bandwidth,
 			params.Verbose,
@@ -587,6 +594,7 @@ func (a *API) HTTPHandler() http.Handler {
 			ServerAddr    string          `json:"server_addr"`
 			ServerTCPPort int             `json:"server_tcp_port"`
 			Size          common.TestSize `json:"size"`
+			PayloadSize   int             `json:"payload_size"`
 			Parallel      int             `json:"parallel"`
 			Duration      int             `json:"duration"`
 			BufferSize    int             `json:"buffer_size"`
@@ -605,6 +613,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.ServerAddr,
 			params.ServerTCPPort,
 			params.Size,
+			params.PayloadSize,
 			params.Parallel,
 			params.Duration,
 			params.BufferSize,
@@ -612,6 +621,50 @@ func (a *API) HTTPHandler() http.Handler {
 			params.UseTLS,
 			params.UseIPv6,
 		)
+
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			log.Printf("Error encoding response: %v", err)
+		}
+	})
+
+	mux.HandleFunc("/api/test/mss_clamp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var params struct {
+			ServerAddr  string `json:"server_addr"`
+			ServerPort  int    `json:"server_port"`
+			OriginalMSS int    `json:"original_mss"`
+			MaxTTL      int    `json:"max_ttl"`
+			Verbose     bool   `json:"verbose"`
+			UseIPv6     bool   `json:"use_ipv6"`
+		}
+
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		if params.OriginalMSS == 0 {
+			params.OriginalMSS = 1460
+		}
+		if params.MaxTTL == 0 {
+			params.MaxTTL = 30
+		}
+
+		a.client = client.NewClient(params.ServerAddr, params.ServerPort, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil)
+		result, err := a.client.RunMSSClampTest(common.MSSClampTestParams{
+			OriginalMSS: params.OriginalMSS,
+			MaxTTL:      params.MaxTTL,
+		})
 
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

@@ -272,19 +272,21 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 
 			switch {
 			case len(intervalMetrics) > 0:
-				minThroughput, avgThroughput, maxThroughput, minLatency, avgLatency, maxLatency := common.CalculateIntervalStatistics(intervalMetrics)
+				minThroughput, medianThroughput, maxThroughput, minLatency, avgLatency, maxLatency := common.CalculateIntervalStatistics(intervalMetrics)
 				result.MinThroughput = minThroughput
-				result.MeanThroughput = avgThroughput
 				result.MaxThroughput = maxThroughput
+				result.MeanThroughput = common.BytesToMbps(bytesSent, result.Duration)
+				result.MedianThroughput = medianThroughput
 				result.MinLatency = minLatency
 				result.MeanLatency = avgLatency
 				result.MaxLatency = maxLatency
 
 			default:
-				result.MinThroughput = common.BytesToMbps(bytesSent, result.Duration)
-				result.MeanThroughput = result.MinThroughput
-				result.MedianThroughput = result.MinThroughput
-				result.MaxThroughput = result.MinThroughput
+				throughput := common.BytesToMbps(bytesSent, result.Duration)
+				result.MinThroughput = throughput
+				result.MeanThroughput = throughput
+				result.MedianThroughput = throughput
+				result.MaxThroughput = throughput
 			}
 
 			if len(latencies) >= 2 {

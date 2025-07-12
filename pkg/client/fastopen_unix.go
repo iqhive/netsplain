@@ -5,34 +5,13 @@ package client
 import (
 	"net"
 	"syscall"
+	"unsafe"
 )
 
 const (
 	TCP_FASTOPEN         = 23
 	TCP_FASTOPEN_CONNECT = 30
 )
-
-func enableTCPFastOpen(conn net.Conn) error {
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
-		return nil
-	}
-
-	rawConn, err := tcpConn.SyscallConn()
-	if err != nil {
-		return err
-	}
-
-	var syscallErr error
-	err = rawConn.Control(func(fd uintptr) {
-		syscallErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)
-	})
-
-	if err != nil {
-		return err
-	}
-	return syscallErr
-}
 
 func getTCPInfo(conn net.Conn) (map[string]interface{}, error) {
 	tcpConn, ok := conn.(*net.TCPConn)
@@ -62,10 +41,46 @@ func setupTCPFastOpenDialer(dialer *net.Dialer) *net.Dialer {
 	}
 	dialer.Control = func(network, address string, c syscall.RawConn) error {
 		var err error
-		c.Control(func(fd uintptr) {
+		controlErr := c.Control(func(fd uintptr) {
 			err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)
 		})
+		if controlErr != nil {
+			return controlErr
+		}
 		return err
 	}
 	return dialer
+}
+
+func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		return nil
+	}
+
+	rawConn, err := tcpConn.SyscallConn()
+	if err != nil {
+		return nil
+	}
+
+	var stats *TCPRetransmitStats
+	err = rawConn.Control(func(fd uintptr) {
+		var tcpInfo syscall.TCPInfo
+		size := uint32(unsafe.Sizeof(tcpInfo))
+		_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO, uintptr(unsafe.Pointer(&tcpInfo)), uintptr(unsafe.Pointer(&size)), 0)
+		if errno != 0 {
+			return
+		}
+
+		stats = &TCPRetransmitStats{
+			TotalRetransmissions: tcpInfo.Total_retrans,
+			Method:               "tcp_info_linux",
+		}
+	})
+
+	if err != nil {
+		return nil
+	}
+
+	return stats
 }

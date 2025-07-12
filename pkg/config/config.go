@@ -3,12 +3,12 @@ package config
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 
+	"bitbucket.org/iqhive/iqlog/v3"
 	"github.com/iqhive/cfggo"
 )
 
@@ -29,12 +29,13 @@ type Config struct {
 	Duration func() int    `cfggo:"duration" default:"10" help:"Test duration in seconds"`
 	Parallel func() int    `cfggo:"parallel" default:"1" help:"Number of parallel connections"`
 
-	TCPTest           func() bool `cfggo:"tcp" default:"true" help:"Run TCP tests"`
+	TCPTest           func() bool `cfggo:"tcp" default:"false" help:"Run TCP tests"`
 	TCPFastOpenTest   func() bool `cfggo:"tcp_fastopen" default:"false" help:"Run TCP Fast Open tests"`
 	TLSFastOpenTest   func() bool `cfggo:"tls_fastopen" default:"false" help:"Run TLS with TCP Fast Open tests"`
 	TCPBufferSize     func() int  `cfggo:"tcp_buffer" default:"128" help:"TCP buffer size in KB"`
 	MTUHint           func() int  `cfggo:"mtu_hint" default:"0" help:"MTU hint for testing (0 = auto-detect from TCP MSS)"`
 	FastOpenUserSpace func() bool `cfggo:"fastopen_userspace" default:"false" help:"Use userspace TCP Fast Open implementation when available"`
+	TCPMSSClampDetect func() bool `cfggo:"tcp_mss_clamp_detect" default:"false" help:"Detect TCP MSS clamping by walking TTL hops"`
 
 	UDPTest       func() bool `cfggo:"udp" default:"false" help:"Run UDP tests"`
 	UDPPacketSize func() int  `cfggo:"udp_packet" default:"1470" help:"UDP packet size in bytes"`
@@ -69,7 +70,7 @@ type Config struct {
 	HTTPSerial      func() int    `cfggo:"http_serial" default:"1" help:"Number of serial requests to send first"`
 	HTTPParallel    func() int    `cfggo:"http_parallel" default:"5" help:"Number of parallel requests to send"`
 
-	UseTLS           func() bool   `cfggo:"use_tls" default:"false" help:"Use TLS for encrypted tests"`
+	UseTLS           func() bool   `cfggo:"use_tls" default:"true" help:"Use TLS for encrypted tests"`
 	TLSCertFile      func() string `cfggo:"tls_cert" default:"" help:"Path to TLS certificate file"`
 	TLSKeyFile       func() string `cfggo:"tls_key" default:"" help:"Path to TLS key file"`
 	TLSVerifyCert    func() bool   `cfggo:"tls_verify_cert" default:"false" help:"Verify TLS certificate (default: skip verification)"`
@@ -86,7 +87,17 @@ type Config struct {
 	JSONOutput         func() bool `cfggo:"json" default:"false" help:"Output results in JSON format"`
 	Verbose            func() bool `cfggo:"verbose" default:"false" help:"Verbose output"`
 	CLIUI              func() bool `cfggo:"cli-ui" default:"false" help:"Run interactive CLI user interface"`
+	EnhancedDisplay    func() bool `cfggo:"enhanced_display" default:"false" help:"Show all collected metrics including TCP retransmission stats, interval data, and detailed timing"`
 	MonitoringInterval func() int  `cfggo:"monitoring_interval" default:"1" help:"Performance monitoring interval in seconds"`
+
+	PCAPExport     func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
+	PCAPFilter     func() string `cfggo:"pcap_filter" default:"" help:"Custom BPF filter for packet capture (auto-generated if empty)"`
+	PCAPBufferSize func() int    `cfggo:"pcap_buffer_size" default:"10000" help:"PCAP ring buffer size in packets"`
+	PCAPMaxSize    func() int64  `cfggo:"pcap_max_size" default:"104857600" help:"Maximum PCAP file size in bytes (100MB default)"`
+
+	SmallPayloadSize  func() int `cfggo:"small_payload_size" default:"0" help:"Small payload size in bytes"`
+	MediumPayloadSize func() int `cfggo:"medium_payload_size" default:"0" help:"Medium payload size in bytes"`
+	LargePayloadSize  func() int `cfggo:"large_payload_size" default:"0" help:"Large payload size in bytes"`
 }
 
 func parseHostPort(s string, defaultPort int) (string, int, error) {
@@ -130,10 +141,10 @@ func (c *Config) GetClientAddresses() (string, netip.Addr, netip.Addr, error) {
 func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, error) {
 	host, _, err := parseHostPort(address, c.TCPPort())
 	if err != nil {
-		log.Printf("GetClientAddresses parseHostPort(%s): %v", address, err)
+		iqlog.Error("GetClientAddresses parseHostPort(%s): %v", address, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
-	log.Printf("host: %s", host)
+	iqlog.Warnf("host: %s", host)
 	ip, err := netip.ParseAddr(host)
 	if err == nil {
 		if ip.Is4() {
@@ -146,12 +157,12 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 	}
 
 	if net.ParseIP(host) != nil {
-		log.Printf("GetClientAddresses ParseAddr: %v", err)
+		iqlog.Error("GetClientAddresses ParseAddr: %v", err)
 	}
 
 	ips, err := lookupIP(host)
 	if err != nil {
-		log.Printf("GetClientAddresses lookupIP(%s): %v", host, err)
+		iqlog.Error("GetClientAddresses lookupIP(%s): %v", host, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
 	if len(ips) == 0 {
@@ -195,7 +206,7 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 func (c *Config) GetClientPort() (int, error) {
 	_, port, err := parseHostPort(c.Client(), c.TCPPort())
 	if err != nil {
-		log.Printf("GetClientPort parseHostPort(%s): %v", c.Client(), err)
+		iqlog.Error("GetClientPort parseHostPort(%s): %v", c.Client(), err)
 		return 0, err
 	}
 	return port, nil
@@ -204,6 +215,6 @@ func (c *Config) GetClientPort() (int, error) {
 // NewConfig loads and initializes measurement settings.
 func NewConfig() (*Config, error) {
 	cfg := &Config{}
-	cfg.Init(cfg, cfggo.WithFileConfig("netsplain.json"))
+	cfg.Init(cfg, cfggo.WithFileConfig("netsplain.json"), cfggo.WithAutoSave())
 	return cfg, nil
 }
