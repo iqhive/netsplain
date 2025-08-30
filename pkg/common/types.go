@@ -26,22 +26,27 @@ const (
 )
 
 const (
-	QUICTest TestType = "quic"
-	DNSTest  TestType = "dns"
-	HTTPTest TestType = "http"
-	QoSTest  TestType = "qos"
+	QUICTest        TestType = "quic"
+	DNSTest         TestType = "dns"
+	HTTPTest        TestType = "http"
+	QoSTest         TestType = "qos"
+	BufferbloatTest TestType = "bufferbloat"
 )
 
 // TestResult records the observations from one measurement.
 type TestResult struct {
-	Type          TestType  `json:"type"`
-	Size          TestSize  `json:"size"`
-	Parallel      int       `json:"parallel"`
-	StartTime     time.Time `json:"start_time"`
-	EndTime       time.Time `json:"end_time"`
-	Duration      float64   `json:"duration_seconds"`
-	BytesSent     int64     `json:"bytes_sent"`
-	BytesReceived int64     `json:"bytes_received"`
+	BaselineLatencyMs float64           `json:"baseline_latency_ms,omitempty"`
+	LoadedLatencyMs   float64           `json:"loaded_latency_ms,omitempty"`
+	BufferbloatMs     float64           `json:"bufferbloat_ms,omitempty"`
+	Suitability       map[string]string `json:"suitability,omitempty"`
+	Type              TestType          `json:"type"`
+	Size              TestSize          `json:"size"`
+	Parallel          int               `json:"parallel"`
+	StartTime         time.Time         `json:"start_time"`
+	EndTime           time.Time         `json:"end_time"`
+	Duration          float64           `json:"duration_seconds"`
+	BytesSent         int64             `json:"bytes_sent"`
+	BytesReceived     int64             `json:"bytes_received"`
 
 	MinThroughput    float64 `json:"min_throughput_mbps"`
 	MeanThroughput   float64 `json:"mean_throughput_mbps"`
@@ -138,6 +143,13 @@ type DNSTestParams struct {
 	Parallel   int    `json:"parallel"`
 	RecordType string `json:"record_type"`
 	RecordName string `json:"record_name"`
+}
+
+type BufferbloatTestParams struct {
+	Duration        int `json:"duration"`
+	BaselineProbeHz int `json:"baseline_probe_hz"`
+	LoadBandwidth   int `json:"load_bandwidth"`
+	LoadPacketSize  int `json:"load_packet_size"`
 }
 
 type HTTPTestParams struct {

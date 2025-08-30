@@ -220,3 +220,43 @@ func ExportResultsToFile(summary *TestSummary, filename string) error {
 
 	return os.WriteFile(filename, jsonData, 0644)
 }
+
+type SuitabilityInput struct {
+	LatencyMs      float64
+	JitterMs       float64
+	LossPct        float64
+	ThroughputMbps float64
+}
+
+func ComputeBaselineAndLoaded(baseline []float64, loaded []float64) (baselineMs, loadedMs, bloatMs float64) {
+	if len(baseline) > 0 {
+		_, mean, _, _ := CalculateStatistics(baseline)
+		baselineMs = mean
+	}
+	if len(loaded) > 0 {
+		_, mean, _, _ := CalculateStatistics(loaded)
+		loadedMs = mean
+	}
+	if loadedMs > 0 && baselineMs > 0 {
+		bloatMs = loadedMs - baselineMs
+	}
+	return
+}
+
+func SuitabilityFromMetrics(in SuitabilityInput) map[string]string {
+	result := map[string]string{}
+	ok := func(b bool) string {
+		if b {
+			return "OK"
+		}
+		return "POOR"
+	}
+
+	result["web"] = ok(in.LatencyMs < 200)
+	result["audio"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 2)
+	result["video_conf"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 2)
+	result["4k"] = ok(in.LatencyMs < 200 && in.LossPct < 1 && in.ThroughputMbps >= 25)
+	result["gaming"] = ok(in.LatencyMs < 60 && in.JitterMs < 20 && in.LossPct < 1)
+
+	return result
+}
