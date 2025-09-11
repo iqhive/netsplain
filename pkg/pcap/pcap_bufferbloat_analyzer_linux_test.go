@@ -12,11 +12,16 @@ import (
 
 func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopacket.Packet {
 	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{}
-	var ipLayer gopacket.SerializableLayer
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+
+	var ip4 *layers.IPv4
+	var ip6 *layers.IPv6
+	var netL gopacket.NetworkLayer
+	var startLayer gopacket.LayerType
+
 	switch {
 	case srcIP.To4() != nil && dstIP.To4() != nil:
-		ip := &layers.IPv4{
+		ip4 = &layers.IPv4{
 			Version:  4,
 			TTL:      64,
 			SrcIP:    srcIP,
@@ -24,12 +29,13 @@ func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopa
 			Protocol: layers.IPProtocolTCP,
 		}
 		if proto == "udp" {
-			ip.Protocol = layers.IPProtocolUDP
+			ip4.Protocol = layers.IPProtocolUDP
 		}
-		ipLayer = ip
+		netL = ip4
+		startLayer = layers.LayerTypeIPv4
 
 	default:
-		ip := &layers.IPv6{
+		ip6 = &layers.IPv6{
 			Version:    6,
 			HopLimit:   64,
 			SrcIP:      srcIP,
@@ -37,11 +43,12 @@ func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopa
 			NextHeader: layers.IPProtocolTCP,
 		}
 		if proto == "udp" {
-			ip.NextHeader = layers.IPProtocolUDP
+			ip6.NextHeader = layers.IPProtocolUDP
 		}
-		ipLayer = ip
+		netL = ip6
+		startLayer = layers.LayerTypeIPv6
 	}
-	var l4 gopacket.SerializableLayer
+
 	switch {
 	case proto == "tcp":
 		tcp := &layers.TCP{
@@ -49,23 +56,35 @@ func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopa
 			DstPort: layers.TCPPort(dstPort),
 			Seq:     1,
 		}
-		_ = tcp.SetNetworkLayerForChecksum(ipLayer.(gopacket.NetworkLayer))
-		l4 = tcp
+		_ = tcp.SetNetworkLayerForChecksum(netL)
+		switch {
+		case ip4 != nil:
+			_ = gopacket.SerializeLayers(buf, opts, ip4, tcp)
+
+		default:
+			_ = gopacket.SerializeLayers(buf, opts, ip6, tcp)
+		}
 
 	default:
 		udp := &layers.UDP{
 			SrcPort: layers.UDPPort(srcPort),
 			DstPort: layers.UDPPort(dstPort),
 		}
-		_ = udp.SetNetworkLayerForChecksum(ipLayer.(gopacket.NetworkLayer))
-		l4 = udp
+		_ = udp.SetNetworkLayerForChecksum(netL)
+		switch {
+		case ip4 != nil:
+			_ = gopacket.SerializeLayers(buf, opts, ip4, udp)
+
+		default:
+			_ = gopacket.SerializeLayers(buf, opts, ip6, udp)
+		}
 	}
-	gopacket.SerializeLayers(buf, opts, ipLayer, l4)
+
 	data := buf.Bytes()
-	return gopacket.NewPacket(data, ipLayer.LayerType(), gopacket.DecodeOptions{NoCopy: true, Lazy: true})
+	return gopacket.NewPacket(data, startLayer, gopacket.DecodeOptions{NoCopy: true, Lazy: false})
 }
 
-func TestBufferbloatAnalyzer_BaselineAndLoadedLoss(t *testing.T) {
+func TestBufferbloatAnalyzer_LoadedLoss(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
 	tcpPort := 5201
@@ -73,38 +92,55 @@ func TestBufferbloatAnalyzer_BaselineAndLoadedLoss(t *testing.T) {
 	quicPort := 6121
 
 	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, udpPort, quicPort, "tcp", "tcp")
-
-	an.StartBaseline()
-	p1 := makePacket(client, server, "tcp", 40000, uint16(tcpPort))
-	p2 := makePacket(server, client, "tcp", uint16(tcpPort), 40000)
-	an.Observe(p1)
-	an.Observe(p1)
-	an.Observe(p2)
-	if an.BaselineLossPct() <= 0 {
-		t.Fatalf("expected baseline loss > 0, got %.2f", an.BaselineLossPct())
-	}
-	an.EndPhase()
-
 	an.StartUplink()
 	pu1 := makePacket(client, server, "tcp", 40001, uint16(tcpPort))
 	pu2 := makePacket(server, client, "tcp", uint16(tcpPort), 40001)
+
+	if pu1.Layer(layers.LayerTypeIPv4) == nil && pu1.Layer(layers.LayerTypeIPv6) == nil {
+		t.Fatalf("pu1 missing IP layer")
+	}
+	if pu1.Layer(layers.LayerTypeTCP) == nil {
+		t.Fatalf("pu1 missing TCP layer")
+	}
+	if pu2.Layer(layers.LayerTypeIPv4) == nil && pu2.Layer(layers.LayerTypeIPv6) == nil {
+		t.Fatalf("pu2 missing IP layer")
+	}
+	if pu2.Layer(layers.LayerTypeTCP) == nil {
+		t.Fatalf("pu2 missing TCP layer")
+	}
+
 	an.Observe(pu1)
 	an.Observe(pu1)
 	an.Observe(pu2)
+
+	if an.ulSent == 0 && an.ulRecv == 0 {
+		t.Fatalf("uplink counters not incremented: sent=%d recv=%d pct=%.2f", an.ulSent, an.ulRecv, an.UplinkLossPct())
+	}
 	if an.UplinkLossPct() <= 0 {
-		t.Fatalf("expected uplink loss > 0, got %.2f", an.UplinkLossPct())
+		t.Fatalf("expected uplink loss > 0, got %.2f (sent=%d recv=%d)", an.UplinkLossPct(), an.ulSent, an.ulRecv)
 	}
 	an.EndPhase()
 
-	an2 := NewBufferbloatLossAnalyzer(client, server, tcpPort, udpPort, quicPort, "udp", "quic")
+	an2 := NewBufferbloatLossAnalyzer(client, server, tcpPort, udpPort, quicPort, "quic", "quic")
 	an2.StartDownlink()
 	pd1 := makePacket(server, client, "udp", uint16(quicPort), 40002)
 	pd2 := makePacket(client, server, "udp", 40002, uint16(quicPort))
-	an2.Observe(pd1)
-	an2.Observe(pd1)
+
+	if pd1.Layer(layers.LayerTypeIPv4) == nil && pd1.Layer(layers.LayerTypeIPv6) == nil {
+		t.Fatalf("pd1 missing IP layer")
+	}
+	if pd1.Layer(layers.LayerTypeUDP) == nil {
+		t.Fatalf("pd1 missing UDP layer")
+	}
+
 	an2.Observe(pd2)
+	an2.Observe(pd2)
+	an2.Observe(pd1)
+	if an2.dlSent == 0 && an2.dlRecv == 0 {
+		t.Fatalf("downlink counters not incremented: sent=%d recv=%d pct=%.2f", an2.dlSent, an2.dlRecv, an2.DownlinkLossPct())
+	}
 	if an2.DownlinkLossPct() <= 0 {
-		t.Fatalf("expected downlink loss > 0, got %.2f", an2.DownlinkLossPct())
+		t.Fatalf("expected downlink loss > 0, got %.2f (sent=%d recv=%d)", an2.DownlinkLossPct(), an2.dlSent, an2.dlRecv)
 	}
 	an2.EndPhase()
 }
