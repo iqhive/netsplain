@@ -3,6 +3,7 @@
 package pcap
 
 import (
+	"fmt"
 	"net"
 	"sync"
 
@@ -27,6 +28,12 @@ type BufferbloatLossAnalyzer struct {
 	dlRecv   int64
 	ulSent   int64
 	ulRecv   int64
+
+	baseRT int64
+	dlRT   int64
+	ulRT   int64
+
+	lastSeq map[string]uint32
 }
 
 func NewBufferbloatLossAnalyzer(clientIP, serverIP net.IP, tcpPort, udpPort, quicPort int, protoLoad, protoTest string) *BufferbloatLossAnalyzer {
@@ -38,6 +45,7 @@ func NewBufferbloatLossAnalyzer(clientIP, serverIP net.IP, tcpPort, udpPort, qui
 		quicPort:  quicPort,
 		protoLoad: protoLoad,
 		protoTest: protoTest,
+		lastSeq:   make(map[string]uint32),
 	}
 }
 
@@ -91,12 +99,14 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 
 	var l4proto string
 	var srcPort, dstPort uint16
+	var tcpHdr *layers.TCP
 	switch tl := pkt.Layer(layers.LayerTypeTCP); {
 	case tl != nil:
 		tcp := tl.(*layers.TCP)
 		l4proto = "tcp"
 		srcPort = uint16(tcp.SrcPort)
 		dstPort = uint16(tcp.DstPort)
+		tcpHdr = tcp
 
 	default:
 		switch ul := pkt.Layer(layers.LayerTypeUDP); {
@@ -157,6 +167,69 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 			return
 		}
 		if !(int(dstPort) == a.udpPort || int(srcPort) == a.udpPort) {
+			if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
+				key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
+				if last, ok := a.lastSeq[key]; ok {
+					if tcpHdr.Seq <= last {
+						switch phase {
+						case "baseline":
+							a.baseRT++
+						case "uplink":
+							if isC2S {
+								a.ulRT++
+							}
+							if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
+								key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
+								if last, ok := a.lastSeq[key]; ok {
+									if tcpHdr.Seq <= last {
+										switch phase {
+										case "baseline":
+											a.baseRT++
+										case "uplink":
+											if isC2S {
+												a.ulRT++
+											}
+										case "downlink":
+											if isS2C {
+												a.dlRT++
+											}
+										}
+									}
+								}
+								a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
+							}
+
+							if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
+								key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
+								if last, ok := a.lastSeq[key]; ok {
+									if tcpHdr.Seq <= last {
+										switch phase {
+										case "baseline":
+											a.baseRT++
+										case "uplink":
+											if isC2S {
+												a.ulRT++
+											}
+										case "downlink":
+											if isS2C {
+												a.dlRT++
+											}
+										}
+									}
+								}
+								a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
+							}
+
+						case "downlink":
+							if isS2C {
+								a.dlRT++
+							}
+						}
+					}
+				}
+				a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
+			}
+
 			return
 		}
 	case "quic", "":
@@ -189,11 +262,11 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 	}
 }
 
-func pct(sent, recv int64) float64 {
+func pctWithRT(sent, recv, rt int64) float64 {
 	if sent <= 0 {
 		return 0
 	}
-	lost := sent - recv
+	lost := (sent - recv) + rt
 	if lost < 0 {
 		lost = 0
 	}
@@ -203,15 +276,15 @@ func pct(sent, recv int64) float64 {
 func (a *BufferbloatLossAnalyzer) BaselineLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pct(a.baseSent, a.baseRecv)
+	return pctWithRT(a.baseSent, a.baseRecv, a.baseRT)
 }
 func (a *BufferbloatLossAnalyzer) DownlinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pct(a.dlSent, a.dlRecv)
+	return pctWithRT(a.dlSent, a.dlRecv, a.dlRT)
 }
 func (a *BufferbloatLossAnalyzer) UplinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pct(a.ulSent, a.ulRecv)
+	return pctWithRT(a.ulSent, a.ulRecv, a.ulRT)
 }

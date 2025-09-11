@@ -10,6 +10,72 @@ import (
 	"github.com/google/gopacket/pcapgo"
 )
 
+func TestBufferbloatAnalyzer_TCPRetransmitCountsAsLoss(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+
+	p1 := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+	p1rt := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+	pack := makeTCPAckPacket(server, client, uint16(tcpPort), 40001, 1100)
+
+	an.Observe(p1)
+	an.Observe(p1rt)
+	an.Observe(pack)
+
+	if an.UplinkLossPct() <= 0 {
+		t.Fatalf("expected uplink loss > 0 due to retransmit, got %.2f", an.UplinkLossPct())
+	}
+}
+
+func makeTCPDataPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq uint32, payloadLen int) gopacket.Packet {
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+
+	ip4 := &layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		SrcIP:    srcIP,
+		DstIP:    dstIP,
+		Protocol: layers.IPProtocolTCP,
+	}
+
+	tcp := &layers.TCP{
+		SrcPort: layers.TCPPort(srcPort),
+		DstPort: layers.TCPPort(dstPort),
+		Seq:     seq,
+	}
+	_ = tcp.SetNetworkLayerForChecksum(ip4)
+	payload := gopacket.Payload(make([]byte, payloadLen))
+	_ = gopacket.SerializeLayers(buf, opts, ip4, tcp, payload)
+	return gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv4, gopacket.DecodeOptions{Lazy: false, NoCopy: true})
+}
+
+func makeTCPAckPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, ack uint32) gopacket.Packet {
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+
+	ip4 := &layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		SrcIP:    srcIP,
+		DstIP:    dstIP,
+		Protocol: layers.IPProtocolTCP,
+	}
+	tcp := &layers.TCP{
+		SrcPort: layers.TCPPort(srcPort),
+		DstPort: layers.TCPPort(dstPort),
+		ACK:     true,
+		Ack:     ack,
+	}
+	_ = tcp.SetNetworkLayerForChecksum(ip4)
+	_ = gopacket.SerializeLayers(buf, opts, ip4, tcp)
+	return gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv4, gopacket.DecodeOptions{Lazy: false, NoCopy: true})
+}
+
 func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopacket.Packet {
 	buf := gopacket.NewSerializeBuffer()
 	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
