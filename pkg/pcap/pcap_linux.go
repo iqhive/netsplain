@@ -11,11 +11,16 @@ import (
 	"github.com/google/gopacket/pcap"
 )
 
+type PacketObserver interface {
+	Observe(packet gopacket.Packet)
+}
+
 type LiveCapture struct {
 	*PacketCapture
 	handle       *pcap.Handle
 	packetSource *gopacket.PacketSource
 	stopChan     chan bool
+	observers    []PacketObserver
 }
 
 func NewLiveCapture(config CaptureConfig) (*LiveCapture, error) {
@@ -30,6 +35,10 @@ func NewLiveCapture(config CaptureConfig) (*LiveCapture, error) {
 	}
 
 	return lc, nil
+}
+
+func (lc *LiveCapture) AddObserver(obs PacketObserver) {
+	lc.observers = append(lc.observers, obs)
 }
 
 func (lc *LiveCapture) StartLiveCapture() error {
@@ -91,6 +100,9 @@ func (lc *LiveCapture) captureLoop() {
 		select {
 		case packet := <-lc.packetSource.Packets():
 			if packet != nil {
+				for _, obs := range lc.observers {
+					obs.Observe(packet)
+				}
 				if err := lc.CapturePacket(packet.Data(), packet.Metadata().Timestamp); err != nil {
 					continue
 				}

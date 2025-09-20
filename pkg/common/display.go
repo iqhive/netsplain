@@ -7,13 +7,14 @@ import (
 )
 
 type GroupedResults struct {
-	TCPResults  []TestResult
-	UDPResults  []TestResult
-	QUICResults []TestResult
-	DNSResults  []TestResult
-	HTTPResults []TestResult
-	QoSResults  []TestResult
-	MTUResults  []TestResult
+	TCPResults         []TestResult
+	UDPResults         []TestResult
+	QUICResults        []TestResult
+	DNSResults         []TestResult
+	HTTPResults        []TestResult
+	QoSResults         []TestResult
+	MTUResults         []TestResult
+	BufferbloatResults []TestResult
 }
 
 // GroupResultsByType collects measurements for each test type, preserving their input order within each group.
@@ -36,6 +37,8 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 			grouped.QoSResults = append(grouped.QoSResults, result)
 		case MTUTest:
 			grouped.MTUResults = append(grouped.MTUResults, result)
+		case BufferbloatTest:
+			grouped.BufferbloatResults = append(grouped.BufferbloatResults, result)
 		}
 	}
 
@@ -71,6 +74,11 @@ func PrintGroupedResults(grouped GroupedResults) {
 
 	if len(grouped.QoSResults) > 0 {
 		printQoSGroupedResults(grouped.QoSResults)
+		fmt.Println()
+	}
+
+	if len(grouped.BufferbloatResults) > 0 {
+		printBufferbloatGroupedResults(grouped.BufferbloatResults)
 		fmt.Println()
 	}
 
@@ -129,7 +137,7 @@ func printUDPGroupedResults(results []TestResult) {
 	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
 	fmt.Println("│                                 UDP TEST RESULTS                                  │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┤")
-	fmt.Println("│ Metric                   │  Small (128B)    │  Medium (512B)   │  Large (1470B)   │")
+	fmt.Println("│ Metric                   │  Small (64B)     │  Medium (500B)   │  Large (1400B)   │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
 
 	resultsBySize := make(map[TestSize]TestResult)
@@ -228,6 +236,73 @@ func printQUICGroupedResults(results []TestResult) {
 		getJitterOrDash(resultsBySize[LargeTest].MaxJitter))
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┘")
+}
+
+func printBufferbloatGroupedResults(results []TestResult) {
+	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                              BUFFERBLOAT TEST RESULTS                              │")
+	fmt.Println("├──────────────────────────┬─────────────────────────────────────────────────────────┤")
+	fmt.Println("│ Metric                   │ Value                                                   │")
+	fmt.Println("├──────────────────────────┼─────────────────────────────────────────────────────────┤")
+
+	if len(results) > 0 {
+		result := results[0]
+
+		if result.BaselineLatencyMs > 0 {
+			printSimpleTableRow("Baseline Latency (ms)", fmt.Sprintf("%.2f", result.BaselineLatencyMs))
+		}
+		if result.LoadedLatencyMs > 0 {
+			printSimpleTableRow("Loaded Latency (ms)", fmt.Sprintf("%.2f", result.LoadedLatencyMs))
+		}
+		if result.BufferbloatMs != 0 {
+			printSimpleTableRow("Bufferbloat (ms)", fmt.Sprintf("%.2f", result.BufferbloatMs))
+		}
+
+		if result.BaselineUplinkLatencyMs > 0 {
+			printSimpleTableRow("Baseline Uplink Latency (ms)", fmt.Sprintf("%.2f", result.BaselineUplinkLatencyMs))
+		}
+		if result.LoadedUplinkLatencyMs > 0 {
+			printSimpleTableRow("Loaded Uplink Latency (ms)", fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs))
+			if result.BaselineUplinkLatencyMs > 0 {
+				printSimpleTableRow("Uplink Bufferbloat (ms)", fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs-result.BaselineUplinkLatencyMs))
+			}
+		}
+		if result.BaselineDownlinkLatencyMs > 0 {
+			printSimpleTableRow("Baseline Downlink Latency (ms)", fmt.Sprintf("%.2f", result.BaselineDownlinkLatencyMs))
+		}
+		if result.LoadedDownlinkLatencyMs > 0 {
+			printSimpleTableRow("Loaded Downlink Latency (ms)", fmt.Sprintf("%.2f", result.LoadedDownlinkLatencyMs))
+			if result.BaselineDownlinkLatencyMs > 0 {
+				printSimpleTableRow("Downlink Bufferbloat (ms)", fmt.Sprintf("%.2f", result.LoadedDownlinkLatencyMs-result.BaselineDownlinkLatencyMs))
+			}
+		}
+
+		if result.MeanThroughput > 0 {
+			printSimpleTableRow("Avg Throughput (Mbps)", fmt.Sprintf("%.2f", result.MeanThroughput))
+		}
+		if result.MinThroughput > 0 || result.MaxThroughput > 0 {
+			printSimpleTableRow("Min/Median/Max Throughput (Mbps)", fmt.Sprintf("%.2f / %.2f / %.2f", result.MinThroughput, result.MedianThroughput, result.MaxThroughput))
+		}
+
+		if result.ECNECT0 > 0 || result.ECNECT1 > 0 || result.ECNCE > 0 {
+			printSimpleTableRow("ECN ECT(0)/ECT(1)/CE", fmt.Sprintf("%d / %d / %d", result.ECNECT0, result.ECNECT1, result.ECNCE))
+		}
+		if result.TCPTotalRetransmissions > 0 || result.TCPFastRetransmissions > 0 || result.TCPTimeoutRetransmissions > 0 {
+			printSimpleTableRow("TCP Retransmits (total/fast/timeout)", fmt.Sprintf("%d / %d / %d", result.TCPTotalRetransmissions, result.TCPFastRetransmissions, result.TCPTimeoutRetransmissions))
+		}
+
+		if len(result.Suitability) > 0 {
+			keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
+			for _, k := range keys {
+				if v, ok := result.Suitability[k]; ok {
+					label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
+					printSimpleTableRow(label, v)
+				}
+			}
+		}
+	}
+
+	fmt.Println("└──────────────────────────┴─────────────────────────────────────────────────────────┘")
 }
 
 func printDNSGroupedResults(results []TestResult) {

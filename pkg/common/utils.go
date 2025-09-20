@@ -228,6 +228,7 @@ type SuitabilityInput struct {
 	ThroughputMbps float64
 }
 
+// ComputeBaselineAndLoaded returns mean idle and loaded latency in milliseconds. It computes their difference when both means are positive.
 func ComputeBaselineAndLoaded(baseline []float64, loaded []float64) (baselineMs, loadedMs, bloatMs float64) {
 	if len(baseline) > 0 {
 		_, mean, _, _ := CalculateStatistics(baseline)
@@ -243,6 +244,7 @@ func ComputeBaselineAndLoaded(baseline []float64, loaded []float64) (baselineMs,
 	return
 }
 
+// SuitabilityFromMetrics rates application workloads from the supplied network measurements.
 func SuitabilityFromMetrics(in SuitabilityInput) map[string]string {
 	result := map[string]string{}
 	ok := func(b bool) string {

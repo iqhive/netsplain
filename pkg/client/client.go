@@ -1,4 +1,3 @@
-// Package client runs network measurements against a configured server.
 package client
 
 import (
@@ -315,13 +314,10 @@ func (c *Client) runTCPFastOpenTestSingleAddress(size common.TestSize, payloadSi
 	var dataSize int
 	switch size {
 	case common.SmallTest:
-		dataSize = 1 * 1024
 		dataSize = payloadSize
 	case common.MediumTest:
-		dataSize = 64 * 1024
 		dataSize = payloadSize
 	case common.LargeTest:
-		dataSize = 1024 * 1024
 		dataSize = payloadSize
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", size)
@@ -521,13 +517,10 @@ func (c *Client) runTLSFastOpenTestSingleAddress(size common.TestSize, payloadSi
 	var dataSize int
 	switch size {
 	case common.SmallTest:
-		dataSize = 1 * 1024
 		dataSize = payloadSize
 	case common.MediumTest:
-		dataSize = 64 * 1024
 		dataSize = payloadSize
 	case common.LargeTest:
-		dataSize = 1024 * 1024
 		dataSize = payloadSize
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", size)
@@ -1194,11 +1187,11 @@ func (c *Client) runUDPTestSingleAddress(size common.TestSize, duration int, ban
 	var packetSize int
 	switch size {
 	case common.SmallTest:
-		packetSize = 128
+		packetSize = 64
 	case common.MediumTest:
 		packetSize = 512
 	case common.LargeTest:
-		packetSize = 1470
+		packetSize = 1400
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", size)
 	}
@@ -1431,6 +1424,27 @@ func (c *Client) DiscoverMTU() (int, error) {
 
 // DiscoverMTUWithHint probes the path MTU in bytes, using the supplied hint to guide the search.
 func (c *Client) DiscoverMTUWithHint(mtuHint int) (int, error) {
+	return c.DiscoverMTUWithHintAndProgress(mtuHint, nil)
+}
+
+// DiscoverMTUWithProgress runs path MTU discovery with the default hint and an optional progress callback.
+func (c *Client) DiscoverMTUWithProgress(progressCallback common.ProgressCallback) (int, error) {
+	return c.DiscoverMTUWithHintAndProgress(0, progressCallback)
+}
+
+// DiscoverMTUWithHintAndProgress probes the path MTU in bytes. A nil callback disables progress updates.
+func (c *Client) DiscoverMTUWithHintAndProgress(mtuHint int, progressCallback common.ProgressCallback) (int, error) {
+	startTime := time.Now()
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.MTUTest,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "starting",
+		})
+	}
+
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return 0, err
@@ -1439,7 +1453,18 @@ func (c *Client) DiscoverMTUWithHint(mtuHint int) (int, error) {
 	var maxMTU int
 	var lastErr error
 
-	for _, addr := range addresses {
+	for i, addr := range addresses {
+		if progressCallback != nil {
+			progress := (float64(i) / float64(len(addresses))) * 90.0
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.MTUTest,
+				Progress:    progress,
+				ElapsedTime: elapsed,
+				Status:      "running",
+			})
+		}
+
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
@@ -1462,10 +1487,29 @@ func (c *Client) DiscoverMTUWithHint(mtuHint int) (int, error) {
 	}
 
 	if maxMTU == 0 {
+		if progressCallback != nil {
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.MTUTest,
+				Progress:    100.0,
+				ElapsedTime: elapsed,
+				Status:      "failed",
+			})
+		}
 		if lastErr != nil {
 			return 0, lastErr
 		}
 		return 0, fmt.Errorf("failed to discover MTU on any resolved address")
+	}
+
+	if progressCallback != nil {
+		elapsed := time.Since(startTime).Seconds()
+		progressCallback(common.TestProgress{
+			TestType:    common.MTUTest,
+			Progress:    100.0,
+			ElapsedTime: elapsed,
+			Status:      "completed",
+		})
 	}
 
 	return maxMTU, nil
@@ -1685,14 +1729,57 @@ func isIPv6ConnectionError(err error) bool {
 		strings.Contains(errorMsg, "no suitable IPv6 address found")
 }
 
+// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunMSSClampTest(params common.MSSClampTestParams) (*common.TestResult, error) {
+	return c.RunMSSClampTestWithProgress(params, nil)
+}
+
+// RunMSSClampTestWithProgress runs the TCP MSS probe with optional progress updates.
+func (c *Client) RunMSSClampTestWithProgress(params common.MSSClampTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.MSSClampTest,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "starting",
+		})
+	}
+
 	if c.verbose {
 		fmt.Printf("Starting MSS clamping detection test (Original MSS: %d, Max TTL: %d)\n", params.OriginalMSS, params.MaxTTL)
 	}
 
+	startTime := time.Now()
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.MSSClampTest,
+			Progress:    50.0,
+			ElapsedTime: time.Since(startTime).Seconds(),
+			Status:      "running",
+		})
+	}
+
 	result, err := c.runMSSClampTestImpl(params)
 	if err != nil {
+		if progressCallback != nil {
+			progressCallback(common.TestProgress{
+				TestType:    common.MSSClampTest,
+				Progress:    100.0,
+				ElapsedTime: 0.0,
+				Status:      "failed",
+			})
+		}
 		return nil, fmt.Errorf("MSS clamping detection failed: %w", err)
+	}
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.MSSClampTest,
+			Progress:    100.0,
+			ElapsedTime: result.Duration,
+			Status:      "completed",
+		})
 	}
 
 	if c.verbose {
@@ -1708,7 +1795,13 @@ func (c *Client) RunMSSClampTest(params common.MSSClampTestParams) (*common.Test
 	return result, nil
 }
 
+// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, error) {
+	return c.RunDNSTestWithProgress(params, nil)
+}
+
+// RunDNSTestWithProgress times DNS queries for the requested record. The progress callback is optional.
+func (c *Client) RunDNSTestWithProgress(params common.DNSTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	startTime := time.Now()
 
 	var latencies []float64
@@ -1718,6 +1811,15 @@ func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, er
 	if c.verbose {
 		fmt.Printf("Running DNS test: %d queries (%d serial, %d parallel) for %s %s against %s:%d\n",
 			params.Queries, params.Serial, params.Parallel, params.RecordType, params.RecordName, c.dnsServer, c.serverDNSPort)
+	}
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.DNSTest,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "starting",
+		})
 	}
 
 	for i := 0; i < params.Serial && i < params.Queries; i++ {
@@ -1738,6 +1840,19 @@ func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, er
 			if c.verbose {
 				fmt.Printf("Serial query %d: %.2fms\n", i+1, float64(queryDuration.Nanoseconds())/1000000)
 			}
+		}
+
+		if progressCallback != nil {
+			completedQueries := i + 1
+			progress := (float64(completedQueries) / float64(params.Queries)) * 100.0
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.DNSTest,
+				Progress:    progress,
+				ElapsedTime: elapsed,
+				PacketsSent: int64(completedQueries),
+				Status:      "running",
+			})
 		}
 	}
 
@@ -1775,6 +1890,19 @@ func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, er
 						if c.verbose {
 							fmt.Printf("Parallel query %d: %.2fms\n", queryNum+params.Serial+1, latency)
 						}
+					}
+
+					if progressCallback != nil {
+						completedQueries := params.Serial + queryNum + 1
+						progress := (float64(completedQueries) / float64(params.Queries)) * 100.0
+						elapsed := time.Since(startTime).Seconds()
+						progressCallback(common.TestProgress{
+							TestType:    common.DNSTest,
+							Progress:    progress,
+							ElapsedTime: elapsed,
+							PacketsSent: int64(completedQueries),
+							Status:      "running",
+						})
 					}
 				}(j)
 			}
@@ -1871,6 +1999,16 @@ func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, er
 		result.PacketLoss = float64(params.Queries-successCount) / float64(params.Queries) * 100
 	}
 
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.DNSTest,
+			Progress:    100.0,
+			ElapsedTime: duration,
+			PacketsSent: int64(params.Queries),
+			Status:      "completed",
+		})
+	}
+
 	return result, nil
 }
 
@@ -1916,7 +2054,13 @@ type httpRequestResult struct {
 	Error            error
 }
 
+// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, error) {
+	return c.RunHTTPTestWithProgress(params, nil)
+}
+
+// RunHTTPTestWithProgress times HTTP requests to the configured URL. The progress callback is optional.
+func (c *Client) RunHTTPTestWithProgress(params common.HTTPTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	startTime := time.Now()
 
 	var latencies []float64
@@ -1927,6 +2071,15 @@ func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, 
 	if c.verbose {
 		fmt.Printf("Running HTTP test: %d requests (%d serial, %d parallel) %s %s\n",
 			params.Queries, params.Serial, params.Parallel, params.Method, params.URL)
+	}
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.HTTPTest,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "starting",
+		})
 	}
 
 	var payload []byte
@@ -1959,6 +2112,19 @@ func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, 
 			if c.verbose {
 				fmt.Printf("Serial request %d: %.2fms (status: %d)\n", i+1, result.TotalTime, result.StatusCode)
 			}
+		}
+
+		if progressCallback != nil {
+			completedRequests := i + 1
+			progress := (float64(completedRequests) / float64(params.Queries)) * 100.0
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.HTTPTest,
+				Progress:    progress,
+				ElapsedTime: elapsed,
+				PacketsSent: int64(completedRequests),
+				Status:      "running",
+			})
 		}
 	}
 
@@ -1993,6 +2159,19 @@ func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, 
 						if c.verbose {
 							fmt.Printf("Parallel request %d: %.2fms (status: %d)\n", queryNum+params.Serial+1, result.TotalTime, result.StatusCode)
 						}
+					}
+
+					if progressCallback != nil {
+						completedRequests := params.Serial + queryNum + 1
+						progress := (float64(completedRequests) / float64(params.Queries)) * 100.0
+						elapsed := time.Since(startTime).Seconds()
+						progressCallback(common.TestProgress{
+							TestType:    common.HTTPTest,
+							Progress:    progress,
+							ElapsedTime: elapsed,
+							PacketsSent: int64(completedRequests),
+							Status:      "running",
+						})
 					}
 				}(j)
 			}
@@ -2168,6 +2347,16 @@ func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, 
 		result.PacketLoss = float64(params.Queries-successCount) / float64(params.Queries) * 100
 	}
 
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.HTTPTest,
+			Progress:    100.0,
+			ElapsedTime: duration,
+			PacketsSent: int64(params.Queries),
+			Status:      "completed",
+		})
+	}
+
 	return result, nil
 }
 
@@ -2262,7 +2451,24 @@ func (c *Client) performHTTPRequest(method, url string, payload []byte) *httpReq
 	return result
 }
 
+// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunQoSTest(params common.QoSTestParams) (*common.TestResult, error) {
+	return c.RunQoSTestWithProgress(params, nil)
+}
+
+// RunQoSTestWithProgress measures DSCP handling on the UDP path with optional progress updates.
+func (c *Client) RunQoSTestWithProgress(params common.QoSTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	startTime := time.Now()
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.QoSTest,
+			Progress:    0.0,
+			ElapsedTime: 0.0,
+			Status:      "starting",
+		})
+	}
+
 	addresses, err := c.resolveAddresses(c.serverAddr)
 	if err != nil {
 		return nil, err
@@ -2271,7 +2477,18 @@ func (c *Client) RunQoSTest(params common.QoSTestParams) (*common.TestResult, er
 	var combinedResult *common.TestResult
 	var lastErr error
 
-	for _, addr := range addresses {
+	for i, addr := range addresses {
+		if progressCallback != nil {
+			progress := (float64(i) / float64(len(addresses))) * 90.0
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.QoSTest,
+				Progress:    progress,
+				ElapsedTime: elapsed,
+				Status:      "running",
+			})
+		}
+
 		originalAddr := c.serverAddr
 		c.serverAddr = addr
 
@@ -2304,7 +2521,25 @@ func (c *Client) RunQoSTest(params common.QoSTestParams) (*common.TestResult, er
 	}
 
 	if combinedResult == nil {
+		if progressCallback != nil {
+			elapsed := time.Since(startTime).Seconds()
+			progressCallback(common.TestProgress{
+				TestType:    common.QoSTest,
+				Progress:    100.0,
+				ElapsedTime: elapsed,
+				Status:      "failed",
+			})
+		}
 		return nil, fmt.Errorf("QoS test failed on all addresses: %v", lastErr)
+	}
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.QoSTest,
+			Progress:    100.0,
+			ElapsedTime: combinedResult.Duration,
+			Status:      "completed",
+		})
 	}
 
 	return combinedResult, nil
@@ -2422,7 +2657,7 @@ func (c *Client) runQoSFullMode(params common.QoSTestParams) (*common.TestResult
 }
 
 func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*common.TestResult, error) {
-	packetSize := 1470
+	packetSize := 1400
 	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
 
 	var network string

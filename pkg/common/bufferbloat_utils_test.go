@@ -36,7 +36,7 @@ func TestSuitabilityFromMetrics(t *testing.T) {
 	}
 	m2 := SuitabilityFromMetrics(in2)
 	for k, v := range m2 {
-		if v != "POOR" && k != "4k" { // 4k also POOR here due to throughput
+		if v != "POOR" && k != "4k" {
 			t.Fatalf("expected POOR for %s, got %v", k, v)
 		}
 	}

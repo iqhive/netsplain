@@ -35,18 +35,14 @@ const (
 
 // TestResult records the observations from one measurement.
 type TestResult struct {
-	BaselineLatencyMs float64           `json:"baseline_latency_ms,omitempty"`
-	LoadedLatencyMs   float64           `json:"loaded_latency_ms,omitempty"`
-	BufferbloatMs     float64           `json:"bufferbloat_ms,omitempty"`
-	Suitability       map[string]string `json:"suitability,omitempty"`
-	Type              TestType          `json:"type"`
-	Size              TestSize          `json:"size"`
-	Parallel          int               `json:"parallel"`
-	StartTime         time.Time         `json:"start_time"`
-	EndTime           time.Time         `json:"end_time"`
-	Duration          float64           `json:"duration_seconds"`
-	BytesSent         int64             `json:"bytes_sent"`
-	BytesReceived     int64             `json:"bytes_received"`
+	Type          TestType  `json:"type"`
+	Size          TestSize  `json:"size"`
+	Parallel      int       `json:"parallel"`
+	StartTime     time.Time `json:"start_time"`
+	EndTime       time.Time `json:"end_time"`
+	Duration      float64   `json:"duration_seconds"`
+	BytesSent     int64     `json:"bytes_sent"`
+	BytesReceived int64     `json:"bytes_received"`
 
 	MinThroughput    float64 `json:"min_throughput_mbps"`
 	MeanThroughput   float64 `json:"mean_throughput_mbps"`
@@ -104,6 +100,20 @@ type TestResult struct {
 	MSSClampResults  []MSSClampHopResult `json:"mss_clamp_results,omitempty"`
 
 	IntervalMetrics []IntervalMetric `json:"interval_metrics,omitempty"`
+
+	BaselineLatencyMs float64           `json:"baseline_latency_ms,omitempty"`
+	LoadedLatencyMs   float64           `json:"loaded_latency_ms,omitempty"`
+	BufferbloatMs     float64           `json:"bufferbloat_ms,omitempty"`
+	Suitability       map[string]string `json:"suitability,omitempty"`
+
+	BaselineUplinkLatencyMs   float64 `json:"baseline_uplink_latency_ms,omitempty"`
+	BaselineDownlinkLatencyMs float64 `json:"baseline_downlink_latency_ms,omitempty"`
+	LoadedUplinkLatencyMs     float64 `json:"loaded_uplink_latency_ms,omitempty"`
+	LoadedDownlinkLatencyMs   float64 `json:"loaded_downlink_latency_ms,omitempty"`
+
+	ECNECT0 uint64 `json:"ecn_ect0_packets,omitempty"`
+	ECNECT1 uint64 `json:"ecn_ect1_packets,omitempty"`
+	ECNCE   uint64 `json:"ecn_ce_packets,omitempty"`
 }
 
 type IntervalMetric struct {
@@ -145,13 +155,6 @@ type DNSTestParams struct {
 	RecordName string `json:"record_name"`
 }
 
-type BufferbloatTestParams struct {
-	Duration        int `json:"duration"`
-	BaselineProbeHz int `json:"baseline_probe_hz"`
-	LoadBandwidth   int `json:"load_bandwidth"`
-	LoadPacketSize  int `json:"load_packet_size"`
-}
-
 type HTTPTestParams struct {
 	Method      string `json:"method"`
 	URL         string `json:"url"`
@@ -160,6 +163,15 @@ type HTTPTestParams struct {
 	Queries     int    `json:"queries"`
 	Serial      int    `json:"serial"`
 	Parallel    int    `json:"parallel"`
+}
+type BufferbloatTestParams struct {
+	Duration        int    `json:"duration"`
+	BaselineProbeHz int    `json:"baseline_probe_hz"`
+	LoadBandwidth   int    `json:"load_bandwidth"`
+	LoadPacketSize  int    `json:"load_packet_size"`
+	Proto           string `json:"proto"`
+	EnablePCAP      bool   `json:"enable_pcap"`
+	Downlink        bool   `json:"downlink"`
 }
 
 type QoSTestParams struct {

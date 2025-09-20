@@ -154,7 +154,7 @@ func TestRateLimiter(t *testing.T) {
 }
 
 func TestAuditLogger(t *testing.T) {
-	tmpFile := "/tmp/test_audit.log"
+	tmpFile := os.TempDir() + "/test_audit.log"
 	defer os.Remove(tmpFile)
 
 	logger, err := NewAuditLogger(tmpFile)

@@ -229,6 +229,9 @@ func runClient(cfg *config.Config) {
 	if cfg.HTTPTest() {
 		enabledTests = append(enabledTests, common.HTTPTest)
 	}
+	if cfg.BufferbloatTest() {
+		enabledTests = append(enabledTests, common.BufferbloatTest)
+	}
 	if cfg.DNSTest() {
 		enabledTests = append(enabledTests, common.DNSTest)
 	}
@@ -236,13 +239,14 @@ func runClient(cfg *config.Config) {
 		enabledTests = append(enabledTests, common.QoSTest)
 	}
 	if len(enabledTests) == 0 {
+		enabledTests = append(enabledTests, common.MTUTest)
+		enabledTests = append(enabledTests, common.QoSTest)
+		enabledTests = append(enabledTests, common.DNSTest)
 		enabledTests = append(enabledTests, common.TCPFastOpenTest)
 		enabledTests = append(enabledTests, common.TLSFastOpenTest)
-		enabledTests = append(enabledTests, common.MTUTest)
 		enabledTests = append(enabledTests, common.UDPTest)
 		enabledTests = append(enabledTests, common.QUICTest)
-		enabledTests = append(enabledTests, common.DNSTest)
-		enabledTests = append(enabledTests, common.QoSTest)
+		enabledTests = append(enabledTests, common.HTTPTest)
 	}
 
 	switch {
@@ -351,17 +355,25 @@ func runClient(cfg *config.Config) {
 			if cfg.SmallPayloadSize() == 0 {
 				switch {
 				case mtuHint > 1500:
-					cfg.Set("small_payload_size", 1460)
+					if err := cfg.Set("small_payload_size", 1460); err != nil {
+						log.Printf("Failed to set small_payload_size: %v", err)
+					}
 
 				default:
-					cfg.Set("small_payload_size", mtuHint-40)
+					if err := cfg.Set("small_payload_size", mtuHint-40); err != nil {
+						log.Printf("Failed to set small_payload_size: %v", err)
+					}
 				}
 			}
 			if cfg.MediumPayloadSize() == 0 {
-				cfg.Set("medium_payload_size", (64*1024)/(mtuHint-40)*(mtuHint-40))
+				if err := cfg.Set("medium_payload_size", (64*1024)/(mtuHint-40)*(mtuHint-40)); err != nil {
+					log.Printf("Failed to set medium_payload_size: %v", err)
+				}
 			}
 			if cfg.LargePayloadSize() == 0 {
-				cfg.Set("large_payload_size", (1024*1024)/(mtuHint-40)*(mtuHint-40))
+				if err := cfg.Set("large_payload_size", (1024*1024)/(mtuHint-40)*(mtuHint-40)); err != nil {
+					log.Printf("Failed to set large_payload_size: %v", err)
+				}
 			}
 
 			if testEnabled(enabledTests, common.TCPTest) {
@@ -674,6 +686,28 @@ func runClient(cfg *config.Config) {
 					log.Printf("QoS test failed for %s: %v", a.label, err)
 
 				default:
+					if testEnabled(enabledTests, common.BufferbloatTest) {
+						fmt.Println("\nRunning Bufferbloat test...")
+						result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
+							Duration:        cfg.BBDuration(),
+							BaselineProbeHz: cfg.BBProbeHz(),
+							LoadBandwidth:   cfg.BBLoadBandwidth(),
+							LoadPacketSize:  cfg.BBLoadPacketSize(),
+							Proto:           cfg.BBProto(),
+							EnablePCAP:      cfg.BBPCAP(),
+							Downlink:        cfg.BBDownlink(),
+						}, common.PrintProgress)
+						common.ClearProgress()
+						switch {
+						case err != nil:
+							log.Printf("Bufferbloat test failed for %s: %v", a.label, err)
+
+						default:
+							summary.Results = append(summary.Results, *result)
+							fmt.Printf("✓ Bufferbloat test completed\n")
+						}
+					}
+
 					summary.Results = append(summary.Results, *result)
 					fmt.Printf("✓ QoS test completed\n")
 				}

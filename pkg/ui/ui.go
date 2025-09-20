@@ -295,11 +295,11 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor--
 		}
 	case "down", "j":
-		if m.cursor < 5 {
+		if m.cursor < 6 {
 			m.cursor++
 		}
 	case " ":
-		if m.cursor < 5 {
+		if m.cursor < 6 {
 			_, ok := m.selected[m.cursor]
 			switch {
 			case ok:
@@ -316,7 +316,7 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.running = true
 			return m, m.runTests()
 
-		case m.cursor == 5:
+		case m.cursor == 6:
 			m.message = "Please select at least one test"
 		}
 	}
@@ -415,6 +415,21 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		}
 
 		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSPort(), m.cfg.DNSServer(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), false, true, m.cfg)
+		if _, ok := m.selected[5]; ok {
+			result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
+				Duration:        m.cfg.BBDuration(),
+				BaselineProbeHz: m.cfg.BBProbeHz(),
+				LoadBandwidth:   m.cfg.BBLoadBandwidth(),
+				LoadPacketSize:  m.cfg.BBLoadPacketSize(),
+				Proto:           m.cfg.BBProto(),
+				EnablePCAP:      m.cfg.BBPCAP(),
+				Downlink:        m.cfg.BBDownlink(),
+			})
+			if err == nil {
+				results = append(results, *result)
+			}
+			completedTests++
+		}
 
 		if _, ok := m.selected[0]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
@@ -529,6 +544,27 @@ func (m model) runRemoteTests() tea.Msg {
 		if err == nil && result != nil {
 			results = append(results, *result)
 		}
+		if _, ok := m.selected[5]; ok {
+			result, err := m.callRemoteAPI("/api/test/bufferbloat", map[string]interface{}{
+				"server_addr":      m.serverAddr,
+				"server_udp_port":  m.cfg.UDPPort(),
+				"server_quic_port": m.cfg.QUICPort(),
+				"duration":         m.cfg.BBDuration(),
+				"probe_hz":         m.cfg.BBProbeHz(),
+				"bandwidth":        m.cfg.BBLoadBandwidth(),
+				"packet_size":      m.cfg.BBLoadPacketSize(),
+				"proto":            m.cfg.BBProto(),
+				"enable_pcap":      m.cfg.BBPCAP(),
+				"downlink":         m.cfg.BBDownlink(),
+				"verbose":          m.cfg.Verbose(),
+				"use_tls":          m.cfg.UseTLS(),
+				"use_ipv6":         m.cfg.UseIPv6(),
+			})
+			if err == nil && result != nil {
+				results = append(results, *result)
+			}
+		}
+
 	}
 
 	if _, ok := m.selected[2]; ok {
@@ -780,6 +816,7 @@ func (m model) viewTestSelection() string {
 		"QUIC Test",
 		"MTU Discovery",
 		"DNS Test",
+		"Bufferbloat Test",
 		"Run Selected Tests",
 	}
 

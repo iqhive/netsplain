@@ -36,10 +36,10 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **CLI Usage**: `--tcp_fastopen --tls_fastopen --mtu_hint 1450`
 
 #### UDP Performance Testing (Status: complete)
-- **Packet Sizes**: Small (128B), Medium (512B), Large (1470B) packets
+- **Packet Sizes**: Small (64B), Medium (512B), Large (1400B) packets
 - **Metrics**: Throughput, packet loss, corruption statistics, delay analysis
 - **Rate Control**: Configurable target bandwidth and packet transmission rates
-- **CLI Usage**: `--udp --udp_bandwidth 1000 --udp_packet 1470`
+- **CLI Usage**: `--udp --udp_bandwidth 1000 --udp_packet 1400`
 
 #### QUIC Protocol Testing (Status: complete)
 - **Modern Protocol**: HTTP/3 underlying transport with TLS 1.3 encryption
@@ -54,6 +54,16 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Fast Open Integration**: Specialized MTU testing for TCP Fast Open connections
 - **Interface Detection**: Automatically detects interface MTU as upper bound
 - **CLI Usage**: `--mtu_discovery --mtu_hint 1450`
+
+#### Bufferbloat Testing (Status: complete)
+- Measures baseline latency vs. latency under load to compute bufferbloat
+- Metrics: baseline/loaded latency, bufferbloat delta, jitter (min/mean/median/max, p95/p99), mean throughput, packet loss
+- Suitability summary: Web, Audio calls, Video conferencing, 4K streaming, and Gaming
+- CLI Usage:
+  - Enable: `--bufferbloat`
+  - Options: `--bb_duration 15 --bb_probe_hz 5 --bb_bandwidth 100 --bb_packet 1200`
+- Example:
+  - `netsplain --client 192.168.1.10 --bufferbloat --bb_bandwidth 100 --bb_duration 15`
 
 #### QoS/DSCP Validation Testing (Status: complete)
 - **Four Test Modes**: Disabled (default), default sampling, specific DSCP, full validation
@@ -137,7 +147,7 @@ netsplain --client 192.168.1.10:5201
 netsplain --client 192.168.1.10 --tcp --tcp_fastopen --tls_fastopen --udp --quic --mtu_discovery --qos --qos_mode full --parallel 4 --duration 30
 
 # UDP performance test
-netsplain --client 192.168.1.10 --udp --udp_bandwidth 1000 --udp_packet 1470 --duration 10
+netsplain --client 192.168.1.10 --udp --udp_bandwidth 1000 --udp_packet 1400 --duration 10
 
 # QoS/DSCP validation tests
 netsplain --client 192.168.1.10 --qos --qos_mode full --qos_bandwidth 100 --duration 15
@@ -171,6 +181,12 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 - `--tcp` - Run TCP tests (default: true)
 - `--tcp_fastopen` - Run TCP Fast Open tests (default: false)
 - `--tls_fastopen` - Run TLS with TCP Fast Open tests (default: false)
+- `--bufferbloat` - Run Bufferbloat test (default: false)
+- `--bb_duration` - Bufferbloat test duration in seconds (default: 10)
+- `--bb_probe_hz` - Baseline/loaded probe rate in Hz (default: 5)
+- `--bb_bandwidth` - Load bandwidth for UDP traffic in Mbps (default: 100)
+- `--bb_packet` - Load packet size in bytes (default: 1200)
+
 - `--udp` - Run UDP tests (default: false)
 - `--quic` - Run QUIC tests (default: false)
 - `--mtu_discovery` - Run MTU discovery (default: false)
@@ -181,7 +197,7 @@ netsplain --client 192.168.1.10 --use_ipv6 false --tcp --verbose
 
 #### Protocol-Specific Options
 - `--tcp_buffer` - TCP buffer size in KB (default: 128)
-- `--udp_packet` - UDP packet size in bytes (default: 1470)
+- `--udp_packet` - UDP packet size in bytes (default: 1400)
 - `--udp_bandwidth` - UDP target bandwidth in Mbps (default: 1000)
 
 #### QoS/DSCP Options

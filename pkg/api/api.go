@@ -50,29 +50,29 @@ func (a *API) StopServer() error {
 
 func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
-	return a.client.RunTCPTest(common.TCPTestParams{
+	return a.client.RunTCPTestWithProgress(common.TCPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
 		Parallel:    parallel,
 		Duration:    duration,
 		BufferSize:  bufferSize,
-	})
+	}, nil)
 }
 
 func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
-	return a.client.RunUDPTest(common.UDPTestParams{
+	return a.client.RunUDPTestWithProgress(common.UDPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
 		Duration:    duration,
 		Bandwidth:   bandwidth,
-	})
+	}, nil)
 }
 
 // DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
 func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
 	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
-	return a.client.DiscoverMTU()
+	return a.client.DiscoverMTUWithProgress(nil)
 }
 
 // RunTCPFastOpenMTUTest runs TCP Fast Open measurements with a range of MTU sizes.
@@ -92,19 +92,19 @@ func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serv
 // RunDNSTest queries the specified DNS server for the requested record and measures lookup times.
 func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, queries int, serial int, parallel int, recordType string, recordName string, verbose bool) (*common.TestResult, error) {
 	a.client = client.NewClient("", 0, 0, 0, dnsPort, dnsServer, verbose, false, false, false, true, nil)
-	return a.client.RunDNSTest(common.DNSTestParams{
+	return a.client.RunDNSTestWithProgress(common.DNSTestParams{
 		Queries:    queries,
 		Serial:     serial,
 		Parallel:   parallel,
 		RecordType: recordType,
 		RecordName: recordName,
-	})
+	}, nil)
 }
 
 // RunHTTPTest sends the requested HTTP method to the supplied URL and measures the responses.
 func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payload string, payloadFile string, queries int, serial int, parallel int, verbose bool) (*common.TestResult, error) {
 	a.client = client.NewClient("", 0, 0, 0, 53, "8.8.8.8", verbose, false, false, false, true, nil)
-	return a.client.RunHTTPTest(common.HTTPTestParams{
+	return a.client.RunHTTPTestWithProgress(common.HTTPTestParams{
 		Method:      method,
 		URL:         url,
 		Payload:     payload,
@@ -112,20 +112,33 @@ func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payloa
 		Queries:     queries,
 		Serial:      serial,
 		Parallel:    parallel,
-	})
+	}, nil)
 }
 
 // RunQoSTest sends marked traffic to the UDP listener to measure how the path treats DSCP.
 func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
-	return a.client.RunQoSTest(common.QoSTestParams{
+	return a.client.RunQoSTestWithProgress(common.QoSTestParams{
 		Mode:      mode,
 		DSCP:      dscp,
 		Duration:  duration,
 		Bandwidth: bandwidth,
-	})
+	}, nil)
 }
 
+// RunBufferbloatTest measures the change in probe latency when traffic loads the path.
+func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverUDPPort int, serverQUICPort int, duration int, probeHz int, bandwidth int, packetSize int, proto string, enablePCAP bool, downlink bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, 0, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+	return a.client.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
+		Duration:        duration,
+		BaselineProbeHz: probeHz,
+		LoadBandwidth:   bandwidth,
+		LoadPacketSize:  packetSize,
+		Proto:           proto,
+		EnablePCAP:      enablePCAP,
+		Downlink:        downlink,
+	}, nil)
+}
 func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
 	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 
@@ -207,44 +220,33 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 
 	if runUDP {
 		result, err := a.client.RunUDPTest(common.UDPTestParams{
-			Size:      common.SmallTest,
-			Duration:  duration,
-			Bandwidth: udpBandwidth,
+			Size:        common.SmallTest,
+			PayloadSize: 1400,
+			Duration:    duration,
+			Bandwidth:   udpBandwidth,
 		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
 		result, err = a.client.RunUDPTest(common.UDPTestParams{
-			Size:      common.MediumTest,
-			Duration:  duration,
-			Bandwidth: udpBandwidth,
+			Size:        common.MediumTest,
+			PayloadSize: 1400,
+			Duration:    duration,
+			Bandwidth:   udpBandwidth,
 		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
 		}
 
 		result, err = a.client.RunUDPTest(common.UDPTestParams{
-			Size:      common.LargeTest,
-			Duration:  duration,
-			Bandwidth: udpBandwidth,
+			Size:        common.LargeTest,
+			PayloadSize: 1400,
+			Duration:    duration,
+			Bandwidth:   udpBandwidth,
 		})
 		if err == nil && result != nil {
 			summary.Results = append(summary.Results, *result)
-		}
-	}
-
-	if runMTU {
-		mtu, err := a.client.DiscoverMTUWithHint(mtuHint)
-		if err == nil {
-			result := common.TestResult{
-				Type:      common.MTUTest,
-				MTU:       mtu,
-				MTUHint:   mtuHint,
-				StartTime: time.Now(),
-				EndTime:   time.Now(),
-			}
-			summary.Results = append(summary.Results, result)
 		}
 	}
 
@@ -819,6 +821,56 @@ func (a *API) HTTPHandler() http.Handler {
 
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			mux.HandleFunc("/api/test/bufferbloat", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				var params struct {
+					ServerAddr     string `json:"server_addr"`
+					ServerUDPPort  int    `json:"server_udp_port"`
+					ServerQUICPort int    `json:"server_quic_port"`
+					Duration       int    `json:"duration"`
+					ProbeHz        int    `json:"probe_hz"`
+					Bandwidth      int    `json:"bandwidth"`
+					PacketSize     int    `json:"packet_size"`
+					Proto          string `json:"proto"`
+					EnablePCAP     bool   `json:"enable_pcap"`
+					Downlink       bool   `json:"downlink"`
+					Verbose        bool   `json:"verbose"`
+					UseTLS         bool   `json:"use_tls"`
+					UseIPv6        bool   `json:"use_ipv6"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				result, err := a.RunBufferbloatTest(
+					r.Context(),
+					params.ServerAddr,
+					params.ServerUDPPort,
+					params.ServerQUICPort,
+					params.Duration,
+					params.ProbeHz,
+					params.Bandwidth,
+					params.PacketSize,
+					params.Proto,
+					params.EnablePCAP,
+					params.Downlink,
+					params.Verbose,
+					params.UseTLS,
+					params.UseIPv6,
+				)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				if err := json.NewEncoder(w).Encode(result); err != nil {
+					log.Printf("Error encoding response: %v", err)
+				}
+			})
+
 			return
 		}
 
@@ -1132,7 +1184,7 @@ func (a *API) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"duration":          10,
 		"parallel":          1,
 		"tcp_buffer":        128,
-		"udp_packet":        1470,
+		"udp_packet":        1400,
 		"udp_bandwidth":     1000,
 		"use_tls":           false,
 		"tls_cert":          "",

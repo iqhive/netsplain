@@ -1,3 +1,4 @@
+// Package client runs network measurements against a configured server.
 package client
 
 import (
@@ -8,6 +9,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,10 +17,12 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// RunBufferbloatTest compares latency at baseline and under load.
 func (c *Client) RunBufferbloatTest(params common.BufferbloatTestParams) (*common.TestResult, error) {
 	return c.RunBufferbloatTestWithProgress(params, nil)
 }
 
+// RunBufferbloatTestWithProgress compares baseline and loaded latency with optional progress updates.
 func (c *Client) RunBufferbloatTestWithProgress(params common.BufferbloatTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	if params.Duration <= 0 {
 		params.Duration = 10
@@ -74,13 +78,13 @@ func (c *Client) runBufferbloatSingleAddress(params common.BufferbloatTestParams
 	var serverAddr string
 	switch {
 	case len(c.serverAddr) > 2 && c.serverAddr[0] == '[' && c.serverAddr[len(c.serverAddr)-1] == ']':
-		serverAddr = fmt.Sprintf("%s:%d", c.serverAddr, c.serverQUICPort)
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
 
 	case c.useIPv6 && c.serverAddr != "localhost" && c.serverAddr != "127.0.0.1":
 		serverAddr = fmt.Sprintf("[%s]:%d", c.serverAddr, c.serverQUICPort)
 
 	default:
-		serverAddr = fmt.Sprintf("%s:%d", c.serverAddr, c.serverQUICPort)
+		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
 	}
 
 	tlsConf := &tls.Config{
@@ -202,7 +206,7 @@ loadPhase:
 		switch {
 		case len(c.serverAddr) > 2 && c.serverAddr[0] == '[' && c.serverAddr[len(c.serverAddr)-1] == ']':
 			udpNetwork = "udp6"
-			udpAddrStr = fmt.Sprintf("%s:%d", c.serverAddr, c.serverUDPPort)
+			udpAddrStr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
 
 		case c.useIPv6 && c.serverAddr != "localhost" && c.serverAddr != "127.0.0.1":
 			udpNetwork = "udp6"
@@ -210,7 +214,7 @@ loadPhase:
 
 		default:
 			udpNetwork = "udp"
-			udpAddrStr = fmt.Sprintf("%s:%d", c.serverAddr, c.serverUDPPort)
+			udpAddrStr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
 		}
 		raddr, err := net.ResolveUDPAddr(udpNetwork, udpAddrStr)
 		if err == nil {
@@ -302,6 +306,9 @@ loadPhase:
 			result.BaselineLatencyMs = baselineMs
 			result.LoadedLatencyMs = loadedMs
 			result.BufferbloatMs = bloatMs
+
+			result.BaselineUplinkLatencyMs = baselineMs
+			result.LoadedUplinkLatencyMs = loadedMs
 
 			if len(loadedLat) >= 2 {
 				result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(loadedLat)

@@ -37,9 +37,17 @@ type Config struct {
 	FastOpenUserSpace func() bool `cfggo:"fastopen_userspace" default:"false" help:"Use userspace TCP Fast Open implementation when available"`
 	TCPMSSClampDetect func() bool `cfggo:"tcp_mss_clamp_detect" default:"false" help:"Detect TCP MSS clamping by walking TTL hops"`
 
-	UDPTest       func() bool `cfggo:"udp" default:"false" help:"Run UDP tests"`
-	UDPPacketSize func() int  `cfggo:"udp_packet" default:"1470" help:"UDP packet size in bytes"`
-	UDPBandwidth  func() int  `cfggo:"udp_bandwidth" default:"1000" help:"UDP target bandwidth in Mbps"`
+	UDPTest          func() bool   `cfggo:"udp" default:"false" help:"Run UDP tests"`
+	UDPPacketSize    func() int    `cfggo:"udp_packet" default:"1400" help:"UDP packet size in bytes"`
+	UDPBandwidth     func() int    `cfggo:"udp_bandwidth" default:"1000" help:"UDP target bandwidth in Mbps"`
+	BufferbloatTest  func() bool   `cfggo:"bufferbloat" default:"false" help:"Run Bufferbloat test"`
+	BBDuration       func() int    `cfggo:"bb_duration" default:"10" help:"Bufferbloat test duration in seconds"`
+	BBProbeHz        func() int    `cfggo:"bb_probe_hz" default:"5" help:"Baseline/loaded probe rate in Hz"`
+	BBLoadBandwidth  func() int    `cfggo:"bb_bandwidth" default:"100" help:"Bufferbloat load bandwidth in Mbps (UDP)"`
+	BBLoadPacketSize func() int    `cfggo:"bb_packet" default:"1200" help:"Bufferbloat load packet size in bytes"`
+	BBProto          func() string `cfggo:"bb_proto" default:"udp" help:"Bufferbloat protocol: udp|tcp"`
+	BBDownlink       func() bool   `cfggo:"bb_downlink" default:"false" help:"Run downlink phase as well"`
+	BBPCAP           func() bool   `cfggo:"bb_pcap" default:"true" help:"Enable PCAP ECN/TCP stats when available"`
 
 	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
 
