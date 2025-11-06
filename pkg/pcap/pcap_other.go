@@ -12,6 +12,9 @@ type LiveCapture struct {
 	*PacketCapture
 }
 
+// AddObserver accepts an observer on platforms where live packet capture is unavailable.
+func (lc *LiveCapture) AddObserver(_ any) {}
+
 // NewLiveCapture initialises the capture buffer on platforms without a live capture backend.
 func NewLiveCapture(config CaptureConfig) (*LiveCapture, error) {
 	pc, err := NewPacketCapture(config)

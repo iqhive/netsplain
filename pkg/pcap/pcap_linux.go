@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcap"
@@ -52,14 +53,34 @@ func (lc *LiveCapture) StartLiveCapture() error {
 	}
 
 	var handle *pcap.Handle
-	for _, device := range devices {
-		// Probe individual interfaces for the live link-layer type.
-		if device.Name == "lo" || device.Name == "any" {
-			continue
+	needsLoopback := false
+	if lc.config.Filter != "" {
+		if strings.Contains(lc.config.Filter, "127.0.0.1") || strings.Contains(lc.config.Filter, "::1") || strings.Contains(strings.ToLower(lc.config.Filter), "localhost") {
+			needsLoopback = true
 		}
-		handle, err = pcap.OpenLive(device.Name, 1600, true, pcap.BlockForever)
-		if err == nil {
-			break
+	}
+
+	switch {
+	case needsLoopback:
+		for _, device := range devices {
+			if device.Name == "lo" {
+				handle, err = pcap.OpenLive(device.Name, 1600, true, 100*time.Millisecond)
+				if err == nil {
+					break
+				}
+			}
+		}
+
+	default:
+		for _, device := range devices {
+			// Probe individual interfaces for the live link-layer type.
+			if device.Name == "lo" || device.Name == "any" {
+				continue
+			}
+			handle, err = pcap.OpenLive(device.Name, 1600, true, 100*time.Millisecond)
+			if err == nil {
+				break
+			}
 		}
 	}
 

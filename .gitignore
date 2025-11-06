@@ -1,2 +1,5 @@
+# Ignore pcap capture files
+*.pcap
+
 cmd/netsplain/netsplain
 netsplain

@@ -50,13 +50,13 @@ type AuthManager struct {
 
 type AuditEvent struct {
 	Timestamp  time.Time `json:"timestamp"`
-	ClientIP   string    `json:"client_ip"`
-	APIKey     string    `json:"api_key_prefix"`
+	ClientIP   string    `json:"client-ip"`
+	APIKey     string    `json:"api-key-prefix"`
 	Role       string    `json:"role"`
 	Method     string    `json:"method"`
 	Path       string    `json:"path"`
-	StatusCode int       `json:"status_code"`
-	UserAgent  string    `json:"user_agent"`
+	StatusCode int       `json:"status-code"`
+	UserAgent  string    `json:"user-agent"`
 	Duration   string    `json:"duration"`
 	Error      string    `json:"error,omitempty"`
 }

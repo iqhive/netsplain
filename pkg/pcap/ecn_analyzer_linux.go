@@ -1,6 +1,5 @@
 //go:build linux
 
-// Package pcap manages packet capture and packet observations.
 package pcap
 
 import (
