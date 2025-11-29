@@ -31,7 +31,7 @@ func TestGenerateTLSConfig(t *testing.T) {
 }
 
 func TestQUICWithTLS(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}

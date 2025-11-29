@@ -1,8 +1,6 @@
 package common
 
-import (
-	"time"
-)
+import "time"
 
 // TestType identifies a measurement protocol or operation.
 type TestType string
@@ -38,35 +36,35 @@ type TestResult struct {
 	Type          TestType  `json:"type"`
 	Size          TestSize  `json:"size"`
 	Parallel      int       `json:"parallel"`
-	StartTime     time.Time `json:"start_time"`
-	EndTime       time.Time `json:"end_time"`
-	Duration      float64   `json:"duration_seconds"`
-	BytesSent     int64     `json:"bytes_sent"`
-	BytesReceived int64     `json:"bytes_received"`
+	StartTime     time.Time `json:"start-time"`
+	EndTime       time.Time `json:"end-time"`
+	Duration      float64   `json:"duration-seconds"`
+	BytesSent     int64     `json:"bytes-sent"`
+	BytesReceived int64     `json:"bytes-received"`
 
-	MinThroughput    float64 `json:"min_throughput_mbps"`
-	MeanThroughput   float64 `json:"mean_throughput_mbps"`
-	MedianThroughput float64 `json:"median_throughput_mbps"`
-	MaxThroughput    float64 `json:"max_throughput_mbps"`
+	MinThroughput    float64 `json:"min-throughput-mbps"`
+	MeanThroughput   float64 `json:"mean-throughput-mbps"`
+	MedianThroughput float64 `json:"median-throughput-mbps"`
+	MaxThroughput    float64 `json:"max-throughput-mbps"`
 
-	MinLatency    float64 `json:"min_latency_ms,omitempty"`
-	MeanLatency   float64 `json:"mean_latency_ms,omitempty"`
-	MedianLatency float64 `json:"median_latency_ms,omitempty"`
-	MaxLatency    float64 `json:"max_latency_ms,omitempty"`
+	MinLatency    float64 `json:"min-latency-ms,omitempty"`
+	MeanLatency   float64 `json:"mean-latency-ms,omitempty"`
+	MedianLatency float64 `json:"median-latency-ms,omitempty"`
+	MaxLatency    float64 `json:"max-latency-ms,omitempty"`
 
-	MinJitter    float64 `json:"min_jitter_ms,omitempty"`
-	MeanJitter   float64 `json:"mean_jitter_ms,omitempty"`
-	MedianJitter float64 `json:"median_jitter_ms,omitempty"`
-	MaxJitter    float64 `json:"max_jitter_ms,omitempty"`
-	JitterP95    float64 `json:"jitter_p95_ms,omitempty"`
-	JitterP99    float64 `json:"jitter_p99_ms,omitempty"`
+	MinJitter    float64 `json:"min-jitter-ms,omitempty"`
+	MeanJitter   float64 `json:"mean-jitter-ms,omitempty"`
+	MedianJitter float64 `json:"median-jitter-ms,omitempty"`
+	MaxJitter    float64 `json:"max-jitter-ms,omitempty"`
+	JitterP95    float64 `json:"jitter-p95-ms,omitempty"`
+	JitterP99    float64 `json:"jitter-p99-ms,omitempty"`
 
-	TimeToFirstByte float64 `json:"time_to_first_byte_ms,omitempty"`
+	TimeToFirstByte float64 `json:"time-to-first-byte-ms,omitempty"`
 
-	PacketsSent     int64   `json:"packets_sent,omitempty"`
-	PacketsReceived int64   `json:"packets_received,omitempty"`
-	PacketLoss      float64 `json:"packet_loss_percent,omitempty"`
-	Corrupted       int64   `json:"corrupted_packets,omitempty"`
+	PacketsSent     int64   `json:"packets-sent,omitempty"`
+	PacketsReceived int64   `json:"packets-received,omitempty"`
+	PacketLoss      float64 `json:"packet-loss-percent,omitempty"`
+	Corrupted       int64   `json:"corrupted-packets,omitempty"`
 
 	MTU int `json:"mtu,omitempty"`
 
@@ -81,10 +79,11 @@ type TestResult struct {
 	FastOpenDataSent   int64 `json:"fast_open_data_sent,omitempty"`
 	MTUHint            int   `json:"mtu_hint,omitempty"`
 
-	DSCPSent     int                    `json:"dscp_sent,omitempty"`
-	DSCPReceived int                    `json:"dscp_received,omitempty"`
-	DSCPRemarked bool                   `json:"dscp_remarked,omitempty"`
-	QoSResults   map[string]interface{} `json:"qos_results,omitempty"`
+	DSCPSent      int                    `json:"dscp_sent,omitempty"`
+	DSCPReceived  int                    `json:"dscp_received,omitempty"`
+	DSCPRemarked  bool                   `json:"dscp_remarked,omitempty"`
+	DSCPHistogram map[int]uint64         `json:"dscp_histogram,omitempty"`
+	QoSResults    map[string]interface{} `json:"qos_results,omitempty"`
 
 	TCPRetransmissions        uint32 `json:"tcp_retransmissions,omitempty"`
 	TCPTotalRetransmissions   uint32 `json:"tcp_total_retransmissions,omitempty"`
@@ -101,15 +100,36 @@ type TestResult struct {
 
 	IntervalMetrics []IntervalMetric `json:"interval_metrics,omitempty"`
 
-	BaselineLatencyMs float64           `json:"baseline_latency_ms,omitempty"`
-	LoadedLatencyMs   float64           `json:"loaded_latency_ms,omitempty"`
-	BufferbloatMs     float64           `json:"bufferbloat_ms,omitempty"`
-	Suitability       map[string]string `json:"suitability,omitempty"`
-
+	BaselineLatencyMs         float64 `json:"baseline_latency_ms,omitempty"`
+	DownlinkLoadedLatencyMs   float64 `json:"downlink_loaded_latency_ms,omitempty"`
 	BaselineUplinkLatencyMs   float64 `json:"baseline_uplink_latency_ms,omitempty"`
 	BaselineDownlinkLatencyMs float64 `json:"baseline_downlink_latency_ms,omitempty"`
 	LoadedUplinkLatencyMs     float64 `json:"loaded_uplink_latency_ms,omitempty"`
 	LoadedDownlinkLatencyMs   float64 `json:"loaded_downlink_latency_ms,omitempty"`
+	LoadedLatencyMs           float64 `json:"loaded_latency_ms,omitempty"`
+
+	BaselineJitterMs       float64 `json:"baseline_jitter_ms,omitempty"`
+	DownlinkLoadedJitterMs float64 `json:"downlink_loaded_jitter_ms,omitempty"`
+
+	BaselineLossPct       float64 `json:"baseline_loss_pct,omitempty"`
+	DownlinkLoadedLossPct float64 `json:"downlink_loaded_loss_pct,omitempty"`
+
+	LoadedThroughputDownlinkMbps float64 `json:"loaded_throughput_downlink_mbps,omitempty"`
+	LoadedThroughputUplinkMbps   float64 `json:"loaded_throughput_uplink_mbps,omitempty"`
+
+	AvgThroughputUplinkMbps   float64 `json:"avg_throughput_uplink_mbps,omitempty"`
+	MaxThroughputUplinkMbps   float64 `json:"max_throughput_uplink_mbps,omitempty"`
+	AvgThroughputDownlinkMbps float64 `json:"avg_throughput_downlink_mbps,omitempty"`
+	MaxThroughputDownlinkMbps float64 `json:"max_throughput_downlink_mbps,omitempty"`
+
+	BufferbloatMs       float64           `json:"bufferbloat_ms,omitempty"`
+	SuitabilityUnloaded map[string]string `json:"suitability_unloaded,omitempty"`
+	SuitabilityLoaded   map[string]string `json:"suitability_loaded,omitempty"`
+
+	BBProtocolLoad    string `json:"bb_protocol_load,omitempty"`
+	BBProtocolTest    string `json:"bb_protocol_test,omitempty"`
+	BBThreadsUplink   int    `json:"bb_threads_uplink,omitempty"`
+	BBThreadsDownlink int    `json:"bb_threads_downlink,omitempty"`
 
 	ECNECT0 uint64 `json:"ecn_ect0_packets,omitempty"`
 	ECNECT1 uint64 `json:"ecn_ect1_packets,omitempty"`
@@ -133,6 +153,11 @@ type TCPTestParams struct {
 	BufferSize  int      `json:"buffer_size"`
 	UseFastOpen bool     `json:"use_fast_open,omitempty"`
 	MTUHint     int      `json:"mtu_hint,omitempty"`
+	UseTLS      bool     `json:"use_tls,omitempty"`
+
+	MinAutoRunSeconds       int `json:"min_auto_run_seconds,omitempty"`
+	MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds,omitempty"`
+	RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds,omitempty"`
 }
 
 type UDPTestParams struct {
@@ -140,10 +165,15 @@ type UDPTestParams struct {
 	PayloadSize int      `json:"payload_size"`
 	Duration    int      `json:"duration"`
 	Bandwidth   int      `json:"bandwidth"`
+
+	MinAutoRunSeconds       int `json:"min_auto_run_seconds,omitempty"`
+	MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds,omitempty"`
+	RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds,omitempty"`
 }
 
 type QUICTestParams struct {
 	Size     TestSize `json:"size"`
+	MTU      int      `json:"mtu"`
 	Duration int      `json:"duration"`
 }
 
@@ -165,20 +195,29 @@ type HTTPTestParams struct {
 	Parallel    int    `json:"parallel"`
 }
 type BufferbloatTestParams struct {
-	Duration        int    `json:"duration"`
-	BaselineProbeHz int    `json:"baseline_probe_hz"`
-	LoadBandwidth   int    `json:"load_bandwidth"`
-	LoadPacketSize  int    `json:"load_packet_size"`
-	Proto           string `json:"proto"`
-	EnablePCAP      bool   `json:"enable_pcap"`
-	Downlink        bool   `json:"downlink"`
+	Duration         int    `json:"duration"`
+	BaselineProbeHz  int    `json:"baseline_probe_hz"`
+	LoadBandwidth    int    `json:"load_bandwidth"`
+	LoadPacketSize   int    `json:"load_packet_size"`
+	ProtoTest        string `json:"proto_test"`
+	ProtoLoad        string `json:"proto_load"`
+	EnablePCAP       bool   `json:"enable_pcap"`
+	Uplink           bool   `json:"uplink"`
+	Downlink         bool   `json:"downlink"`
+	MTU              int    `json:"mtu"`
+	UseTLS           bool   `json:"use_tls"`
+	TLSCertFile      string `json:"tls_cert_file"`
+	TLSKeyFile       string `json:"tls_key_file"`
+	TLSVerifyCert    bool   `json:"tls_verify_cert"`
+	TLSSessionResume bool   `json:"tls_session_resume"`
 }
 
 type QoSTestParams struct {
-	Mode      string `json:"mode"`
-	DSCP      int    `json:"dscp"`
-	Duration  int    `json:"duration"`
-	Bandwidth int    `json:"bandwidth"`
+	Mode           string `json:"mode"`
+	DSCP           int    `json:"dscp"`
+	Duration       int    `json:"duration"`
+	Bandwidth      int    `json:"bandwidth"`
+	NumDSCPPackets int    `json:"num_dscp_packets"`
 }
 
 type MSSClampTestParams struct {
@@ -203,19 +242,310 @@ type TestProgress struct {
 	CurrentRate float64  `json:"current_rate_mbps"`
 	PacketsSent int64    `json:"packets_sent"`
 	BytesSent   int64    `json:"bytes_sent"`
+	LossPct     float64  `json:"loss_pct,omitempty"`
 	Status      string   `json:"status"`
 }
 
 type ProgressCallback func(progress TestProgress)
 
+type PlateauInfo struct {
+	TestType    TestType         `json:"test_type"`
+	TestSize    TestSize         `json:"test_size"`
+	ElapsedTime float64          `json:"elapsed_time_seconds"`
+	CurrentRate float64          `json:"current_rate_mbps"`
+	Intervals   []IntervalMetric `json:"intervals,omitempty"`
+}
+
+type PlateauCallback func(info PlateauInfo)
+
 // TestSummary collects the results of a measurement run.
 type TestSummary struct {
 	ServerAddress  string       `json:"server_address"`
 	ServerTCPPort  int          `json:"server_tcp_port"`
+	ServerTLSPort  int          `json:"server_tls_port"`
 	ServerUDPPort  int          `json:"server_udp_port"`
 	ServerQUICPort int          `json:"server_quic_port"`
+	ServerDNSPort  int          `json:"server_dns_port"`
 	ClientAddress  string       `json:"client_address"`
 	StartTime      time.Time    `json:"start_time"`
 	EndTime        time.Time    `json:"end_time"`
 	Results        []TestResult `json:"results"`
+}
+
+type TestRequest struct {
+	ServerAddr     string `json:"server_addr"`
+	ServerTCPPort  int    `json:"server_tcp_port"`
+	ServerTLSPort  int    `json:"server_tls_port"`
+	ServerUDPPort  int    `json:"server_udp_port"`
+	ServerQUICPort int    `json:"server_quic_port"`
+
+	DNSServerIP   string `json:"dns_server_ip"`
+	DNSServerPort int    `json:"server_dns_port"`
+
+	Verbose          bool `json:"verbose"`
+	UseTLS           bool `json:"use_tls"`
+	UseIPv6          bool `json:"use_ipv6"`
+	TLSVerifyCert    bool `json:"tls_verify_cert"`
+	TLSSessionResume bool `json:"tls_session_resume"`
+
+	MonitoringInterval   int    `json:"monitoring_interval"`
+	TestMode             string `json:"test_mode"`
+	AutoShortTermSeconds int    `json:"auto_short_term_seconds_seconds"`
+	AutoLongTermSeconds  int    `json:"auto_long_term_seconds_seconds"`
+	PCAPFilter           string `json:"pcap_filter"`
+	PCAPBufferSize       int    `json:"pcap_buffer_size"`
+	PCAPMaxSize          int64  `json:"pcap_max_size"`
+
+	TestTypes   []TestType `json:"test_types"`
+	TestType    TestType   `json:"test_type"`
+	Size        TestSize   `json:"size"`
+	PayloadSize int        `json:"payload_size"`
+	Parallel    int        `json:"parallel"`
+	Duration    int        `json:"duration"`
+	BufferSize  int        `json:"buffer_size"`
+
+	UseFastOpen             bool `json:"use_fast_open"`
+	MTUHint                 int  `json:"mtu_hint"`
+	MinAutoRunSeconds       int  `json:"min_auto_run_seconds"`
+	MaxTimeToPlateauSeconds int  `json:"max_time_to_plateau_seconds"`
+	RunAfterPlateauSeconds  int  `json:"run_after_plateau_seconds"`
+
+	Bandwidth int `json:"bandwidth"`
+
+	MTU int `json:"mtu"`
+
+	Queries    int    `json:"queries"`
+	Serial     int    `json:"serial"`
+	RecordType string `json:"record_type"`
+	RecordName string `json:"record_name"`
+
+	Method      string `json:"method"`
+	URL         string `json:"url"`
+	Payload     string `json:"payload"`
+	PayloadFile string `json:"payload_file"`
+
+	BaselineProbeHz int    `json:"baseline_probe_hz"`
+	LoadBandwidth   int    `json:"load_bandwidth"`
+	LoadPacketSize  int    `json:"load_packet_size"`
+	ProtoTest       string `json:"proto_test"`
+	ProtoLoad       string `json:"proto_load"`
+	EnablePCAP      bool   `json:"enable_pcap"`
+	Uplink          bool   `json:"uplink"`
+	Downlink        bool   `json:"downlink"`
+	TLSCertFile     string `json:"tls_cert_file"`
+	TLSKeyFile      string `json:"tls_key_file"`
+
+	Mode           string `json:"mode"`
+	DSCP           int    `json:"dscp"`
+	NumDSCPPackets int    `json:"num_dscp_packets"`
+
+	OriginalMSS int `json:"original_mss"`
+	MaxTTL      int `json:"max_ttl"`
+}
+
+func ConfigToTestRequest(
+	serverAddr string, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, serverDNSPort int,
+	dnsServer string, verbose, useTLS, useIPv6, tlsVerifyCert, tlsSessionResume bool,
+	config interface{},
+) *TestRequest {
+	tr := &TestRequest{
+		ServerAddr:       serverAddr,
+		ServerTCPPort:    serverTCPPort,
+		ServerTLSPort:    serverTLSPort,
+		ServerUDPPort:    serverUDPPort,
+		ServerQUICPort:   serverQUICPort,
+		DNSServerPort:    serverDNSPort,
+		DNSServerIP:      dnsServer,
+		Verbose:          verbose,
+		UseTLS:           useTLS,
+		UseIPv6:          useIPv6,
+		TLSVerifyCert:    tlsVerifyCert,
+		TLSSessionResume: tlsSessionResume,
+
+		MonitoringInterval:   1,
+		TestMode:             "auto",
+		AutoShortTermSeconds: 3,
+		AutoLongTermSeconds:  5,
+		PCAPBufferSize:       10000,
+		PCAPMaxSize:          104857600,
+	}
+
+	if config != nil {
+		if configWithInterval, ok := config.(interface{ MonitoringInterval() int }); ok {
+			tr.MonitoringInterval = configWithInterval.MonitoringInterval()
+		}
+
+		if cfg, ok := config.(interface {
+			Mode() string
+			AutoShortTermSeconds() int
+			AutoLongTermSeconds() int
+		}); ok {
+			if cfg.Mode() != "" {
+				tr.TestMode = cfg.Mode()
+			}
+			if cfg.AutoShortTermSeconds() > 0 {
+				tr.AutoShortTermSeconds = cfg.AutoShortTermSeconds()
+			}
+			if cfg.AutoLongTermSeconds() > 0 {
+				tr.AutoLongTermSeconds = cfg.AutoLongTermSeconds()
+			}
+		}
+
+		if configWithPCAP, ok := config.(interface{ PCAPFilter() string }); ok {
+			tr.PCAPFilter = configWithPCAP.PCAPFilter()
+		}
+		if configWithBuffer, ok := config.(interface{ PCAPBufferSize() int }); ok {
+			tr.PCAPBufferSize = configWithBuffer.PCAPBufferSize()
+		}
+		if configWithMaxSize, ok := config.(interface{ PCAPMaxSize() int64 }); ok {
+			tr.PCAPMaxSize = configWithMaxSize.PCAPMaxSize()
+		}
+	}
+
+	return tr
+}
+
+func (tr *TestRequest) WithTCPParams(params TCPTestParams) *TestRequest {
+	tr.TestType = TCPTest
+	tr.Size = params.Size
+	tr.PayloadSize = params.PayloadSize
+	tr.Parallel = params.Parallel
+	tr.Duration = params.Duration
+	tr.BufferSize = params.BufferSize
+	tr.UseFastOpen = params.UseFastOpen
+	tr.MTUHint = params.MTUHint
+	tr.UseTLS = params.UseTLS
+	tr.MinAutoRunSeconds = params.MinAutoRunSeconds
+	tr.MaxTimeToPlateauSeconds = params.MaxTimeToPlateauSeconds
+	tr.RunAfterPlateauSeconds = params.RunAfterPlateauSeconds
+	return tr
+}
+
+func (tr *TestRequest) WithUDPParams(params UDPTestParams) *TestRequest {
+	tr.TestType = UDPTest
+	tr.Size = params.Size
+	tr.PayloadSize = params.PayloadSize
+	tr.Duration = params.Duration
+	tr.Bandwidth = params.Bandwidth
+	tr.MinAutoRunSeconds = params.MinAutoRunSeconds
+	tr.MaxTimeToPlateauSeconds = params.MaxTimeToPlateauSeconds
+	tr.RunAfterPlateauSeconds = params.RunAfterPlateauSeconds
+	return tr
+}
+
+func (tr *TestRequest) WithQUICParams(params QUICTestParams) *TestRequest {
+	tr.TestType = QUICTest
+	tr.Size = params.Size
+	tr.MTU = params.MTU
+	tr.Duration = params.Duration
+	return tr
+}
+
+// WithDNSParams adds DNS test parameters to the TestRequest
+func (tr *TestRequest) WithDNSParams(params DNSTestParams) *TestRequest {
+	tr.TestType = DNSTest
+	tr.Queries = params.Queries
+	tr.Serial = params.Serial
+	tr.Parallel = params.Parallel
+	tr.RecordType = params.RecordType
+	tr.RecordName = params.RecordName
+	return tr
+}
+
+// WithHTTPParams adds HTTP test parameters to the TestRequest
+func (tr *TestRequest) WithHTTPParams(params HTTPTestParams) *TestRequest {
+	tr.TestType = HTTPTest
+	tr.Method = params.Method
+	tr.URL = params.URL
+	tr.Payload = params.Payload
+	tr.PayloadFile = params.PayloadFile
+	tr.Queries = params.Queries
+	tr.Serial = params.Serial
+	tr.Parallel = params.Parallel
+	return tr
+}
+
+// WithBufferbloatParams adds Bufferbloat test parameters to the TestRequest
+func (tr *TestRequest) WithBufferbloatParams(params BufferbloatTestParams) *TestRequest {
+	tr.TestType = BufferbloatTest
+	tr.Duration = params.Duration
+	tr.BaselineProbeHz = params.BaselineProbeHz
+	tr.LoadBandwidth = params.LoadBandwidth
+	tr.LoadPacketSize = params.LoadPacketSize
+	tr.ProtoTest = params.ProtoTest
+	tr.ProtoLoad = params.ProtoLoad
+	tr.EnablePCAP = params.EnablePCAP
+	tr.Uplink = params.Uplink
+	tr.Downlink = params.Downlink
+	tr.MTU = params.MTU
+	tr.UseTLS = params.UseTLS
+	tr.TLSCertFile = params.TLSCertFile
+	tr.TLSKeyFile = params.TLSKeyFile
+	tr.TLSVerifyCert = params.TLSVerifyCert
+	tr.TLSSessionResume = params.TLSSessionResume
+	return tr
+}
+
+func (tr *TestRequest) WithQoSParams(params QoSTestParams) *TestRequest {
+	tr.TestType = QoSTest
+	tr.Mode = params.Mode
+	tr.DSCP = params.DSCP
+	tr.Duration = params.Duration
+	tr.Bandwidth = params.Bandwidth
+	tr.NumDSCPPackets = params.NumDSCPPackets
+	return tr
+}
+
+// WithMSSClampParams adds MSS Clamp test parameters to the TestRequest
+func (tr *TestRequest) WithMSSClampParams(params MSSClampTestParams) *TestRequest {
+	tr.TestType = MSSClampTest
+	tr.OriginalMSS = params.OriginalMSS
+	tr.MaxTTL = params.MaxTTL
+	return tr
+}
+
+// WithTestTypes sets multiple test types to be executed
+func (tr *TestRequest) WithTestTypes(testTypes ...TestType) *TestRequest {
+	tr.TestTypes = testTypes
+	return tr
+}
+
+// HasTestType checks if a specific test type is included in the request
+func (tr *TestRequest) HasTestType(testType TestType) bool {
+	if len(tr.TestTypes) == 0 {
+		return tr.TestType == testType
+	}
+	for _, t := range tr.TestTypes {
+		if t == testType {
+			return true
+		}
+	}
+	return false
+}
+
+// GetTestTypes returns all test types to be executed
+func (tr *TestRequest) GetTestTypes() []TestType {
+	if len(tr.TestTypes) > 0 {
+		return tr.TestTypes
+	}
+	if tr.TestType != "" {
+		return []TestType{tr.TestType}
+	}
+	return nil
+}
+
+// ForTestType creates a copy of the TestRequest configured for a specific test type
+func (tr *TestRequest) ForTestType(testType TestType) *TestRequest {
+	copy := *tr
+	copy.TestType = testType
+	copy.TestTypes = nil
+	return &copy
+}
+
+type MultiTestResults struct {
+	ServerAddress string                  `json:"server_address"`
+	StartTime     time.Time               `json:"start_time"`
+	EndTime       time.Time               `json:"end_time"`
+	Results       map[TestType]TestResult `json:"results"`
+	Errors        map[TestType]error      `json:"errors"`
 }

@@ -414,15 +414,17 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 			continue
 		}
 
-		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSPort(), m.cfg.DNSServer(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), false, true, m.cfg)
+		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.TLSPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), false, true, m.cfg)
 		if _, ok := m.selected[5]; ok {
 			result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
 				Duration:        m.cfg.BBDuration(),
 				BaselineProbeHz: m.cfg.BBProbeHz(),
 				LoadBandwidth:   m.cfg.BBLoadBandwidth(),
 				LoadPacketSize:  m.cfg.BBLoadPacketSize(),
-				Proto:           m.cfg.BBProto(),
+				ProtoTest:       m.cfg.BBProtoTest(),
+				ProtoLoad:       m.cfg.BBProtoLoad(),
 				EnablePCAP:      m.cfg.BBPCAP(),
+				Uplink:          m.cfg.BBUplink(),
 				Downlink:        m.cfg.BBDownlink(),
 			})
 			if err == nil {
@@ -515,15 +517,15 @@ func (m model) runRemoteTests() tea.Msg {
 
 	if _, ok := m.selected[0]; ok {
 		result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
-			"server_addr":     m.serverAddr,
-			"server_tcp_port": m.cfg.TCPPort(),
+			"server-addr":     m.serverAddr,
+			"server-tcp-port": m.cfg.TCPPort(),
 			"size":            common.SmallTest,
 			"parallel":        m.cfg.Parallel(),
 			"duration":        m.cfg.Duration(),
-			"buffer_size":     m.cfg.TCPBufferSize(),
+			"buffer-size":     m.cfg.TCPBufferSize(),
 			"verbose":         m.cfg.Verbose(),
-			"use_tls":         m.cfg.UseTLS(),
-			"use_ipv6":        m.cfg.UseIPv6(),
+			"use-tls":         m.cfg.UseTLS(),
+			"use-ipv6":        m.cfg.UseIPv6(),
 		})
 		if err == nil && result != nil {
 			results = append(results, *result)
@@ -532,33 +534,35 @@ func (m model) runRemoteTests() tea.Msg {
 
 	if _, ok := m.selected[1]; ok {
 		result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
-			"server_addr":     m.serverAddr,
-			"server_udp_port": m.cfg.UDPPort(),
+			"server-addr":     m.serverAddr,
+			"server-udp-port": m.cfg.UDPPort(),
 			"size":            common.SmallTest,
 			"duration":        m.cfg.Duration(),
 			"bandwidth":       m.cfg.UDPBandwidth(),
 			"verbose":         m.cfg.Verbose(),
-			"use_tls":         m.cfg.UseTLS(),
-			"use_ipv6":        m.cfg.UseIPv6(),
+			"use-tls":         m.cfg.UseTLS(),
+			"use-ipv6":        m.cfg.UseIPv6(),
 		})
 		if err == nil && result != nil {
 			results = append(results, *result)
 		}
 		if _, ok := m.selected[5]; ok {
 			result, err := m.callRemoteAPI("/api/test/bufferbloat", map[string]interface{}{
-				"server_addr":      m.serverAddr,
-				"server_udp_port":  m.cfg.UDPPort(),
-				"server_quic_port": m.cfg.QUICPort(),
+				"server-addr":      m.serverAddr,
+				"server-udp-port":  m.cfg.UDPPort(),
+				"server-quic-port": m.cfg.QUICPort(),
 				"duration":         m.cfg.BBDuration(),
-				"probe_hz":         m.cfg.BBProbeHz(),
+				"probe-hz":         m.cfg.BBProbeHz(),
 				"bandwidth":        m.cfg.BBLoadBandwidth(),
-				"packet_size":      m.cfg.BBLoadPacketSize(),
-				"proto":            m.cfg.BBProto(),
-				"enable_pcap":      m.cfg.BBPCAP(),
+				"packet-size":      m.cfg.BBLoadPacketSize(),
+				"proto-test":       m.cfg.BBProtoTest(),
+				"proto-load":       m.cfg.BBProtoLoad(),
+				"enable-pcap":      m.cfg.BBPCAP(),
+				"uplink":           m.cfg.BBUplink(),
 				"downlink":         m.cfg.BBDownlink(),
 				"verbose":          m.cfg.Verbose(),
-				"use_tls":          m.cfg.UseTLS(),
-				"use_ipv6":         m.cfg.UseIPv6(),
+				"use-tls":          m.cfg.UseTLS(),
+				"use-ipv6":         m.cfg.UseIPv6(),
 			})
 			if err == nil && result != nil {
 				results = append(results, *result)
@@ -597,14 +601,14 @@ func (m model) runRemoteTests() tea.Msg {
 
 	if _, ok := m.selected[4]; ok {
 		result, err := m.callRemoteAPI("/api/test/dns", map[string]interface{}{
-			"dns_server":  m.cfg.DNSServer(),
-			"dns_port":    m.cfg.DNSPort(),
-			"queries":     m.cfg.DNSQueries(),
-			"serial":      m.cfg.DNSSerial(),
-			"parallel":    m.cfg.DNSParallel(),
-			"record_type": m.cfg.DNSRecordType(),
-			"record_name": m.cfg.DNSRecordName(),
-			"verbose":     m.cfg.Verbose(),
+			"dns_server_ip":   m.cfg.DNSServerIP(),
+			"dns_server_port": m.cfg.DNSServerPort(),
+			"queries":         m.cfg.DNSQueries(),
+			"serial":          m.cfg.DNSSerial(),
+			"parallel":        m.cfg.DNSParallel(),
+			"record_type":     m.cfg.DNSRecordType(),
+			"record_name":     m.cfg.DNSRecordName(),
+			"verbose":         m.cfg.Verbose(),
 		})
 		if err == nil && result != nil {
 			results = append(results, *result)
@@ -953,6 +957,9 @@ func (m model) formatResult(result common.TestResult) string {
 	case common.DNSTest:
 		s.WriteString(fmt.Sprintf("DNS Test - Mean Latency: %.2fms\n",
 			result.MeanLatency))
+	case common.BufferbloatTest:
+		s.WriteString(fmt.Sprintf("Bufferbloat Test - Baseline: %.2fms, Loaded: %.2fms, Bufferbloat: %.2fms\n",
+			result.BaselineLatencyMs, result.DownlinkLoadedLatencyMs, result.BufferbloatMs))
 	}
 
 	return s.String()
@@ -981,6 +988,8 @@ func (m model) formatGroupedResults() string {
 			s.WriteString(m.formatLatencyTable(testType, results))
 		case common.MTUTest:
 			s.WriteString(m.formatMTUTable(results))
+		case common.BufferbloatTest:
+			s.WriteString(m.formatBufferbloatTable(results))
 		default:
 			for _, result := range results {
 				s.WriteString(m.formatResult(result))
@@ -1111,6 +1120,55 @@ func (m model) formatMTUTable(results []common.TestResult) string {
 	for i, result := range results {
 		addressLabel := fmt.Sprintf("Address %d", i+1)
 		s.WriteString(fmt.Sprintf("%-20s %-15d\n", addressLabel, result.MTU))
+	}
+
+	return s.String()
+}
+
+func (m model) formatBufferbloatTable(results []common.TestResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+
+	result := results[0]
+	var s strings.Builder
+
+	s.WriteString(fmt.Sprintf("%-20s %-12s %-12s %-12s\n", "Metric", "Low Load", "Delta", "High Load"))
+	s.WriteString(strings.Repeat("-", 60) + "\n")
+
+	if result.BaselineLatencyMs > 0 && result.DownlinkLoadedLatencyMs > 0 {
+		delta := result.DownlinkLoadedLatencyMs - result.BaselineLatencyMs
+		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Latency (ms)", result.BaselineLatencyMs, delta, result.DownlinkLoadedLatencyMs))
+	}
+
+	if result.BufferbloatMs != 0 {
+		s.WriteString(fmt.Sprintf("%-20s %-12s %-12.2f %-12s\n", "Bufferbloat (ms)", "-", result.BufferbloatMs, "-"))
+	}
+
+	if result.LoadedThroughputUplinkMbps > 0 {
+		delta := result.LoadedThroughputUplinkMbps - 0
+		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Uplink throughput", 0.0, delta, result.LoadedThroughputUplinkMbps))
+	}
+
+	if result.LoadedThroughputDownlinkMbps > 0 {
+		delta := result.LoadedThroughputDownlinkMbps - 0
+		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Downlink throughput", 0.0, delta, result.LoadedThroughputDownlinkMbps))
+	}
+
+	if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
+		keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
+		for _, k := range keys {
+			var sUnloaded string
+			var sLoaded string
+			if v, ok := result.SuitabilityUnloaded[k]; ok {
+				sUnloaded = v
+			}
+			if v, ok := result.SuitabilityLoaded[k]; ok {
+				sLoaded = v
+			}
+			label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
+			s.WriteString(fmt.Sprintf("%-20s %-12s %-12s %-12s\n", label, sUnloaded, "-", sLoaded))
+		}
 	}
 
 	return s.String()

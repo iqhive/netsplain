@@ -20,12 +20,12 @@ func TestMSSClampEndpoint_ValidRequest(t *testing.T) {
 	handler := a.HTTPHandler()
 
 	requestBody := map[string]interface{}{
-		"server_addr":  "127.0.0.1",
-		"server_port":  5201,
-		"original_mss": 1460,
-		"max_ttl":      30,
+		"server-addr":  "127.0.0.1",
+		"server-port":  5201,
+		"original-mss": 1460,
+		"max-ttl":      30,
 		"verbose":      false,
-		"use_ipv6":     false,
+		"use-ipv6":     false,
 	}
 
 	jsonBody, err := json.Marshal(requestBody)
@@ -96,12 +96,12 @@ func TestMSSClampEndpoint_DefaultValues(t *testing.T) {
 	handler := a.HTTPHandler()
 
 	requestBody := map[string]interface{}{
-		"server_addr":  "127.0.0.1",
-		"server_port":  5201,
-		"original_mss": 0,
-		"max_ttl":      0,
+		"server-addr":  "127.0.0.1",
+		"server-port":  5201,
+		"original-mss": 0,
+		"max-ttl":      0,
 		"verbose":      false,
-		"use_ipv6":     false,
+		"use-ipv6":     false,
 	}
 
 	jsonBody, err := json.Marshal(requestBody)
@@ -131,12 +131,12 @@ func TestMSSClampEndpoint_MissingAuth(t *testing.T) {
 	handler := a.HTTPHandler()
 
 	requestBody := map[string]interface{}{
-		"server_addr":  "127.0.0.1",
-		"server_port":  5201,
-		"original_mss": 1460,
-		"max_ttl":      30,
+		"server-addr":  "127.0.0.1",
+		"server-port":  5201,
+		"original-mss": 1460,
+		"max-ttl":      30,
 		"verbose":      false,
-		"use_ipv6":     false,
+		"use-ipv6":     false,
 	}
 
 	jsonBody, err := json.Marshal(requestBody)

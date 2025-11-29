@@ -12,7 +12,7 @@ func TestServerIPv6Support(t *testing.T) {
 	}
 	conn.Close()
 
-	server := NewServer("[::1]", 0, 0, 0, false, false, "", "")
+	server := NewServer("[::1]", 0, 0, 0, 0, false, false, "", "")
 	err = server.Start()
 	if err != nil {
 		t.Fatalf("Failed to start server on IPv6 address: %v", err)

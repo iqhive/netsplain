@@ -23,7 +23,21 @@ func (c *Client) RunQUICTest(params common.QUICTestParams) (*common.TestResult, 
 
 // RunQUICTestWithProgress measures QUIC throughput with optional progress updates.
 func (c *Client) RunQUICTestWithProgress(params common.QUICTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	addresses, err := c.resolveAddresses(c.serverAddr)
+	testReq := common.ConfigToTestRequest(
+		c.serverAddr, c.serverTCPPort, c.serverTLSPort, c.serverUDPPort, c.serverQUICPort, c.dnsServerPort,
+		c.dnsServerIP, c.verbose, c.useTLS, c.useIPv6, c.tlsVerifyCert, c.tlsSessionResume, c.config,
+	).WithQUICParams(params)
+
+	return c.runQUICTestWithRequest(testReq, progressCallback)
+}
+
+// TestRequest entry points
+func (c *Client) RunQUICTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	return c.runQUICTestWithRequest(testReq, progressCallback)
+}
+
+func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	addresses, err := c.resolveAddresses(testReq.ServerAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -31,15 +45,13 @@ func (c *Client) RunQUICTestWithProgress(params common.QUICTestParams, progressC
 	var combinedResult *common.TestResult
 
 	for _, addr := range addresses {
-		originalAddr := c.serverAddr
-		c.serverAddr = addr
+		addrTestReq := *testReq
+		addrTestReq.ServerAddr = addr
 
-		result, err := c.runQUICTestSingleAddress(params.Size, params.Duration, progressCallback)
-
-		c.serverAddr = originalAddr
+		result, err := c.runQUICTestSingleAddress(&addrTestReq, progressCallback)
 
 		if err != nil {
-			if c.verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
+			if testReq.Verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
 				log.Printf("Error testing QUIC on address %s: %v", addr, err)
 			}
 			continue
@@ -63,17 +75,38 @@ func (c *Client) RunQUICTestWithProgress(params common.QUICTestParams, progressC
 	return combinedResult, nil
 }
 
-func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	var dataSize int
-	switch size {
-	case common.SmallTest:
-		dataSize = 1 * 1024
-	case common.MediumTest:
-		dataSize = 64 * 1024
-	case common.LargeTest:
-		dataSize = 1024 * 1024
+func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	var serverAddr string
+	QUICOverhead := 44
+
+	switch {
+	case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
+		serverAddr = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(testReq.ServerQUICPort))
+		QUICOverhead = 64
+
+	case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
+		serverAddr = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, testReq.ServerQUICPort)
+		QUICOverhead = 64
+
 	default:
-		return nil, fmt.Errorf("invalid test size: %s", size)
+		serverAddr = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(testReq.ServerQUICPort))
+	}
+
+	var dataSize int
+
+	mtu := testReq.MTU
+	if mtu == 0 {
+		mtu = 1500
+	}
+	switch testReq.Size {
+	case common.SmallTest:
+		dataSize = mtu - QUICOverhead
+	case common.MediumTest:
+		dataSize = (mtu - QUICOverhead) * 44
+	case common.LargeTest:
+		dataSize = (mtu - QUICOverhead) * 1440
+	default:
+		return nil, fmt.Errorf("invalid test size: %s", testReq.Size)
 	}
 
 	data := make([]byte, dataSize)
@@ -81,17 +114,6 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 		return nil, fmt.Errorf("failed to generate random test data: %w", err)
 	}
 
-	var serverAddr string
-	switch {
-	case len(c.serverAddr) > 2 && c.serverAddr[0] == '[' && c.serverAddr[len(c.serverAddr)-1] == ']':
-		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
-
-	case c.useIPv6 && c.serverAddr != "localhost" && c.serverAddr != "127.0.0.1":
-		serverAddr = fmt.Sprintf("[%s]:%d", c.serverAddr, c.serverQUICPort)
-
-	default:
-		serverAddr = net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverQUICPort))
-	}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{"netsplain-quic"},
@@ -107,7 +129,7 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 		}
 	}()
 
-	if c.verbose {
+	if testReq.Verbose {
 		log.Printf("QUIC: Connected to %s", serverAddr)
 	}
 
@@ -123,8 +145,8 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 		Duration int             `json:"duration"`
 	}{
 		Type:     common.QUICTest,
-		Size:     size,
-		Duration: duration,
+		Size:     testReq.Size,
+		Duration: testReq.Duration,
 	}
 
 	if err := json.NewEncoder(stream).Encode(testParams); err != nil {
@@ -151,12 +173,7 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 	var lastIntervalBytes int64 = 0
 	var lastIntervalLatencies []float64
 
-	monitoringInterval := 1 * time.Second
-	if c.config != nil {
-		if configWithInterval, ok := c.config.(interface{ MonitoringInterval() int }); ok {
-			monitoringInterval = time.Duration(configWithInterval.MonitoringInterval()) * time.Second
-		}
-	}
+	monitoringInterval := time.Duration(testReq.MonitoringInterval) * time.Second
 
 	intervalDone := make(chan bool)
 	go func() {
@@ -214,14 +231,14 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 	if progressCallback != nil {
 		progressCallback(common.TestProgress{
 			TestType:    common.QUICTest,
-			TestSize:    size,
+			TestSize:    testReq.Size,
 			Progress:    0.0,
 			ElapsedTime: 0.0,
 			Status:      "connecting",
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second)
 	defer cancel()
 
 	for {
@@ -230,14 +247,14 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 
 			close(intervalDone)
 
-			if c.verbose {
+			if testReq.Verbose {
 				log.Printf("QUIC: Test completed, sent %d bytes", bytesSent)
 			}
 
 			if progressCallback != nil {
 				progressCallback(common.TestProgress{
 					TestType:    common.QUICTest,
-					TestSize:    size,
+					TestSize:    testReq.Size,
 					Progress:    100.0,
 					ElapsedTime: time.Since(startTime).Seconds(),
 					BytesSent:   bytesSent,
@@ -260,7 +277,7 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 			}
 
 			result.Type = common.QUICTest
-			result.Size = size
+			result.Size = testReq.Size
 			result.BytesSent = bytesSent
 			result.StartTime = startTime
 			result.EndTime = time.Now()
@@ -322,7 +339,7 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 
 			if progressCallback != nil && time.Since(lastProgressUpdate) > 100*time.Millisecond {
 				elapsed := time.Since(startTime).Seconds()
-				progress := (elapsed / float64(duration)) * 100.0
+				progress := (elapsed / float64(testReq.Duration)) * 100.0
 				if progress > 100.0 {
 					progress = 100.0
 				}
@@ -330,7 +347,7 @@ func (c *Client) runQUICTestSingleAddress(size common.TestSize, duration int, pr
 
 				progressCallback(common.TestProgress{
 					TestType:    common.QUICTest,
-					TestSize:    size,
+					TestSize:    testReq.Size,
 					Progress:    progress,
 					ElapsedTime: elapsed,
 					CurrentRate: currentRate,

@@ -1,9 +1,10 @@
-// Package common defines measurement results, options, and shared utilities.
 package common
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 type GroupedResults struct {
@@ -48,42 +49,42 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 // PrintGroupedResults writes the populated measurement groups to standard output.
 func PrintGroupedResults(grouped GroupedResults) {
 	if len(grouped.TCPResults) > 0 {
-		printTCPGroupedResults(grouped.TCPResults)
+		DisplayTCPResults(grouped.TCPResults)
 		fmt.Println()
 	}
 
 	if len(grouped.UDPResults) > 0 {
-		printUDPGroupedResults(grouped.UDPResults)
+		DisplayUDPResults(grouped.UDPResults)
 		fmt.Println()
 	}
 
 	if len(grouped.QUICResults) > 0 {
-		printQUICGroupedResults(grouped.QUICResults)
+		DisplayQUICResults(grouped.QUICResults)
 		fmt.Println()
 	}
 
 	if len(grouped.DNSResults) > 0 {
-		printDNSGroupedResults(grouped.DNSResults)
+		DisplayDNSResults(grouped.DNSResults)
 		fmt.Println()
 	}
 
 	if len(grouped.HTTPResults) > 0 {
-		printHTTPGroupedResults(grouped.HTTPResults)
+		DisplayHTTPResults(grouped.HTTPResults)
 		fmt.Println()
 	}
 
 	if len(grouped.QoSResults) > 0 {
-		printQoSGroupedResults(grouped.QoSResults)
+		DisplayQoSResults(grouped.QoSResults)
 		fmt.Println()
 	}
 
 	if len(grouped.BufferbloatResults) > 0 {
-		printBufferbloatGroupedResults(grouped.BufferbloatResults)
+		DisplayBufferbloatResults(grouped.BufferbloatResults)
 		fmt.Println()
 	}
 
 	if len(grouped.MTUResults) > 0 {
-		printMTUGroupedResults(grouped.MTUResults)
+		DisplayMTUResults(grouped.MTUResults)
 		fmt.Println()
 	}
 }
@@ -125,10 +126,25 @@ func printTCPGroupedResults(results []TestResult) {
 		getBytesOrDash(resultsBySize[MediumTest].BytesSent),
 		getBytesOrDash(resultsBySize[LargeTest].BytesSent))
 
+	printTableRow("Average Speed",
+		getAverageSpeedOrDash(resultsBySize[SmallTest].BytesSent, resultsBySize[SmallTest].Duration),
+		getAverageSpeedOrDash(resultsBySize[MediumTest].BytesSent, resultsBySize[MediumTest].Duration),
+		getAverageSpeedOrDash(resultsBySize[LargeTest].BytesSent, resultsBySize[LargeTest].Duration))
+
 	printTableRow("Time to First Byte (ms)",
 		getTTFBOrDash(resultsBySize[SmallTest].TimeToFirstByte),
 		getTTFBOrDash(resultsBySize[MediumTest].TimeToFirstByte),
 		getTTFBOrDash(resultsBySize[LargeTest].TimeToFirstByte))
+
+	if len(results) > 0 {
+		r := results[0]
+		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
+			printSimpleTableRow("ECN (ECT0/ECT1/CE)", fmt.Sprintf("%d / %d / %d", r.ECNECT0, r.ECNECT1, r.ECNCE))
+		}
+		if len(r.DSCPHistogram) > 0 {
+			printSimpleTableRow("DSCP (top)", formatTopDSCP(r.DSCPHistogram, 5))
+		}
+	}
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┘")
 }
@@ -137,13 +153,14 @@ func printUDPGroupedResults(results []TestResult) {
 	fmt.Println("┌───────────────────────────────────────────────────────────────────────────────────┐")
 	fmt.Println("│                                 UDP TEST RESULTS                                  │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┤")
-	fmt.Println("│ Metric                   │  Small (64B)     │  Medium (500B)   │  Large (1400B)   │")
-	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
 
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
+
+	fmt.Printf("│ Metric                   │  Small (%4dB)   │  Medium (%4dB) │  Large (%4dB)    │\n", resultsBySize[SmallTest].RequestSize, resultsBySize[MediumTest].RequestSize, resultsBySize[LargeTest].RequestSize)
+	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┤")
 
 	printTableRow("Min Throughput (Mbps)",
 		getValueOrDash(resultsBySize[SmallTest].MinThroughput),
@@ -174,6 +191,16 @@ func printUDPGroupedResults(results []TestResult) {
 		getPacketLossOrDash(resultsBySize[SmallTest].PacketLoss),
 		getPacketLossOrDash(resultsBySize[MediumTest].PacketLoss),
 		getPacketLossOrDash(resultsBySize[LargeTest].PacketLoss))
+
+	if len(results) > 0 {
+		r := results[0]
+		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
+			printSimpleTableRow("ECN (ECT0/ECT1/CE)", fmt.Sprintf("%d / %d / %d", r.ECNECT0, r.ECNECT1, r.ECNCE))
+		}
+		if len(r.DSCPHistogram) > 0 {
+			printSimpleTableRow("DSCP (top)", formatTopDSCP(r.DSCPHistogram, 5))
+		}
+	}
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┘")
 }
@@ -215,6 +242,16 @@ func printQUICGroupedResults(results []TestResult) {
 		getLatencyOrDash(resultsBySize[MediumTest].MeanLatency),
 		getLatencyOrDash(resultsBySize[LargeTest].MeanLatency))
 
+	if len(results) > 0 {
+		r := results[0]
+		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
+			printSimpleTableRow("ECN (ECT0/ECT1/CE)", fmt.Sprintf("%d / %d / %d", r.ECNECT0, r.ECNECT1, r.ECNCE))
+		}
+		if len(r.DSCPHistogram) > 0 {
+			printSimpleTableRow("DSCP (top)", formatTopDSCP(r.DSCPHistogram, 5))
+		}
+	}
+
 	printTableRow("Max Latency (ms)",
 		getLatencyOrDash(resultsBySize[SmallTest].MaxLatency),
 		getLatencyOrDash(resultsBySize[MediumTest].MaxLatency),
@@ -251,30 +288,11 @@ func printBufferbloatGroupedResults(results []TestResult) {
 		if result.BaselineLatencyMs > 0 {
 			printSimpleTableRow("Baseline Latency (ms)", fmt.Sprintf("%.2f", result.BaselineLatencyMs))
 		}
-		if result.LoadedLatencyMs > 0 {
-			printSimpleTableRow("Loaded Latency (ms)", fmt.Sprintf("%.2f", result.LoadedLatencyMs))
+		if result.DownlinkLoadedLatencyMs > 0 {
+			printSimpleTableRow("Loaded Latency (ms)", fmt.Sprintf("%.2f", result.DownlinkLoadedLatencyMs))
 		}
 		if result.BufferbloatMs != 0 {
 			printSimpleTableRow("Bufferbloat (ms)", fmt.Sprintf("%.2f", result.BufferbloatMs))
-		}
-
-		if result.BaselineUplinkLatencyMs > 0 {
-			printSimpleTableRow("Baseline Uplink Latency (ms)", fmt.Sprintf("%.2f", result.BaselineUplinkLatencyMs))
-		}
-		if result.LoadedUplinkLatencyMs > 0 {
-			printSimpleTableRow("Loaded Uplink Latency (ms)", fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs))
-			if result.BaselineUplinkLatencyMs > 0 {
-				printSimpleTableRow("Uplink Bufferbloat (ms)", fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs-result.BaselineUplinkLatencyMs))
-			}
-		}
-		if result.BaselineDownlinkLatencyMs > 0 {
-			printSimpleTableRow("Baseline Downlink Latency (ms)", fmt.Sprintf("%.2f", result.BaselineDownlinkLatencyMs))
-		}
-		if result.LoadedDownlinkLatencyMs > 0 {
-			printSimpleTableRow("Loaded Downlink Latency (ms)", fmt.Sprintf("%.2f", result.LoadedDownlinkLatencyMs))
-			if result.BaselineDownlinkLatencyMs > 0 {
-				printSimpleTableRow("Downlink Bufferbloat (ms)", fmt.Sprintf("%.2f", result.LoadedDownlinkLatencyMs-result.BaselineDownlinkLatencyMs))
-			}
 		}
 
 		if result.MeanThroughput > 0 {
@@ -291,13 +309,19 @@ func printBufferbloatGroupedResults(results []TestResult) {
 			printSimpleTableRow("TCP Retransmits (total/fast/timeout)", fmt.Sprintf("%d / %d / %d", result.TCPTotalRetransmissions, result.TCPFastRetransmissions, result.TCPTimeoutRetransmissions))
 		}
 
-		if len(result.Suitability) > 0 {
+		if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
 			keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
 			for _, k := range keys {
-				if v, ok := result.Suitability[k]; ok {
-					label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
-					printSimpleTableRow(label, v)
+				var sUnloaded string
+				var sLoaded string
+				if v, ok := result.SuitabilityUnloaded[k]; ok {
+					sUnloaded = v
 				}
+				if v, ok := result.SuitabilityLoaded[k]; ok {
+					sLoaded = v
+				}
+				label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
+				printSimpleTableRow(label, sUnloaded+"/"+sLoaded)
 			}
 		}
 	}
@@ -389,6 +413,13 @@ func printQoSGroupedResults(results []TestResult) {
 		if result.PacketLoss > 0 {
 			printSimpleTableRow("Packet Loss (%)", fmt.Sprintf("%.2f", result.PacketLoss))
 		}
+
+		if result.ECNECT0+result.ECNECT1+result.ECNCE > 0 {
+			printSimpleTableRow("ECN (ECT0/ECT1/CE)", fmt.Sprintf("%d / %d / %d", result.ECNECT0, result.ECNECT1, result.ECNCE))
+		}
+		if len(result.DSCPHistogram) > 0 {
+			printSimpleTableRow("DSCP (top)", formatTopDSCP(result.DSCPHistogram, 8))
+		}
 	}
 
 	fmt.Println("└──────────────────────────┴──────────────────────────────────────────────────────────────────────────────┘")
@@ -432,6 +463,31 @@ func getDurationOrDash(value float64) string {
 	return "-"
 }
 
+func formatTopDSCP(hist map[int]uint64, top int) string {
+	type kv struct {
+		k int
+		v uint64
+	}
+	var arr []kv
+	for k, v := range hist {
+		arr = append(arr, kv{k, v})
+	}
+	sort.Slice(arr, func(i, j int) bool {
+		if arr[i].v == arr[j].v {
+			return arr[i].k < arr[j].k
+		}
+		return arr[i].v > arr[j].v
+	})
+	if top > len(arr) {
+		top = len(arr)
+	}
+	var parts []string
+	for i := 0; i < top; i++ {
+		parts = append(parts, fmt.Sprintf("%d:%d", arr[i].k, arr[i].v))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func getBytesOrDash(value int64) string {
 	if value > 0 {
 		return FormatBytes(value)
@@ -470,6 +526,13 @@ func getLatencyOrDash(value float64) string {
 func getJitterOrDash(value float64) string {
 	if value > 0 {
 		return fmt.Sprintf("%.1f", value)
+	}
+	return "-"
+}
+
+func getAverageSpeedOrDash(bytesTransferred int64, duration float64) string {
+	if bytesTransferred > 0 && duration > 0 {
+		return FormatThroughputDual(bytesTransferred, duration)
 	}
 	return "-"
 }
@@ -518,7 +581,12 @@ func PrintProgress(progress TestProgress) {
 	}
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 
-	fmt.Printf("%s %s %s%s%s%s", testInfo, progressPercent, bar, rateInfo, dataInfo, timeInfo)
+	lossInfo := ""
+	if progress.LossPct > 0 {
+		lossInfo = fmt.Sprintf(" | loss=%.2f%%", progress.LossPct)
+	}
+
+	fmt.Printf("%s %s %s%s%s%s%s", testInfo, progressPercent, bar, rateInfo, dataInfo, timeInfo, lossInfo)
 }
 
 func ClearProgress() {
@@ -527,4 +595,712 @@ func ClearProgress() {
 	}
 
 	fmt.Printf("\r\033[K")
+}
+
+// TableRow represents a single row in the table with a metric name and data columns
+type TableRow struct {
+	Metric string
+	Data   []string
+}
+
+func DisplayTable(title string, headers []string, rows []TableRow) {
+	if len(headers) == 0 {
+		return
+	}
+
+	colWidths := make([]int, len(headers))
+
+	for i, header := range headers {
+		colWidths[i] = utf8.RuneCountInString(header)
+	}
+
+	maxMetricWidth := 0
+	for _, row := range rows {
+		metricLen := utf8.RuneCountInString(row.Metric)
+		if metricLen > maxMetricWidth {
+			maxMetricWidth = metricLen
+		}
+	}
+	colWidths[0] = maxMetricWidth
+
+	for _, row := range rows {
+		for i, data := range row.Data {
+			colIndex := i + 1
+			if colIndex < len(colWidths) {
+				dataLen := utf8.RuneCountInString(data)
+				if dataLen > colWidths[colIndex] {
+					colWidths[colIndex] = dataLen
+				}
+			}
+		}
+	}
+
+	for i := range colWidths {
+		colWidths[i] += 3
+	}
+
+	totalWidth := 0
+	for _, width := range colWidths {
+		totalWidth += width
+	}
+	totalWidth += 1
+
+	titleWidth := utf8.RuneCountInString(title) + 4
+	if totalWidth < titleWidth {
+		totalWidth = titleWidth
+	}
+
+	fmt.Println(strings.Repeat("┌", 1) + strings.Repeat("─", totalWidth) + strings.Repeat("┐", 1))
+	titlePadding := (totalWidth - utf8.RuneCountInString(title)) / 2
+	if titlePadding < 0 {
+		titlePadding = 0
+	}
+	rightPadding := totalWidth - titlePadding - utf8.RuneCountInString(title)
+	if rightPadding < 0 {
+		rightPadding = 0
+	}
+	fmt.Printf("│%s%s%s│\n",
+		strings.Repeat(" ", titlePadding),
+		title,
+		strings.Repeat(" ", rightPadding))
+
+	fmt.Print("├")
+	for i := range headers {
+		fmt.Printf("%s", strings.Repeat("─", colWidths[i]))
+		if i < len(headers)-1 {
+			fmt.Print("┬")
+		}
+	}
+	fmt.Println("┤")
+
+	fmt.Print("│")
+	for i, header := range headers {
+		switch {
+		case i == 0:
+
+			fmt.Printf(" %-*s │", colWidths[i]-2, header)
+
+		default:
+
+			fmt.Printf(" %*s │", colWidths[i]-2, header)
+		}
+	}
+	fmt.Println()
+
+	fmt.Print("├")
+	for i := range headers {
+		fmt.Printf("%s", strings.Repeat("─", colWidths[i]))
+		if i < len(headers)-1 {
+			fmt.Print("┼")
+		}
+	}
+	fmt.Println("┤")
+
+	for _, row := range rows {
+		fmt.Print("│")
+
+		fmt.Printf(" %-*s │", colWidths[0]-2, row.Metric)
+
+		for i := 1; i < len(headers); i++ {
+			data := ""
+			if i-1 < len(row.Data) {
+				data = row.Data[i-1]
+			}
+			fmt.Printf(" %*s │", colWidths[i]-2, data)
+		}
+		fmt.Println()
+	}
+
+	fmt.Print("└")
+	for i := range headers {
+		fmt.Printf("%s", strings.Repeat("─", colWidths[i]))
+		if i < len(headers)-1 {
+			fmt.Print("┴")
+		}
+	}
+	fmt.Println("┘")
+}
+
+func DisplayUDPResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	resultsBySize := make(map[TestSize]TestResult)
+	for _, result := range results {
+		resultsBySize[result.Size] = result
+	}
+
+	headers := []string{"Metric"}
+	var testSizes []TestSize
+
+	if _, exists := resultsBySize[SmallTest]; exists {
+		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
+		testSizes = append(testSizes, SmallTest)
+	}
+	if _, exists := resultsBySize[MediumTest]; exists {
+		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
+		testSizes = append(testSizes, MediumTest)
+	}
+	if _, exists := resultsBySize[LargeTest]; exists {
+		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
+		testSizes = append(testSizes, LargeTest)
+	}
+
+	createDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createDurationDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getDurationOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Min Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MeanThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Min Latency (ms)",
+		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MinLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Latency (ms)",
+		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MeanLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Latency (ms)",
+		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MaxLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Packet Loss (%)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.PacketLoss }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Jitter (ms)",
+		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MeanJitter }),
+	})
+
+	DisplayTable("UDP TEST RESULTS", headers, rows)
+}
+
+func DisplayTCPResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	resultsBySize := make(map[TestSize]TestResult)
+	for _, result := range results {
+		resultsBySize[result.Size] = result
+	}
+
+	headers := []string{"Metric"}
+	var testSizes []TestSize
+
+	if _, exists := resultsBySize[SmallTest]; exists {
+		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
+		testSizes = append(testSizes, SmallTest)
+	}
+	if _, exists := resultsBySize[MediumTest]; exists {
+		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
+		testSizes = append(testSizes, MediumTest)
+	}
+	if _, exists := resultsBySize[LargeTest]; exists {
+		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
+		testSizes = append(testSizes, LargeTest)
+	}
+
+	createDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createDurationDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getDurationOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createBytesDataArray := func(getValue func(TestResult) int64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getBytesOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createTTFBDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getTTFBOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createAverageSpeedDataArray := func() []string {
+		var data []string
+		for _, size := range testSizes {
+			result := resultsBySize[size]
+			data = append(data, getAverageSpeedOrDash(result.BytesSent, result.Duration))
+		}
+		return data
+	}
+
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Min Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MeanThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Duration (s)",
+		Data:   createDurationDataArray(func(r TestResult) float64 { return r.Duration }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Data Transferred",
+		Data:   createBytesDataArray(func(r TestResult) int64 { return r.BytesSent }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Average Speed",
+		Data:   createAverageSpeedDataArray(),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Time to First Byte (ms)",
+		Data:   createTTFBDataArray(func(r TestResult) float64 { return r.TimeToFirstByte }),
+	})
+
+	DisplayTable("TCP TEST RESULTS", headers, rows)
+
+	if len(results) > 0 {
+		r := results[0]
+		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
+			fmt.Printf("ECN (ECT0/ECT1/CE): %d / %d / %d\n", r.ECNECT0, r.ECNECT1, r.ECNCE)
+		}
+		if len(r.DSCPHistogram) > 0 {
+			fmt.Printf("DSCP (top): %s\n", formatTopDSCP(r.DSCPHistogram, 5))
+		}
+	}
+}
+
+func DisplayQUICResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	resultsBySize := make(map[TestSize]TestResult)
+	for _, result := range results {
+		resultsBySize[result.Size] = result
+	}
+
+	headers := []string{"Metric"}
+	var testSizes []TestSize
+
+	if _, exists := resultsBySize[SmallTest]; exists {
+		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
+		testSizes = append(testSizes, SmallTest)
+	}
+	if _, exists := resultsBySize[MediumTest]; exists {
+		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
+		testSizes = append(testSizes, MediumTest)
+	}
+	if _, exists := resultsBySize[LargeTest]; exists {
+		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
+		testSizes = append(testSizes, LargeTest)
+	}
+
+	createDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createLatencyDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getLatencyOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	createJitterDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getJitterOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
+
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Min Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MeanThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Throughput (Mbps)",
+		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Min Latency (ms)",
+		Data:   createLatencyDataArray(func(r TestResult) float64 { return r.MinLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Latency (ms)",
+		Data:   createLatencyDataArray(func(r TestResult) float64 { return r.MeanLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Latency (ms)",
+		Data:   createLatencyDataArray(func(r TestResult) float64 { return r.MaxLatency }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Min Jitter (ms)",
+		Data:   createJitterDataArray(func(r TestResult) float64 { return r.MinJitter }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Avg Jitter (ms)",
+		Data:   createJitterDataArray(func(r TestResult) float64 { return r.MeanJitter }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Max Jitter (ms)",
+		Data:   createJitterDataArray(func(r TestResult) float64 { return r.MaxJitter }),
+	})
+
+	DisplayTable("QUIC TEST RESULTS", headers, rows)
+
+	if len(results) > 0 {
+		r := results[0]
+		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
+			fmt.Printf("ECN (ECT0/ECT1/CE): %d / %d / %d\n", r.ECNECT0, r.ECNECT1, r.ECNCE)
+		}
+		if len(r.DSCPHistogram) > 0 {
+			fmt.Printf("DSCP (top): %s\n", formatTopDSCP(r.DSCPHistogram, 5))
+		}
+	}
+}
+
+// DisplayDNSResults creates a formatted table for DNS test results
+func DisplayDNSResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	result := results[0]
+
+	headers := []string{"Metric", "Value"}
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Queries Sent",
+		Data:   []string{fmt.Sprintf("%d", result.PacketsSent)},
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Successful Queries",
+		Data:   []string{fmt.Sprintf("%d", result.PacketsReceived)},
+	})
+
+	if result.PacketLoss > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Query Failure Rate (%)",
+			Data:   []string{fmt.Sprintf("%.2f", result.PacketLoss)},
+		})
+	}
+
+	if result.MeanLatency > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Min Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MinLatency)},
+		})
+
+		rows = append(rows, TableRow{
+			Metric: "Mean Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MeanLatency)},
+		})
+
+		rows = append(rows, TableRow{
+			Metric: "Max Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MaxLatency)},
+		})
+	}
+
+	DisplayTable("DNS TEST RESULTS", headers, rows)
+}
+
+// DisplayHTTPResults creates a formatted table for HTTP test results
+func DisplayHTTPResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	result := results[0]
+
+	headers := []string{"Metric", "Value"}
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Requests Sent",
+		Data:   []string{fmt.Sprintf("%d", result.PacketsSent)},
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Successful Requests",
+		Data:   []string{fmt.Sprintf("%d", result.PacketsReceived)},
+	})
+
+	if result.PacketLoss > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Request Failure Rate (%)",
+			Data:   []string{fmt.Sprintf("%.2f", result.PacketLoss)},
+		})
+	}
+
+	if result.MeanLatency > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Min Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MinLatency)},
+		})
+
+		rows = append(rows, TableRow{
+			Metric: "Mean Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MeanLatency)},
+		})
+
+		rows = append(rows, TableRow{
+			Metric: "Max Response Time (ms)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MaxLatency)},
+		})
+	}
+
+	if result.MeanThroughput > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Average Throughput (Mbps)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MeanThroughput)},
+		})
+	}
+
+	DisplayTable("HTTP TEST RESULTS", headers, rows)
+}
+
+func DisplayQoSResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	result := results[0]
+
+	headers := []string{"Metric", "Value"}
+	var rows []TableRow
+
+	if result.DSCPSent >= 0 {
+		rows = append(rows, TableRow{
+			Metric: "DSCP Sent",
+			Data:   []string{fmt.Sprintf("%d", result.DSCPSent)},
+		})
+	}
+
+	if result.DSCPReceived >= 0 {
+		rows = append(rows, TableRow{
+			Metric: "DSCP Received",
+			Data:   []string{fmt.Sprintf("%d", result.DSCPReceived)},
+		})
+	}
+
+	rows = append(rows, TableRow{
+		Metric: "DSCP Status",
+		Data: []string{func() string {
+			if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+				if result.DSCPRemarked {
+					return "Remarked"
+				}
+				return "Unchanged"
+			}
+			return "Unknown"
+		}()},
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Throughput (Mbps)",
+		Data:   []string{fmt.Sprintf("%.2f", result.MeanThroughput)},
+	})
+
+	if result.PacketLoss > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Packet Loss (%)",
+			Data:   []string{fmt.Sprintf("%.2f", result.PacketLoss)},
+		})
+	}
+
+	if result.ECNECT0+result.ECNECT1+result.ECNCE > 0 {
+		rows = append(rows, TableRow{
+			Metric: "ECN (ECT0/ECT1/CE)",
+			Data:   []string{fmt.Sprintf("%d / %d / %d", result.ECNECT0, result.ECNECT1, result.ECNCE)},
+		})
+	}
+
+	if len(result.DSCPHistogram) > 0 {
+		rows = append(rows, TableRow{
+			Metric: "DSCP (top)",
+			Data:   []string{formatTopDSCP(result.DSCPHistogram, 8)},
+		})
+	}
+
+	DisplayTable("QoS TEST RESULTS", headers, rows)
+}
+
+// DisplayMTUResults creates a formatted table for MTU discovery results
+func DisplayMTUResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	result := results[0]
+
+	headers := []string{"Metric", "Value"}
+	var rows []TableRow
+
+	rows = append(rows, TableRow{
+		Metric: "Path MTU (bytes)",
+		Data:   []string{fmt.Sprintf("%d", result.MTU)},
+	})
+
+	DisplayTable("MTU DISCOVERY RESULTS", headers, rows)
+}
+
+func DisplayBufferbloatResults(results []TestResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	result := results[0]
+
+	headers := []string{"Metric", "Unloaded", "Downlink Loaded", "Uplink Loaded"}
+	var rows []TableRow
+
+	{
+		b := result.BaselineLatencyMs
+		dld := "-"
+		dll := "-"
+		uld := "-"
+		ull := "-"
+		switch {
+		case result.DownlinkLoadedLatencyMs > 0 && b > 0:
+			dld = fmt.Sprintf("%.2f", result.DownlinkLoadedLatencyMs-b)
+			dll = fmt.Sprintf("%.2f", result.DownlinkLoadedLatencyMs)
+
+		case result.DownlinkLoadedLatencyMs > 0:
+			dll = fmt.Sprintf("%.2f", result.DownlinkLoadedLatencyMs)
+		}
+		switch {
+		case result.LoadedUplinkLatencyMs > 0 && b > 0:
+			uld = fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs-b)
+			ull = fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs)
+
+		case result.LoadedUplinkLatencyMs > 0:
+			ull = fmt.Sprintf("%.2f", result.LoadedUplinkLatencyMs)
+		}
+		base := "-"
+		if b > 0 {
+			base = fmt.Sprintf("%.2f", b)
+		}
+		rows = append(rows, TableRow{
+			Metric: "Latency (ms)",
+
+			Data: []string{base, dll, ull},
+		})
+		rows = append(rows, TableRow{
+			Metric: "Bufferbloat (ms)",
+
+			Data: []string{"-", dld, uld},
+		})
+	}
+
+	if result.LoadedThroughputDownlinkMbps > 0 || result.LoadedThroughputUplinkMbps > 0 {
+		rows = append(rows, TableRow{
+			Metric: "Throughput (Mbps)",
+			Data:   []string{"-", fmt.Sprintf("%.2f", result.LoadedThroughputDownlinkMbps), fmt.Sprintf("%.2f", result.LoadedThroughputUplinkMbps)},
+		})
+	}
+
+	rows = append(rows, TableRow{
+		Metric: "Packet Loss (%)",
+		Data:   []string{getPacketLossOrDash(result.BaselineLossPct), getPacketLossOrDash(result.DownlinkLoadedLossPct), getPacketLossOrDash(result.PacketLoss)},
+	})
+
+	if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
+		keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
+		for _, k := range keys {
+			var sUnloaded string
+			var sLoaded string
+			if v, ok := result.SuitabilityUnloaded[k]; ok {
+				sUnloaded = v
+			}
+			if v, ok := result.SuitabilityLoaded[k]; ok {
+				sLoaded = v
+			}
+			label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
+			rows = append(rows, TableRow{
+				Metric: label,
+				Data:   []string{sUnloaded, sLoaded, sLoaded},
+			})
+		}
+	}
+
+	DisplayTable("BUFFERBLOAT TEST RESULTS", headers, rows)
 }

@@ -8,8 +8,39 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
+func TestRunTCPTestWithProgress_PlateauCallbackSignature(t *testing.T) {
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
+	_, err := c.RunTCPTestWithProgress(common.TCPTestParams{
+		Size:       common.SmallTest,
+		Parallel:   1,
+		Duration:   1,
+		BufferSize: 0,
+	}, nil, nil)
+	if err == nil {
+		t.Log("Expected connection error since no server is running; call compiled successfully")
+	}
+}
+
+func TestRunTCPTestWithProgress_WithPlateauCallback_ConnectionRefused(t *testing.T) {
+	c := NewClient("127.0.0.1", 59996, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
+	called := false
+	cb := func(info common.PlateauInfo) {
+		called = true
+	}
+	_, err := c.RunTCPTestWithProgress(common.TCPTestParams{
+		Size:       common.SmallTest,
+		Parallel:   1,
+		Duration:   1,
+		BufferSize: 0,
+	}, nil, cb)
+	if err == nil {
+		t.Error("Expected error for no server running")
+	}
+	_ = called
+}
+
 func TestRunTCPTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunTCPTest(common.TCPTestParams{
 		Size:       "invalid",
 		Parallel:   1,
@@ -22,7 +53,7 @@ func TestRunTCPTest_InvalidSize(t *testing.T) {
 }
 
 func TestRunUDPTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunUDPTest(common.UDPTestParams{
 		Size:      "invalid",
 		Duration:  1,
@@ -34,7 +65,7 @@ func TestRunUDPTest_InvalidSize(t *testing.T) {
 }
 
 func TestDiscoverMTU_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 59999, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 59999, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.DiscoverMTU()
 	if err == nil {
 		t.Error("Expected error for unreachable server in MTU discovery")
@@ -42,16 +73,39 @@ func TestDiscoverMTU_ConnectionRefused(t *testing.T) {
 }
 
 func TestRunTCPTestSingleAddress(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
-	_, err := c.runTCPTestSingleAddress(common.SmallTest, 1, 1, 1, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
+	testReq := common.ConfigToTestRequest(
+		"127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8",
+		false, false, false, false, true, nil,
+	).WithTCPParams(common.TCPTestParams{
+		Size:                    common.SmallTest,
+		Parallel:                1,
+		Duration:                1,
+		BufferSize:              1,
+		MinAutoRunSeconds:       5,
+		MaxTimeToPlateauSeconds: 10,
+		RunAfterPlateauSeconds:  1,
+		UseTLS:                  false,
+	})
+	_, err := c.runTCPTestSingleAddress(testReq, nil, nil)
 	if err == nil {
 		t.Error("Expected error for no server running")
 	}
 }
 
 func TestRunUDPTestSingleAddress(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
-	_, err := c.runUDPTestSingleAddress(common.SmallTest, 1, 1, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
+	testReq := common.ConfigToTestRequest(
+		"127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil,
+	).WithUDPParams(common.UDPTestParams{
+		Size:                    common.SmallTest,
+		Duration:                1,
+		Bandwidth:               1,
+		MinAutoRunSeconds:       5,
+		MaxTimeToPlateauSeconds: 10,
+		RunAfterPlateauSeconds:  1,
+	})
+	_, err := c.runUDPTestSingleAddress(testReq, nil, nil)
 	if err == nil {
 		t.Error("Expected error for no server running")
 	}
@@ -117,7 +171,7 @@ func TestSetupTCPFastOpenDialer(t *testing.T) {
 }
 
 func TestRunTCPFastOpenTest_InvalidSize(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunTCPTest(common.TCPTestParams{
 		Size:        "invalid",
 		Parallel:    1,
@@ -131,7 +185,7 @@ func TestRunTCPFastOpenTest_InvalidSize(t *testing.T) {
 }
 
 func TestRunTCPFastOpenTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 59998, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 59998, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunTCPTest(common.TCPTestParams{
 		Size:        common.SmallTest,
 		Parallel:    1,
@@ -145,7 +199,7 @@ func TestRunTCPFastOpenTest_ConnectionRefused(t *testing.T) {
 }
 
 func TestRunTLSFastOpenTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 59997, 5202, 5203, 53, "8.8.8.8", false, true, false, false, true, nil)
+	c := NewClient("127.0.0.1", 59997, 5202, 5201, 5202, 53, "8.8.8.8", false, true, false, false, true, nil)
 	_, err := c.RunTCPTest(common.TCPTestParams{
 		Size:        common.SmallTest,
 		Parallel:    1,
@@ -159,7 +213,7 @@ func TestRunTLSFastOpenTest_ConnectionRefused(t *testing.T) {
 }
 
 func TestDiscoverMTUWithHint_ValidHint(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 59996, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 59996, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.DiscoverMTUWithHint(1400)
 	if err == nil {
 		t.Error("Expected error for unreachable server in MTU discovery with hint")
@@ -167,7 +221,7 @@ func TestDiscoverMTUWithHint_ValidHint(t *testing.T) {
 }
 
 func TestDiscoverMTUWithHint_ZeroHint(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 59995, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 59995, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.DiscoverMTUWithHint(0)
 	if err == nil {
 		t.Error("Expected error for unreachable server in MTU discovery with zero hint")
@@ -175,7 +229,7 @@ func TestDiscoverMTUWithHint_ZeroHint(t *testing.T) {
 }
 
 func TestRunTCPFastOpenMTUTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 59994, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 59994, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	_, err := c.RunTCPFastOpenMTUTest(common.TCPTestParams{
 		Size:        common.SmallTest,
 		Parallel:    1,
@@ -189,17 +243,17 @@ func TestRunTCPFastOpenMTUTest_ConnectionRefused(t *testing.T) {
 }
 
 func TestNewClient_TLSConfiguration(t *testing.T) {
-	c1 := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, true, false, true, true, nil)
+	c1 := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, true, false, true, true, nil)
 	if c1 == nil {
 		t.Error("Expected non-nil client with TLS verification enabled")
 	}
 
-	c2 := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, true, false, false, false, nil)
+	c2 := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, true, false, false, false, nil)
 	if c2 == nil {
 		t.Error("Expected non-nil client with TLS verification disabled")
 	}
 
-	c3 := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, true, false, false, false, nil)
+	c3 := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, true, false, false, false, nil)
 	if c3 == nil {
 		t.Error("Expected non-nil client with session resumption disabled")
 	}

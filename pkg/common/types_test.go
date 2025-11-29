@@ -37,8 +37,9 @@ func TestTestSummaryJSON(t *testing.T) {
 	ts := TestSummary{
 		ServerAddress:  "127.0.0.1",
 		ServerTCPPort:  5201,
-		ServerUDPPort:  5202,
-		ServerQUICPort: 5203,
+		ServerTLSPort:  5202,
+		ServerUDPPort:  5201,
+		ServerQUICPort: 5202,
 		ClientAddress:  "127.0.0.2",
 		StartTime:      time.Now(),
 		EndTime:        time.Now().Add(1 * time.Second),

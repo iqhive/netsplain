@@ -169,9 +169,7 @@ func TestClientSessionQoS(t *testing.T) {
 }
 
 func TestMajorDSCPValuesServer(t *testing.T) {
-	majorDSCPValues := []int{0, 8, 16, 24, 32, 40, 46, 48}
-
-	for _, dscp := range majorDSCPValues {
+	for _, dscp := range common.MajorDSCPValues {
 		t.Run(fmt.Sprintf("DSCP_%d", dscp), func(t *testing.T) {
 			if dscp < 0 || dscp > 63 {
 				t.Errorf("DSCP value %d is out of valid range (0-63)", dscp)

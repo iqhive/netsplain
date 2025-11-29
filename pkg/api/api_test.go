@@ -17,7 +17,7 @@ func TestStartStopServer(t *testing.T) {
 		t.Fatalf("Failed to create auth manager: %v", err)
 	}
 	a := NewAPI(authManager)
-	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestDoubleStartServer(t *testing.T) {
 		t.Fatalf("Failed to create auth manager: %v", err)
 	}
 	a := NewAPI(authManager)
-	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start API server: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestDoubleStartServer(t *testing.T) {
 			t.Errorf("Failed to stop API server: %v", err)
 		}
 	}()
-	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", ""); err == nil {
+	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, 0, false, false, "", ""); err == nil {
 		t.Error("Expected error on double start")
 	}
 }
@@ -89,7 +89,7 @@ func TestHTTPHandlerServerStart(t *testing.T) {
 	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"address":"127.0.0.1","tcp_port":0,"udp_port":0,"quic_port":0,"verbose":false,"use_tls":false,"tls_cert_file":"","tls_key_file":""}`
+	reqBody := `{"address":"127.0.0.1","tcp-port":0,"udp-port":0,"quic-port":0,"verbose":false,"use-tls":false,"tls-cert-file":"","tls-key-file":""}`
 	req := httptest.NewRequest(http.MethodPost, "/api/server/start", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -113,7 +113,7 @@ func TestHTTPHandlerServerStop(t *testing.T) {
 	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", ""); err != nil {
+	if err := a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, 0, false, false, "", ""); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
 
@@ -158,8 +158,10 @@ func TestRunFullTest(t *testing.T) {
 		context.Background(),
 		"127.0.0.1",
 		59999,
+		59999,
 		59998,
 		59997,
+		59996,
 		true,
 		true,
 		true,
@@ -244,6 +246,7 @@ func TestRunTCPTest(t *testing.T) {
 		context.Background(),
 		"127.0.0.1",
 		59999,
+		59998,
 		common.SmallTest,
 		1,
 		1,
@@ -317,7 +320,7 @@ func TestHTTPHandlerRunTCPTest(t *testing.T) {
 	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"server_addr":"127.0.0.1","server_tcp_port":59999,"size":1,"parallel":1,"duration":1,"buffer_size":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
+	reqBody := `{"server-addr":"127.0.0.1","server-tcp-port":59999,"size":1,"parallel":1,"duration":1,"buffer-size":1024,"verbose":false,"use-tls":false,"use-ipv6":false}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/tcp", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -337,7 +340,7 @@ func TestHTTPHandlerRunUDPTest(t *testing.T) {
 	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"server_addr":"127.0.0.1","server_udp_port":59999,"size":1,"duration":1,"bandwidth":1024,"verbose":false,"use_tls":false,"use_ipv6":false}`
+	reqBody := `{"server-addr":"127.0.0.1","server-udp-port":59999,"size":1,"duration":1,"bandwidth":1024,"verbose":false,"use-tls":false,"use-ipv6":false}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/udp", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -357,7 +360,7 @@ func TestHTTPHandlerDiscoverMTU(t *testing.T) {
 	a := NewAPI(authManager)
 	handler := a.HTTPHandler()
 
-	reqBody := `{"server_addr":"127.0.0.1","server_port":59999,"verbose":false,"use_tls":false,"use_ipv6":false}`
+	reqBody := `{"server-addr":"127.0.0.1","server-port":59999,"verbose":false,"use-tls":false,"use-ipv6":false}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/mtu", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()
@@ -378,20 +381,20 @@ func TestHTTPHandlerRunFullTest(t *testing.T) {
 	handler := a.HTTPHandler()
 
 	reqBody := `{
-		"server_addr":"127.0.0.1",
-		"server_tcp_port":59999,
-		"server_udp_port":59998,
-		"server_quic_port":59997,
-		"run_tcp":true,
-		"run_udp":true,
-		"run_mtu":true,
+		"server-addr":"127.0.0.1",
+		"server-tcp-port":59999,
+		"server-udp-port":59998,
+		"server-quic-port":59997,
+		"run-tcp":true,
+		"run-udp":true,
+		"run-mtu":true,
 		"parallel":1,
 		"duration":1,
-		"tcp_buffer_size":1024,
-		"udp_bandwidth":1024,
+		"tcp-buffer-size":1024,
+		"udp-bandwidth":1024,
 		"verbose":false,
-		"use_tls":false,
-		"use_ipv6":false
+		"use-tls":false,
+		"use-ipv6":false
 	}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/full", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
@@ -450,7 +453,7 @@ func TestServerWithEmptyAPIKey(t *testing.T) {
 	}
 	a := NewAPI(authManager)
 
-	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, false, false, "", "")
+	err = a.StartServer(context.Background(), "127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err != nil {
 		t.Fatalf("Failed to start server with empty API key: %v", err)
 	}

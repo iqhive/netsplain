@@ -222,10 +222,12 @@ func ExportResultsToFile(summary *TestSummary, filename string) error {
 }
 
 type SuitabilityInput struct {
-	LatencyMs      float64
-	JitterMs       float64
-	LossPct        float64
-	ThroughputMbps float64
+	LatencyMs float64
+	JitterMs  float64
+	LossPct   float64
+	// Mean throughput in each direction, in megabits per second.
+	ThroughputDownlinkMbps float64
+	ThroughputUplinkMbps   float64
 }
 
 // ComputeBaselineAndLoaded returns mean idle and loaded latency in milliseconds. It computes their difference when both means are positive.
@@ -254,11 +256,11 @@ func SuitabilityFromMetrics(in SuitabilityInput) map[string]string {
 		return "POOR"
 	}
 
-	result["web"] = ok(in.LatencyMs < 200)
-	result["audio"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 2)
-	result["video_conf"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 2)
-	result["4k"] = ok(in.LatencyMs < 200 && in.LossPct < 1 && in.ThroughputMbps >= 25)
-	result["gaming"] = ok(in.LatencyMs < 60 && in.JitterMs < 20 && in.LossPct < 1)
+	result["web"] = ok(in.LatencyMs < 200 && in.LossPct < 3 && in.ThroughputDownlinkMbps >= 2)
+	result["audio"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 1)
+	result["video_conf"] = ok(in.LatencyMs < 200 && in.JitterMs < 50 && in.LossPct < 2 && in.ThroughputDownlinkMbps >= 2 && in.ThroughputUplinkMbps >= 1)
+	result["4k"] = ok(in.LatencyMs < 200 && in.LossPct < 1 && in.ThroughputDownlinkMbps >= 25)
+	result["gaming"] = ok(in.LatencyMs < 60 && in.JitterMs < 10 && in.LossPct < 1 && in.ThroughputDownlinkMbps >= 2 && in.ThroughputUplinkMbps >= 2)
 
 	return result
 }

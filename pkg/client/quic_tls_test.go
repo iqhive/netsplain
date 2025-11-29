@@ -74,7 +74,7 @@ func TestQUICWithTLS(t *testing.T) {
 	listener, port := startQUICServer(t)
 	defer listener.Close()
 
-	c := NewClient("127.0.0.1", 5201, 5202, port, 53, "8.8.8.8", true, true, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, port, 53, "8.8.8.8", true, true, false, false, true, nil)
 	t.Logf("Starting QUIC test with port %d", port)
 
 	result, err := c.RunQUICTest(common.QUICTestParams{

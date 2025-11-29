@@ -86,7 +86,7 @@ func TestTLSServer(t *testing.T) {
 	defer os.Remove(certFile)
 	defer os.Remove(keyFile)
 
-	server := NewServer("127.0.0.1", 0, 0, 0, true, true, certFile, keyFile)
+	server := NewServer("127.0.0.1", 0, 0, 0, 0, true, true, certFile, keyFile)
 	if err := server.Start(); err != nil {
 		t.Fatalf("Failed to start TLS server: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestTLSServer(t *testing.T) {
 		}
 	}()
 
-	port := server.tcpListener.Addr().(*net.TCPAddr).Port
+	port := server.GetTLSPort()
 
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: true,
@@ -113,7 +113,7 @@ func TestTLSServer(t *testing.T) {
 }
 
 func TestQUICListenerInitialization(t *testing.T) {
-	server := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
+	server := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := server.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}

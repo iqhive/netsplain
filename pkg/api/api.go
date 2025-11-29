@@ -28,12 +28,12 @@ func NewAPI(authManager *auth.AuthManager) *API {
 	return &API{authManager: authManager}
 }
 
-func (a *API) StartServer(ctx context.Context, address string, tcpPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
+func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
 	if a.server != nil {
 		return fmt.Errorf("server already running")
 	}
 
-	a.server = server.NewServer(address, tcpPort, udpPort, quicPort, verbose, useTLS, tlsCertFile, tlsKeyFile)
+	a.server = server.NewServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, tlsCertFile, tlsKeyFile)
 	return a.server.Start()
 }
 
@@ -48,36 +48,37 @@ func (a *API) StopServer() error {
 	return err
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunTCPTestWithProgress(common.TCPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
 		Parallel:    parallel,
 		Duration:    duration,
 		BufferSize:  bufferSize,
-	}, nil)
+		UseTLS:      useTLS,
+	}, nil, nil)
 }
 
 func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+	a.client = client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunUDPTestWithProgress(common.UDPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
 		Duration:    duration,
 		Bandwidth:   bandwidth,
-	}, nil)
+	}, nil, nil)
 }
 
 // DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
 func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+	a.client = client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.DiscoverMTUWithProgress(nil)
 }
 
 // RunTCPFastOpenMTUTest runs TCP Fast Open measurements with a range of MTU sizes.
 func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+	a.client = client.NewClient(serverAddr, serverTCPPort, 0, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunTCPFastOpenMTUTest(common.TCPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
@@ -91,7 +92,7 @@ func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serv
 
 // RunDNSTest queries the specified DNS server for the requested record and measures lookup times.
 func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, queries int, serial int, parallel int, recordType string, recordName string, verbose bool) (*common.TestResult, error) {
-	a.client = client.NewClient("", 0, 0, 0, dnsPort, dnsServer, verbose, false, false, false, true, nil)
+	a.client = client.NewClient("", 0, 0, 0, 0, dnsPort, dnsServer, verbose, false, false, false, true, nil)
 	return a.client.RunDNSTestWithProgress(common.DNSTestParams{
 		Queries:    queries,
 		Serial:     serial,
@@ -103,7 +104,7 @@ func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, que
 
 // RunHTTPTest sends the requested HTTP method to the supplied URL and measures the responses.
 func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payload string, payloadFile string, queries int, serial int, parallel int, verbose bool) (*common.TestResult, error) {
-	a.client = client.NewClient("", 0, 0, 0, 53, "8.8.8.8", verbose, false, false, false, true, nil)
+	a.client = client.NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", verbose, false, false, false, true, nil)
 	return a.client.RunHTTPTestWithProgress(common.HTTPTestParams{
 		Method:      method,
 		URL:         url,
@@ -116,37 +117,42 @@ func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payloa
 }
 
 // RunQoSTest sends marked traffic to the UDP listener to measure how the path treats DSCP.
-func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, numDSCPPackets int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunQoSTestWithProgress(common.QoSTestParams{
-		Mode:      mode,
-		DSCP:      dscp,
-		Duration:  duration,
-		Bandwidth: bandwidth,
+		Mode:           mode,
+		DSCP:           dscp,
+		Duration:       duration,
+		Bandwidth:      bandwidth,
+		NumDSCPPackets: numDSCPPackets,
 	}, nil)
 }
 
 // RunBufferbloatTest measures the change in probe latency when traffic loads the path.
-func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverUDPPort int, serverQUICPort int, duration int, probeHz int, bandwidth int, packetSize int, proto string, enablePCAP bool, downlink bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	a.client = client.NewClient(serverAddr, 0, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, duration int, probeHz int, bandwidth int, packetSize int, protoLoad string, protoTest string, enablePCAP bool, uplink bool, downlink bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+	a.client = client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 	return a.client.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
 		Duration:        duration,
 		BaselineProbeHz: probeHz,
 		LoadBandwidth:   bandwidth,
 		LoadPacketSize:  packetSize,
-		Proto:           proto,
+		ProtoTest:       protoTest,
+		ProtoLoad:       protoLoad,
 		EnablePCAP:      enablePCAP,
+		Uplink:          uplink,
 		Downlink:        downlink,
 	}, nil)
 }
-func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverUDPPort int, serverQUICPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
-	a.client = client.NewClient(serverAddr, serverTCPPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
+func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
+	a.client = client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil)
 
 	summary := &common.TestSummary{
 		ServerAddress:  serverAddr,
 		ServerTCPPort:  serverTCPPort,
+		ServerTLSPort:  serverTLSPort,
 		ServerUDPPort:  serverUDPPort,
 		ServerQUICPort: serverQUICPort,
+		ServerDNSPort:  serverDNSPort,
 		StartTime:      time.Now(),
 	}
 
@@ -210,6 +216,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				BufferSize:  tcpBufferSize,
 				UseFastOpen: true,
 				MTUHint:     mtuHint,
+				UseTLS:      true,
 			})
 			if err == nil && tlsFastOpenResult != nil {
 				tlsFastOpenResult.Type = common.TLSFastOpenTest
@@ -273,13 +280,14 @@ func (a *API) HTTPHandler() http.Handler {
 
 		var params struct {
 			Address     string `json:"address"`
-			TCPPort     int    `json:"tcp_port"`
-			UDPPort     int    `json:"udp_port"`
-			QUICPort    int    `json:"quic_port"`
+			TCPPort     int    `json:"tcp-port"`
+			TLSPort     int    `json:"tls-port"`
+			UDPPort     int    `json:"udp-port"`
+			QUICPort    int    `json:"quic-port"`
 			Verbose     bool   `json:"verbose"`
-			UseTLS      bool   `json:"use_tls"`
-			TLSCertFile string `json:"tls_cert_file"`
-			TLSKeyFile  string `json:"tls_key_file"`
+			UseTLS      bool   `json:"use-tls"`
+			TLSCertFile string `json:"tls-cert-file"`
+			TLSKeyFile  string `json:"tls-key-file"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -287,7 +295,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		if err := a.StartServer(r.Context(), params.Address, params.TCPPort, params.UDPPort, params.QUICPort, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
+		if err := a.StartServer(r.Context(), params.Address, params.TCPPort, params.TLSPort, params.UDPPort, params.QUICPort, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -322,18 +330,19 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr     string          `json:"server_addr"`
-			ServerTCPPort  int             `json:"server_tcp_port"`
-			ServerUDPPort  int             `json:"server_udp_port"`
-			ServerQUICPort int             `json:"server_quic_port"`
+			ServerAddr     string          `json:"server-addr"`
+			ServerTCPPort  int             `json:"server-tcp-port"`
+			ServerTLSPort  int             `json:"server-tls-port"`
+			ServerUDPPort  int             `json:"server-udp-port"`
+			ServerQUICPort int             `json:"server-quic-port"`
 			Size           common.TestSize `json:"size"`
-			PayloadSize    int             `json:"payload_size"`
+			PayloadSize    int             `json:"payload-size"`
 			Parallel       int             `json:"parallel"`
 			Duration       int             `json:"duration"`
-			BufferSize     int             `json:"buffer_size"`
+			BufferSize     int             `json:"buffer-size"`
 			Verbose        bool            `json:"verbose"`
-			UseTLS         bool            `json:"use_tls"`
-			UseIPv6        bool            `json:"use_ipv6"`
+			UseTLS         bool            `json:"use-tls"`
+			UseIPv6        bool            `json:"use-ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -345,6 +354,7 @@ func (a *API) HTTPHandler() http.Handler {
 			r.Context(),
 			params.ServerAddr,
 			params.ServerTCPPort,
+			params.ServerTLSPort,
 			params.Size,
 			params.PayloadSize,
 			params.Parallel,
@@ -373,17 +383,18 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr     string          `json:"server_addr"`
-			ServerTCPPort  int             `json:"server_tcp_port"`
-			ServerUDPPort  int             `json:"server_udp_port"`
-			ServerQUICPort int             `json:"server_quic_port"`
+			ServerAddr     string          `json:"server-addr"`
+			ServerTCPPort  int             `json:"server-tcp-port"`
+			ServerTLSPort  int             `json:"server-tls-port"`
+			ServerUDPPort  int             `json:"server-udp-port"`
+			ServerQUICPort int             `json:"server-quic-port"`
 			Size           common.TestSize `json:"size"`
-			PayloadSize    int             `json:"payload_size"`
+			PayloadSize    int             `json:"payload-size"`
 			Duration       int             `json:"duration"`
 			Bandwidth      int             `json:"bandwidth"`
 			Verbose        bool            `json:"verbose"`
-			UseTLS         bool            `json:"use_tls"`
-			UseIPv6        bool            `json:"use_ipv6"`
+			UseTLS         bool            `json:"use-tls"`
+			UseIPv6        bool            `json:"use-ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -436,7 +447,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		a.client = client.NewClient(params.ServerAddr, 0, 0, params.ServerQUICPort, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil)
+		a.client = client.NewClient(params.ServerAddr, 0, 0, 0, params.ServerQUICPort, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil)
 		result, err := a.client.RunQUICTest(common.QUICTestParams{
 			Size:     params.Size,
 			Duration: params.Duration,
@@ -488,7 +499,7 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(map[string]int{"mtu": mtu, "mtu_hint": params.MTUHint}); err != nil {
+		if err := json.NewEncoder(w).Encode(map[string]int{"mtu": mtu, "mtu-hint": params.MTUHint}); err != nil {
 			log.Printf("Error encoding response: %v", err)
 		}
 	})
@@ -502,6 +513,7 @@ func (a *API) HTTPHandler() http.Handler {
 		var params struct {
 			ServerAddr    string          `json:"server_addr"`
 			ServerTCPPort int             `json:"server_tcp_port"`
+			ServerTLSPort int             `json:"server_tls_port"`
 			Size          common.TestSize `json:"size"`
 			Parallel      int             `json:"parallel"`
 			Duration      int             `json:"duration"`
@@ -517,7 +529,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		a.client = client.NewClient(params.ServerAddr, params.ServerTCPPort, 0, 0, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil)
+		a.client = client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil)
 		result, err := a.client.RunTCPTest(common.TCPTestParams{
 			Size:        params.Size,
 			Parallel:    params.Parallel,
@@ -548,6 +560,7 @@ func (a *API) HTTPHandler() http.Handler {
 		var params struct {
 			ServerAddr    string          `json:"server_addr"`
 			ServerTCPPort int             `json:"server_tcp_port"`
+			ServerTLSPort int             `json:"server_tls_port"`
 			Size          common.TestSize `json:"size"`
 			Parallel      int             `json:"parallel"`
 			Duration      int             `json:"duration"`
@@ -564,7 +577,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		a.client = client.NewClient(params.ServerAddr, params.ServerTCPPort, 0, 0, 53, "8.8.8.8", params.Verbose, true, params.UseIPv6, params.TLSVerifyCert, params.SessionResume, nil)
+		a.client = client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, true, params.UseIPv6, params.TLSVerifyCert, params.SessionResume, nil)
 		result, err := a.client.RunTCPTest(common.TCPTestParams{
 			Size:        params.Size,
 			Parallel:    params.Parallel,
@@ -642,12 +655,13 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr  string `json:"server_addr"`
-			ServerPort  int    `json:"server_port"`
-			OriginalMSS int    `json:"original_mss"`
-			MaxTTL      int    `json:"max_ttl"`
-			Verbose     bool   `json:"verbose"`
-			UseIPv6     bool   `json:"use_ipv6"`
+			ServerAddr    string `json:"server_addr"`
+			ServerTCPPort int    `json:"server_tcp_port"`
+			ServerTLSPort int    `json:"server_tls_port"`
+			OriginalMSS   int    `json:"original_mss"`
+			MaxTTL        int    `json:"max_ttl"`
+			Verbose       bool   `json:"verbose"`
+			UseIPv6       bool   `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -662,7 +676,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.MaxTTL = 30
 		}
 
-		a.client = client.NewClient(params.ServerAddr, params.ServerPort, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil)
+		a.client = client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil)
 		result, err := a.client.RunMSSClampTest(common.MSSClampTestParams{
 			OriginalMSS: params.OriginalMSS,
 			MaxTTL:      params.MaxTTL,
@@ -686,14 +700,14 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			DNSServer  string `json:"dns_server"`
-			DNSPort    int    `json:"dns_port"`
-			Queries    int    `json:"queries"`
-			Serial     int    `json:"serial"`
-			Parallel   int    `json:"parallel"`
-			RecordType string `json:"record_type"`
-			RecordName string `json:"record_name"`
-			Verbose    bool   `json:"verbose"`
+			DNSServerIP   string `json:"dns_server_ip"`
+			DNSServerPort int    `json:"dns_server_port"`
+			Queries       int    `json:"queries"`
+			Serial        int    `json:"serial"`
+			Parallel      int    `json:"parallel"`
+			RecordType    string `json:"record_type"`
+			RecordName    string `json:"record_name"`
+			Verbose       bool   `json:"verbose"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -703,8 +717,8 @@ func (a *API) HTTPHandler() http.Handler {
 
 		result, err := a.RunDNSTest(
 			r.Context(),
-			params.DNSServer,
-			params.DNSPort,
+			params.DNSServerIP,
+			params.DNSServerPort,
 			params.Queries,
 			params.Serial,
 			params.Parallel,
@@ -776,15 +790,16 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr    string `json:"server_addr"`
-			ServerUDPPort int    `json:"server_udp_port"`
-			Mode          string `json:"mode"`
-			DSCP          int    `json:"dscp"`
-			Duration      int    `json:"duration"`
-			Bandwidth     int    `json:"bandwidth"`
-			Verbose       bool   `json:"verbose"`
-			UseTLS        bool   `json:"use_tls"`
-			UseIPv6       bool   `json:"use_ipv6"`
+			ServerAddr     string `json:"server_addr"`
+			ServerUDPPort  int    `json:"server_udp_port"`
+			Mode           string `json:"mode"`
+			DSCP           int    `json:"dscp"`
+			Duration       int    `json:"duration"`
+			Bandwidth      int    `json:"bandwidth"`
+			NumDSCPPackets int    `json:"num_dscp_packets"`
+			Verbose        bool   `json:"verbose"`
+			UseTLS         bool   `json:"use_tls"`
+			UseIPv6        bool   `json:"use_ipv6"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -794,6 +809,9 @@ func (a *API) HTTPHandler() http.Handler {
 
 		if params.Mode == "" {
 			params.Mode = "disabled"
+		}
+		if params.NumDSCPPackets <= 0 {
+			params.NumDSCPPackets = 8
 		}
 
 		if params.Mode != "disabled" && params.Mode != "default" && params.Mode != "specific" && params.Mode != "full" {
@@ -814,6 +832,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.DSCP,
 			params.Duration,
 			params.Bandwidth,
+			params.NumDSCPPackets,
 			params.Verbose,
 			params.UseTLS,
 			params.UseIPv6,
@@ -828,6 +847,8 @@ func (a *API) HTTPHandler() http.Handler {
 				}
 				var params struct {
 					ServerAddr     string `json:"server_addr"`
+					ServerTCPPort  int    `json:"server_tcp_port"`
+					ServerTLSPort  int    `json:"server_tls_port"`
 					ServerUDPPort  int    `json:"server_udp_port"`
 					ServerQUICPort int    `json:"server_quic_port"`
 					Duration       int    `json:"duration"`
@@ -835,7 +856,10 @@ func (a *API) HTTPHandler() http.Handler {
 					Bandwidth      int    `json:"bandwidth"`
 					PacketSize     int    `json:"packet_size"`
 					Proto          string `json:"proto"`
+					ProtoLoad      string `json:"proto_load"`
+					ProtoTest      string `json:"proto_test"`
 					EnablePCAP     bool   `json:"enable_pcap"`
+					Uplink         bool   `json:"uplink"`
 					Downlink       bool   `json:"downlink"`
 					Verbose        bool   `json:"verbose"`
 					UseTLS         bool   `json:"use_tls"`
@@ -848,14 +872,18 @@ func (a *API) HTTPHandler() http.Handler {
 				result, err := a.RunBufferbloatTest(
 					r.Context(),
 					params.ServerAddr,
+					params.ServerTCPPort,
+					params.ServerTLSPort,
 					params.ServerUDPPort,
 					params.ServerQUICPort,
 					params.Duration,
 					params.ProbeHz,
 					params.Bandwidth,
 					params.PacketSize,
-					params.Proto,
+					params.ProtoLoad,
+					params.ProtoTest,
 					params.EnablePCAP,
+					params.Uplink,
 					params.Downlink,
 					params.Verbose,
 					params.UseTLS,
@@ -889,8 +917,10 @@ func (a *API) HTTPHandler() http.Handler {
 		var params struct {
 			ServerAddr     string `json:"server_addr"`
 			ServerTCPPort  int    `json:"server_tcp_port"`
+			ServerTLSPort  int    `json:"server_tls_port"`
 			ServerUDPPort  int    `json:"server_udp_port"`
 			ServerQUICPort int    `json:"server_quic_port"`
+			ServerDNSPort  int    `json:"server_dns_port"`
 			RunTCP         bool   `json:"run_tcp"`
 			RunUDP         bool   `json:"run_udp"`
 			RunMTU         bool   `json:"run_mtu"`
@@ -912,8 +942,10 @@ func (a *API) HTTPHandler() http.Handler {
 			r.Context(),
 			params.ServerAddr,
 			params.ServerTCPPort,
+			params.ServerTLSPort,
 			params.ServerUDPPort,
 			params.ServerQUICPort,
+			params.ServerDNSPort,
 			params.RunTCP,
 			params.RunUDP,
 			params.RunMTU,
@@ -1107,7 +1139,7 @@ func (a *API) handleGenerateKey(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
-		"api_key":     key,
+		"api-key":     key,
 		"role":        req.Role,
 		"description": req.Description,
 	}); err != nil {
@@ -1177,37 +1209,38 @@ func (a *API) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	config := map[string]interface{}{
-		"server_address":    "0.0.0.0",
-		"tcp_port":          5201,
-		"udp_port":          5202,
-		"quic_port":         5203,
+		"server-address":    "0.0.0.0",
+		"tcp-port":          5201,
+		"tls-port":          5202,
+		"udp-port":          5201,
+		"quic-port":         5202,
 		"duration":          10,
 		"parallel":          1,
-		"tcp_buffer":        128,
-		"udp_packet":        1400,
-		"udp_bandwidth":     1000,
-		"use_tls":           false,
-		"tls_cert":          "",
-		"tls_key":           "",
-		"use_ipv6":          true,
-		"dns_server":        "8.8.8.8",
-		"dns_port":          53,
-		"dns_queries":       10,
-		"dns_serial":        1,
-		"dns_parallel":      5,
-		"dns_record_type":   "A",
-		"dns_record_name":   "www.google.com",
-		"http_method":       "GET",
-		"http_url":          "https://www.google.com",
-		"http_payload":      "",
-		"http_payload_file": "",
-		"http_queries":      10,
-		"http_serial":       1,
-		"http_parallel":     5,
-		"qos_mode":          "disabled",
-		"qos_dscp":          0,
-		"qos_bandwidth":     100,
-		"json_output":       false,
+		"tcp-buffer":        128,
+		"udp-packet":        1400,
+		"udp-bandwidth":     1000,
+		"use-tls":           false,
+		"tls-cert":          "",
+		"tls-key":           "",
+		"use-ipv6":          true,
+		"dns-server-ip":     "8.8.8.8",
+		"dns-server-port":   53,
+		"dns-queries":       10,
+		"dns-serial":        1,
+		"dns-parallel":      5,
+		"dns-record-type":   "A",
+		"dns-record-name":   "www.google.com",
+		"http-method":       "GET",
+		"http-url":          "https://www.google.com",
+		"http-payload":      "",
+		"http-payload-file": "",
+		"http-queries":      10,
+		"http-serial":       1,
+		"http-parallel":     5,
+		"qos-mode":          "disabled",
+		"qos-dscp":          0,
+		"qos-bandwidth":     100,
+		"json-output":       false,
 		"verbose":           false,
 	}
 
@@ -1231,11 +1264,11 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sensitiveFields := map[string]bool{
-		"api_key":        true,
-		"api_admin_key":  true,
-		"api_address":    true,
-		"api_rate_limit": true,
-		"api_audit_log":  true,
+		"api-key":        true,
+		"api-admin-key":  true,
+		"api-address":    true,
+		"api-rate-limit": true,
+		"api-audit-log":  true,
 	}
 
 	for field := range configUpdate {
@@ -1259,7 +1292,8 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		"tls_cert":          true,
 		"tls_key":           true,
 		"use_ipv6":          true,
-		"dns_server":        true,
+		"dns_server_ip":     true,
+		"dns_server_port":   true,
 		"dns_port":          true,
 		"dns_queries":       true,
 		"dns_serial":        true,
@@ -1332,4 +1366,28 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Error encoding config update response: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
+}
+
+func (a *API) RunTestsWithRequest(ctx context.Context, testReq *common.TestRequest) (*common.MultiTestResults, error) {
+	if a.client == nil {
+		a.client = client.NewClient(
+			testReq.ServerAddr, testReq.ServerTCPPort, testReq.ServerTLSPort,
+			testReq.ServerUDPPort, testReq.ServerQUICPort, testReq.DNSServerPort,
+			testReq.DNSServerIP, testReq.Verbose, testReq.UseTLS, testReq.UseIPv6,
+			testReq.TLSVerifyCert, testReq.TLSSessionResume, nil,
+		)
+	}
+	return a.client.RunTestsWithRequest(testReq)
+}
+
+func (a *API) RunSingleTestWithRequest(ctx context.Context, testReq *common.TestRequest) (*common.TestResult, error) {
+	if a.client == nil {
+		a.client = client.NewClient(
+			testReq.ServerAddr, testReq.ServerTCPPort, testReq.ServerTLSPort,
+			testReq.ServerUDPPort, testReq.ServerQUICPort, testReq.DNSServerPort,
+			testReq.DNSServerIP, testReq.Verbose, testReq.UseTLS, testReq.UseIPv6,
+			testReq.TLSVerifyCert, testReq.TLSSessionResume, nil,
+		)
+	}
+	return a.client.RunSingleTestWithRequest(testReq)
 }

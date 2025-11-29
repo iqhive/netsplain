@@ -14,13 +14,13 @@ func TestIPv6Measurement(t *testing.T) {
 		t.Skipf("IPv6 loopback unavailable: %v", err)
 	}
 	probe.Close()
-	s := NewServer("::1", 0, 0, 0, false, false, "", "")
+	s := NewServer("::1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
 	defer s.Stop()
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
-	c := client.NewClient("::1", port, 0, 0, 53, "127.0.0.1", false, false, true, false, false, nil)
+	c := client.NewClient("::1", port, 0, 0, 0, 53, "127.0.0.1", false, false, true, false, false, nil)
 	r, err := c.RunTCPTest(common.TCPTestParams{Size: common.SmallTest, Parallel: 1, Duration: 1, BufferSize: 128})
 	if err != nil {
 		t.Fatalf("measure TCP throughput: %v", err)

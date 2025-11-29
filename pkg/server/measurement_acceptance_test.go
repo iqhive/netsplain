@@ -15,17 +15,20 @@ func TestMeasurementAcceptance(t *testing.T) {
 			if encrypted {
 				cert, key = generateSelfSignedCert(t)
 			}
-			s := NewServer("127.0.0.1", 0, 0, 0, false, encrypted, cert, key)
+			s := NewServer("127.0.0.1", 0, 0, 0, 0, false, encrypted, cert, key)
 			if err := s.Start(); err != nil {
 				t.Fatalf("start measurement server: %v", err)
 			}
 			defer s.Stop()
 			tlsPort := 0
 			_ = tlsPort
+			if s.tlsListener != nil {
+				tlsPort = s.tlsListener.Addr().(*net.TCPAddr).Port
+			}
 			tcpPort := s.tcpListener.Addr().(*net.TCPAddr).Port
 			udpPort := s.udpConn.LocalAddr().(*net.UDPAddr).Port
 			_ = udpPort
-			c := client.NewClient("127.0.0.1", tcpPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
+			c := client.NewClient("127.0.0.1", tcpPort, tlsPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
 			result, err := c.RunTCPTest(common.TCPTestParams{Size: common.SmallTest, Parallel: 1, Duration: 1, BufferSize: 128})
 			if err != nil {
 				t.Fatalf("measure TCP throughput: %v", err)
@@ -34,7 +37,7 @@ func TestMeasurementAcceptance(t *testing.T) {
 				t.Fatalf("empty TCP measurement: %+v", result)
 			}
 			if !encrypted {
-				c = client.NewClient("127.0.0.1", udpPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
+				c = client.NewClient("127.0.0.1", udpPort, tlsPort, udpPort, 0, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
 				result, err = c.RunUDPTest(common.UDPTestParams{Size: common.SmallTest, Duration: 1, Bandwidth: 1})
 				if err != nil {
 					t.Fatalf("measure UDP throughput: %v", err)
@@ -45,7 +48,7 @@ func TestMeasurementAcceptance(t *testing.T) {
 			}
 			if !encrypted {
 				quicPort := s.quicListener.Addr().(*net.UDPAddr).Port
-				c = client.NewClient("127.0.0.1", tcpPort, udpPort, quicPort, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
+				c = client.NewClient("127.0.0.1", tcpPort, tlsPort, udpPort, quicPort, 53, "127.0.0.1", false, encrypted, false, false, true, nil)
 				result, err = c.RunQUICTest(common.QUICTestParams{Size: common.SmallTest, Duration: 1})
 				if err != nil {
 					t.Fatalf("measure QUIC throughput: %v", err)

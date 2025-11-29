@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -59,7 +60,7 @@ func main() {
 	fmt.Println("  Run UDP test:   netsplain --client 192.168.1.10 --udp")
 	fmt.Println("  Run QUIC test:  netsplain --client 192.168.1.10 --quic")
 	fmt.Println("  Run MTU test:   netsplain --client 192.168.1.10 --mtu_discovery")
-	fmt.Println("  Run DNS test:   netsplain --client 192.168.1.10 --dns --dns_server 8.8.8.8 --dns_queries 20")
+	fmt.Println("  Run DNS test:   netsplain --client 192.168.1.10 --dns --dns_server_ip 8.8.8.8 --dns_queries 20")
 	fmt.Println("  Run HTTP test:  netsplain --client --http --http_method GET --http_url https://httpbin.org/get")
 	fmt.Println("  Run QoS test:   netsplain --client 192.168.1.10 --qos --qos_mode full")
 	fmt.Println("  Run QoS DSCP:   netsplain --client 192.168.1.10 --qos --qos_mode specific --qos_dscp 46")
@@ -81,25 +82,33 @@ func printBanner() {
 }
 
 func runServer(cfg *config.Config) {
-	fmt.Printf("Starting NetSplain server on %s:%d/%d/%d\n", cfg.ServerAddress(), cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort())
+	fmt.Printf("Starting NetSplain server on %s:%d (TCP), %s:%d (TLS), %s:%d (UDP), %s:%d (QUIC)\n",
+		cfg.ServerAddress(), cfg.TCPPort(), cfg.ServerAddress(), cfg.TLSPort(), cfg.ServerAddress(), cfg.UDPPort(), cfg.ServerAddress(), cfg.QUICPort())
 
 	if cfg.UseTLS() {
 		fmt.Println("TLS encryption enabled")
 	}
 
-	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
+	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
 	if err := s.Start(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
 
-	if cfg.PCAPExport() != "" {
-		enabledTests := []common.TestType{common.TCPTest, common.UDPTest, common.QUICTest}
-		switch err := s.StartPCAPCapture(cfg.PCAPExport(), enabledTests); {
-		case err != nil:
-			log.Printf("Failed to start server PCAP capture: %v", err)
+	{
+		pcapPath := cfg.PCAPExport()
+		if pcapPath == "" && cfg.PCAPAuto() {
+			base := fmt.Sprintf("netsplain_server_%d.pcap", time.Now().Unix())
+			pcapPath = fmt.Sprintf("%s/%s", os.TempDir(), base)
+		}
+		if pcapPath != "" {
+			enabledTests := []common.TestType{common.TCPTest, common.UDPTest, common.QUICTest}
+			switch err := s.StartPCAPCapture(pcapPath, enabledTests); {
+			case err != nil:
+				log.Printf("Failed to start server PCAP capture: %v", err)
 
-		case cfg.Verbose():
-			fmt.Printf("Started server PCAP capture to %s\n", cfg.PCAPExport())
+			case cfg.Verbose():
+				fmt.Printf("Started server PCAP capture to %s\n", pcapPath)
+			}
 		}
 	}
 
@@ -130,7 +139,7 @@ func runServer(cfg *config.Config) {
 
 	fmt.Println("\nShutting down server...")
 
-	if cfg.PCAPExport() != "" {
+	if s.IsPCAPActive() {
 		switch err := s.StopPCAPCapture(); {
 		case err != nil:
 			log.Printf("Failed to stop server PCAP capture: %v", err)
@@ -179,13 +188,13 @@ func runClient(cfg *config.Config) {
 	if cfg.Client() != "" {
 		switch {
 		case ipv4.IsValid() && ipv6.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv4 (%s) and IPv6 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String(), ipv6.String())
+			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv4 (%s) and IPv6 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String(), ipv6.String())
 
 		case ipv4.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv4 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String())
+			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv4 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String())
 
 		case ipv6.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d), IPv6 (%s)\n", host, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), ipv6.String())
+			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv6 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv6.String())
 
 		default:
 			iqlog.Fatal("NetSplain client mode requires valid hostname or IP")
@@ -203,6 +212,7 @@ func runClient(cfg *config.Config) {
 	var summary common.TestSummary
 	summary.ServerAddress = host
 	summary.ServerTCPPort = cfg.TCPPort()
+	summary.ServerTLSPort = cfg.TLSPort()
 	summary.ServerUDPPort = cfg.UDPPort()
 	summary.ServerQUICPort = cfg.QUICPort()
 	summary.StartTime = time.Now()
@@ -217,8 +227,13 @@ func runClient(cfg *config.Config) {
 	if cfg.TLSFastOpenTest() {
 		enabledTests = append(enabledTests, common.TLSFastOpenTest)
 	}
-	if cfg.MTUDiscovery() {
+	mtuHint := cfg.MTUHint()
+	switch {
+	case cfg.MTUDiscovery() && cfg.MTU() == 0:
 		enabledTests = append(enabledTests, common.MTUTest)
+
+	case cfg.MTU() > 0:
+		mtuHint = cfg.MTU()
 	}
 	if cfg.UDPTest() {
 		enabledTests = append(enabledTests, common.UDPTest)
@@ -238,8 +253,10 @@ func runClient(cfg *config.Config) {
 	if cfg.QoSTest() {
 		enabledTests = append(enabledTests, common.QoSTest)
 	}
-	if len(enabledTests) == 0 {
-		enabledTests = append(enabledTests, common.MTUTest)
+	if len(enabledTests) == 0 && cfg.AllTests() {
+		if cfg.MTU() == 0 {
+			enabledTests = append(enabledTests, common.MTUTest)
+		}
 		enabledTests = append(enabledTests, common.QoSTest)
 		enabledTests = append(enabledTests, common.DNSTest)
 		enabledTests = append(enabledTests, common.TCPFastOpenTest)
@@ -247,12 +264,13 @@ func runClient(cfg *config.Config) {
 		enabledTests = append(enabledTests, common.UDPTest)
 		enabledTests = append(enabledTests, common.QUICTest)
 		enabledTests = append(enabledTests, common.HTTPTest)
+		enabledTests = append(enabledTests, common.BufferbloatTest)
 	}
 
 	switch {
 	case cfg.Client() == "" && (testEnabled(enabledTests, common.DNSTest) || testEnabled(enabledTests, common.HTTPTest)):
 		fmt.Println("Running standalone DNS/HTTP tests...")
-		c := client.NewClient("", 0, 0, 0, cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
+		c := client.NewClient("", 0, 0, 0, 0, cfg.DNSServerPort(), cfg.DNSServerIP(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
 		if testEnabled(enabledTests, common.DNSTest) {
 			fmt.Println("\nRunning DNS tests...")
@@ -273,7 +291,7 @@ func runClient(cfg *config.Config) {
 			}
 		}
 
-		if testEnabled(enabledTests, common.HTTPTest) {
+		if testEnabled(enabledTests, common.HTTPTest) && cfg.HTTPURL() != "" {
 			fmt.Println("\nRunning HTTP tests...")
 			result, err := c.RunHTTPTest(common.HTTPTestParams{
 				Method:      cfg.HTTPMethod(),
@@ -309,46 +327,120 @@ func runClient(cfg *config.Config) {
 			}{"IPv6", ipv6.String()})
 		}
 
-		mtuHint := cfg.MTUHint()
-
 		for _, a := range addresses {
 			if a.addr == "<invalid>" || a.addr == "" {
 				continue
 			}
 			fmt.Printf("\n--- Testing %s address: %s ---\n", a.label, a.addr)
-			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSPort(), cfg.DNSServer(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
+			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSServerPort(), cfg.DNSServerIP(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
-			if cfg.PCAPExport() != "" {
-				switch err := c.StartPCAPCapture(cfg.PCAPExport(), enabledTests); {
-				case err != nil:
-					log.Printf("Failed to start PCAP capture: %v", err)
-
-				case cfg.Verbose():
-					fmt.Printf("Started PCAP capture to %s\n", cfg.PCAPExport())
+			{
+				pcapPath := cfg.PCAPExport()
+				if pcapPath == "" && cfg.PCAPAuto() {
+					base := fmt.Sprintf("netsplain_client_%s_%d.pcap", strings.ToLower(a.label), time.Now().Unix())
+					pcapPath = fmt.Sprintf("%s/%s", os.TempDir(), base)
 				}
-			}
+				if pcapPath != "" {
+					switch err := c.StartPCAPCapture(pcapPath, enabledTests); {
+					case err != nil:
+						log.Printf("Failed to start PCAP capture: %v", err)
 
-			if testEnabled(enabledTests, common.MTUTest) {
-				fmt.Println("\nRunning MTU discovery...")
-				mtu, err := c.DiscoverMTU()
-				switch {
-				case err != nil:
-					log.Printf("MTU discovery failed for %s: %v", a.label, err)
-
-				default:
-					result := common.TestResult{
-						Type:      common.MTUTest,
-						MTU:       mtu,
-						StartTime: time.Now(),
-						EndTime:   time.Now(),
-					}
-					summary.Results = append(summary.Results, result)
-					fmt.Printf("✓ MTU discovery completed\n")
-					if mtuHint == 0 {
-						mtuHint = mtu
+					case cfg.Verbose():
+						fmt.Printf("Started PCAP capture to %s\n", pcapPath)
 					}
 				}
 			}
+
+			fmt.Println("\n--- Starting parallel low-bandwidth tests ---")
+			var wg sync.WaitGroup
+			var resultsMutex sync.Mutex
+
+			switch {
+			case testEnabled(enabledTests, common.MTUTest):
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					fmt.Println("\nRunning MTU discovery...")
+					mtu, err := c.DiscoverMTU()
+					switch {
+					case err != nil:
+						log.Printf("MTU discovery failed for %s: %v", a.label, err)
+
+					default:
+						result := common.TestResult{
+							Type:      common.MTUTest,
+							MTU:       mtu,
+							StartTime: time.Now(),
+							EndTime:   time.Now(),
+						}
+						resultsMutex.Lock()
+						summary.Results = append(summary.Results, result)
+						resultsMutex.Unlock()
+						fmt.Printf("✓ MTU discovery completed (MTU = %d)\n", mtu)
+						if mtuHint == 0 {
+							mtuHint = mtu
+						}
+					}
+				}()
+
+			default:
+				if mtuHint > 0 {
+					fmt.Printf("✓ Using MTU (MTU = %d)\n", mtuHint)
+				}
+			}
+
+			if testEnabled(enabledTests, common.QoSTest) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					fmt.Println("\nRunning QoS/DSCP validation tests...")
+					result, err := c.RunQoSTest(common.QoSTestParams{
+						Mode:           cfg.QoSMode(),
+						DSCP:           cfg.QoSDSCP(),
+						Duration:       cfg.Duration(),
+						Bandwidth:      cfg.QoSBandwidth(),
+						NumDSCPPackets: cfg.QoSNumDscpPkts(),
+					})
+					switch {
+					case err != nil:
+						log.Printf("QoS test failed for %s: %v", a.label, err)
+
+					default:
+						resultsMutex.Lock()
+						summary.Results = append(summary.Results, *result)
+						resultsMutex.Unlock()
+						fmt.Printf("✓ QoS test completed\n")
+					}
+				}()
+			}
+
+			if testEnabled(enabledTests, common.DNSTest) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					fmt.Println("\nRunning DNS tests...")
+					result, err := c.RunDNSTest(common.DNSTestParams{
+						Queries:    cfg.DNSQueries(),
+						Serial:     cfg.DNSSerial(),
+						Parallel:   cfg.DNSParallel(),
+						RecordType: cfg.DNSRecordType(),
+						RecordName: cfg.DNSRecordName(),
+					})
+					switch {
+					case err != nil:
+						log.Printf("DNS test failed for %s: %v", a.label, err)
+
+					default:
+						resultsMutex.Lock()
+						summary.Results = append(summary.Results, *result)
+						resultsMutex.Unlock()
+						fmt.Printf("✓ DNS test completed\n")
+					}
+				}()
+			}
+
+			wg.Wait()
+			fmt.Println("\n--- All initial (parallel) tests completed, starting bandwidth tests ---")
 			if mtuHint == 0 {
 				mtuHint = 1500
 			}
@@ -379,50 +471,52 @@ func runClient(cfg *config.Config) {
 			if testEnabled(enabledTests, common.TCPTest) {
 				fmt.Println("\nRunning TCP tests...")
 
+				if cfg.AllTestSizes() {
+					result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
+						Size:        common.SmallTest,
+						PayloadSize: cfg.SmallPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						MTUHint:     mtuHint,
+					}, common.PrintProgress, nil)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Small TCP test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Small TCP test completed\n")
+					}
+
+					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
+						Size:        common.MediumTest,
+						PayloadSize: cfg.MediumPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						MTUHint:     mtuHint,
+					}, common.PrintProgress, nil)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Medium TCP test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Medium TCP test completed\n")
+					}
+				}
+
 				result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
-					Size:        common.SmallTest,
-					PayloadSize: cfg.SmallPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					MTUHint:     mtuHint,
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Small TCP test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Small TCP test completed\n")
-				}
-
-				result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
-					Size:        common.MediumTest,
-					PayloadSize: cfg.MediumPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					MTUHint:     mtuHint,
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Medium TCP test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Medium TCP test completed\n")
-				}
-
-				result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: cfg.LargePayloadSize(),
 					Parallel:    cfg.Parallel(),
 					Duration:    cfg.Duration(),
 					BufferSize:  cfg.TCPBufferSize(),
 					MTUHint:     mtuHint,
-				}, common.PrintProgress)
+				}, common.PrintProgress, nil)
 				common.ClearProgress()
 				switch {
 				case err != nil:
@@ -437,45 +531,47 @@ func runClient(cfg *config.Config) {
 			if testEnabled(enabledTests, common.TCPFastOpenTest) {
 				fmt.Println("\nRunning TCP Fast Open tests...")
 
+				if cfg.AllTestSizes() {
+					result, err := c.RunTCPTest(common.TCPTestParams{
+						Size:        common.SmallTest,
+						PayloadSize: cfg.SmallPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						UseFastOpen: true,
+						MTUHint:     mtuHint,
+					})
+					switch {
+					case err != nil:
+						log.Printf("Small TCP Fast Open test failed for %s: %v", a.label, err)
+
+					default:
+						result.Type = common.TCPFastOpenTest
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Small TCP Fast Open test completed\n")
+					}
+
+					result, err = c.RunTCPTest(common.TCPTestParams{
+						Size:        common.MediumTest,
+						PayloadSize: cfg.MediumPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						UseFastOpen: true,
+						MTUHint:     mtuHint,
+					})
+					switch {
+					case err != nil:
+						log.Printf("Medium TCP Fast Open test failed for %s: %v", a.label, err)
+
+					default:
+						result.Type = common.TCPFastOpenTest
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Medium TCP Fast Open test completed\n")
+					}
+				}
+
 				result, err := c.RunTCPTest(common.TCPTestParams{
-					Size:        common.SmallTest,
-					PayloadSize: cfg.SmallPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					UseFastOpen: true,
-					MTUHint:     mtuHint,
-				})
-				switch {
-				case err != nil:
-					log.Printf("Small TCP Fast Open test failed for %s: %v", a.label, err)
-
-				default:
-					result.Type = common.TCPFastOpenTest
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Small TCP Fast Open test completed\n")
-				}
-
-				result, err = c.RunTCPTest(common.TCPTestParams{
-					Size:        common.MediumTest,
-					PayloadSize: cfg.MediumPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					UseFastOpen: true,
-					MTUHint:     mtuHint,
-				})
-				switch {
-				case err != nil:
-					log.Printf("Medium TCP Fast Open test failed for %s: %v", a.label, err)
-
-				default:
-					result.Type = common.TCPFastOpenTest
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Medium TCP Fast Open test completed\n")
-				}
-
-				result, err = c.RunTCPTest(common.TCPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: cfg.LargePayloadSize(),
 					Parallel:    cfg.Parallel(),
@@ -498,45 +594,47 @@ func runClient(cfg *config.Config) {
 			if testEnabled(enabledTests, common.TLSFastOpenTest) {
 				fmt.Println("\nRunning TLS Fast Open tests...")
 
+				if cfg.AllTestSizes() {
+					result, err := c.RunTCPTest(common.TCPTestParams{
+						Size:        common.SmallTest,
+						PayloadSize: cfg.SmallPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						UseFastOpen: true,
+						MTUHint:     mtuHint,
+					})
+					switch {
+					case err != nil:
+						log.Printf("Small TLS Fast Open test failed for %s: %v", a.label, err)
+
+					default:
+						result.Type = common.TLSFastOpenTest
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Small TLS Fast Open test completed\n")
+					}
+
+					result, err = c.RunTCPTest(common.TCPTestParams{
+						Size:        common.MediumTest,
+						PayloadSize: cfg.MediumPayloadSize(),
+						Parallel:    cfg.Parallel(),
+						Duration:    cfg.Duration(),
+						BufferSize:  cfg.TCPBufferSize(),
+						UseFastOpen: true,
+						MTUHint:     mtuHint,
+					})
+					switch {
+					case err != nil:
+						log.Printf("Medium TLS Fast Open test failed for %s: %v", a.label, err)
+
+					default:
+						result.Type = common.TLSFastOpenTest
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Medium TLS Fast Open test completed\n")
+					}
+				}
+
 				result, err := c.RunTCPTest(common.TCPTestParams{
-					Size:        common.SmallTest,
-					PayloadSize: cfg.SmallPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					UseFastOpen: true,
-					MTUHint:     mtuHint,
-				})
-				switch {
-				case err != nil:
-					log.Printf("Small TLS Fast Open test failed for %s: %v", a.label, err)
-
-				default:
-					result.Type = common.TLSFastOpenTest
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Small TLS Fast Open test completed\n")
-				}
-
-				result, err = c.RunTCPTest(common.TCPTestParams{
-					Size:        common.MediumTest,
-					PayloadSize: cfg.MediumPayloadSize(),
-					Parallel:    cfg.Parallel(),
-					Duration:    cfg.Duration(),
-					BufferSize:  cfg.TCPBufferSize(),
-					UseFastOpen: true,
-					MTUHint:     mtuHint,
-				})
-				switch {
-				case err != nil:
-					log.Printf("Medium TLS Fast Open test failed for %s: %v", a.label, err)
-
-				default:
-					result.Type = common.TLSFastOpenTest
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Medium TLS Fast Open test completed\n")
-				}
-
-				result, err = c.RunTCPTest(common.TCPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: cfg.LargePayloadSize(),
 					Parallel:    cfg.Parallel(),
@@ -559,44 +657,46 @@ func runClient(cfg *config.Config) {
 			if testEnabled(enabledTests, common.UDPTest) {
 				fmt.Println("\nRunning UDP tests...")
 
+				if cfg.AllTestSizes() {
+					result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
+						Size:        common.SmallTest,
+						PayloadSize: cfg.SmallPayloadSize(),
+						Duration:    cfg.Duration(),
+						Bandwidth:   cfg.UDPBandwidth(),
+					}, common.PrintProgress, nil)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Small UDP test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Small UDP test completed\n")
+					}
+
+					result, err = c.RunUDPTestWithProgress(common.UDPTestParams{
+						Size:        common.MediumTest,
+						PayloadSize: cfg.MediumPayloadSize(),
+						Duration:    cfg.Duration(),
+						Bandwidth:   cfg.UDPBandwidth(),
+					}, common.PrintProgress, nil)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Medium UDP test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Medium UDP test completed\n")
+					}
+				}
+
 				result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
-					Size:        common.SmallTest,
-					PayloadSize: cfg.SmallPayloadSize(),
-					Duration:    cfg.Duration(),
-					Bandwidth:   cfg.UDPBandwidth(),
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Small UDP test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Small UDP test completed\n")
-				}
-
-				result, err = c.RunUDPTestWithProgress(common.UDPTestParams{
-					Size:        common.MediumTest,
-					PayloadSize: cfg.MediumPayloadSize(),
-					Duration:    cfg.Duration(),
-					Bandwidth:   cfg.UDPBandwidth(),
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Medium UDP test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Medium UDP test completed\n")
-				}
-
-				result, err = c.RunUDPTestWithProgress(common.UDPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: cfg.LargePayloadSize(),
 					Duration:    cfg.Duration(),
 					Bandwidth:   cfg.UDPBandwidth(),
-				}, common.PrintProgress)
+				}, common.PrintProgress, nil)
 				common.ClearProgress()
 				switch {
 				case err != nil:
@@ -611,35 +711,37 @@ func runClient(cfg *config.Config) {
 			if testEnabled(enabledTests, common.QUICTest) {
 				fmt.Println("\nRunning QUIC tests...")
 
+				if cfg.AllTestSizes() {
+					result, err := c.RunQUICTestWithProgress(common.QUICTestParams{
+						Size:     common.SmallTest,
+						Duration: cfg.Duration(),
+					}, common.PrintProgress)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Small QUIC test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Small QUIC test completed\n")
+					}
+
+					result, err = c.RunQUICTestWithProgress(common.QUICTestParams{
+						Size:     common.MediumTest,
+						Duration: cfg.Duration(),
+					}, common.PrintProgress)
+					common.ClearProgress()
+					switch {
+					case err != nil:
+						log.Printf("Medium QUIC test failed for %s: %v", a.label, err)
+
+					default:
+						summary.Results = append(summary.Results, *result)
+						fmt.Printf("✓ Medium QUIC test completed\n")
+					}
+				}
+
 				result, err := c.RunQUICTestWithProgress(common.QUICTestParams{
-					Size:     common.SmallTest,
-					Duration: cfg.Duration(),
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Small QUIC test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Small QUIC test completed\n")
-				}
-
-				result, err = c.RunQUICTestWithProgress(common.QUICTestParams{
-					Size:     common.MediumTest,
-					Duration: cfg.Duration(),
-				}, common.PrintProgress)
-				common.ClearProgress()
-				switch {
-				case err != nil:
-					log.Printf("Medium QUIC test failed for %s: %v", a.label, err)
-
-				default:
-					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ Medium QUIC test completed\n")
-				}
-
-				result, err = c.RunQUICTestWithProgress(common.QUICTestParams{
 					Size:     common.LargeTest,
 					Duration: cfg.Duration(),
 				}, common.PrintProgress)
@@ -654,62 +756,53 @@ func runClient(cfg *config.Config) {
 				}
 			}
 
-			if testEnabled(enabledTests, common.DNSTest) {
-				fmt.Println("\nRunning DNS tests...")
-				result, err := c.RunDNSTest(common.DNSTestParams{
-					Queries:    cfg.DNSQueries(),
-					Serial:     cfg.DNSSerial(),
-					Parallel:   cfg.DNSParallel(),
-					RecordType: cfg.DNSRecordType(),
-					RecordName: cfg.DNSRecordName(),
+			if testEnabled(enabledTests, common.HTTPTest) && cfg.HTTPURL() != "" {
+				fmt.Println("\nRunning HTTP tests...")
+				result, err := c.RunHTTPTest(common.HTTPTestParams{
+					Method:      cfg.HTTPMethod(),
+					URL:         cfg.HTTPURL(),
+					Payload:     cfg.HTTPPayload(),
+					PayloadFile: cfg.HTTPPayloadFile(),
+					Queries:     cfg.HTTPQueries(),
+					Serial:      cfg.HTTPSerial(),
+					Parallel:    cfg.HTTPParallel(),
 				})
 				switch {
 				case err != nil:
-					log.Printf("DNS test failed for %s: %v", a.label, err)
+					log.Printf("HTTP test failed for %s: %v", a.label, err)
 
 				default:
 					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ DNS test completed\n")
+					fmt.Printf("✓ HTTP test completed\n")
 				}
 			}
 
-			if testEnabled(enabledTests, common.QoSTest) {
-				fmt.Println("\nRunning QoS/DSCP validation tests...")
-				result, err := c.RunQoSTest(common.QoSTestParams{
-					Mode:      cfg.QoSMode(),
-					DSCP:      cfg.QoSDSCP(),
-					Duration:  cfg.Duration(),
-					Bandwidth: cfg.QoSBandwidth(),
-				})
+			if testEnabled(enabledTests, common.BufferbloatTest) {
+				fmt.Printf("\nRunning Bufferbloat test (Load:%s Test:%s) ...\n", cfg.BBProtoLoad(), cfg.BBProtoTest())
+				result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
+					Duration:         cfg.BBDuration(),
+					BaselineProbeHz:  cfg.BBProbeHz(),
+					LoadBandwidth:    cfg.BBLoadBandwidth(),
+					LoadPacketSize:   cfg.BBLoadPacketSize(),
+					ProtoTest:        cfg.BBProtoTest(),
+					ProtoLoad:        cfg.BBProtoLoad(),
+					EnablePCAP:       cfg.BBPCAP(),
+					Downlink:         cfg.BBDownlink(),
+					MTU:              mtuHint,
+					UseTLS:           cfg.UseTLS(),
+					TLSCertFile:      cfg.TLSCertFile(),
+					TLSKeyFile:       cfg.TLSKeyFile(),
+					TLSVerifyCert:    cfg.TLSVerifyCert(),
+					TLSSessionResume: cfg.TLSSessionResume(),
+				}, common.PrintProgress)
+				common.ClearProgress()
 				switch {
 				case err != nil:
-					log.Printf("QoS test failed for %s: %v", a.label, err)
+					log.Printf("Bufferbloat test failed for %s: %v", a.label, err)
 
 				default:
-					if testEnabled(enabledTests, common.BufferbloatTest) {
-						fmt.Println("\nRunning Bufferbloat test...")
-						result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
-							Duration:        cfg.BBDuration(),
-							BaselineProbeHz: cfg.BBProbeHz(),
-							LoadBandwidth:   cfg.BBLoadBandwidth(),
-							LoadPacketSize:  cfg.BBLoadPacketSize(),
-							Proto:           cfg.BBProto(),
-							EnablePCAP:      cfg.BBPCAP(),
-							Downlink:        cfg.BBDownlink(),
-						}, common.PrintProgress)
-						common.ClearProgress()
-						switch {
-						case err != nil:
-							log.Printf("Bufferbloat test failed for %s: %v", a.label, err)
-
-						default:
-							summary.Results = append(summary.Results, *result)
-							fmt.Printf("✓ Bufferbloat test completed\n")
-						}
-					}
-
 					summary.Results = append(summary.Results, *result)
-					fmt.Printf("✓ QoS test completed\n")
+					fmt.Printf("✓ Bufferbloat test completed\n")
 				}
 			}
 

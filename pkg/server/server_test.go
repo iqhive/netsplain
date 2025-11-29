@@ -5,7 +5,7 @@ import (
 )
 
 func TestServerStartStop(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
@@ -15,7 +15,7 @@ func TestServerStartStop(t *testing.T) {
 }
 
 func TestServerDoubleStart(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("Failed to start server: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestServerDoubleStart(t *testing.T) {
 }
 
 func TestServerStopWithoutStart(t *testing.T) {
-	s := NewServer("127.0.0.1", 0, 0, 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Stop(); err != nil {
 		t.Fatalf("Stop should not error if server not running: %v", err)
 	}

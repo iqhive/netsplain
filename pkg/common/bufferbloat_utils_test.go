@@ -16,10 +16,11 @@ func TestComputeBaselineAndLoaded(t *testing.T) {
 
 func TestSuitabilityFromMetrics(t *testing.T) {
 	in := SuitabilityInput{
-		LatencyMs:      40,
-		JitterMs:       5,
-		LossPct:        0.2,
-		ThroughputMbps: 100,
+		LatencyMs:              40,
+		JitterMs:               5,
+		LossPct:                0.2,
+		ThroughputDownlinkMbps: 100,
+		ThroughputUplinkMbps:   100,
 	}
 	m := SuitabilityFromMetrics(in)
 	if m["web"] != "OK" {
@@ -29,10 +30,11 @@ func TestSuitabilityFromMetrics(t *testing.T) {
 		t.Fatalf("expected gaming OK, got %v", m["gaming"])
 	}
 	in2 := SuitabilityInput{
-		LatencyMs:      220,
-		JitterMs:       50,
-		LossPct:        3,
-		ThroughputMbps: 10,
+		LatencyMs:              220,
+		JitterMs:               50,
+		LossPct:                3,
+		ThroughputDownlinkMbps: 10,
+		ThroughputUplinkMbps:   10,
 	}
 	m2 := SuitabilityFromMetrics(in2)
 	for k, v := range m2 {

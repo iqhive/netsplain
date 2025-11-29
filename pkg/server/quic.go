@@ -41,6 +41,11 @@ func (s *Server) handleQUICConnections() error {
 	}
 
 	s.quicListener = listener
+
+	if s.quicPort == 0 {
+		s.quicPort = listener.Addr().(*net.UDPAddr).Port
+	}
+
 	log.Printf("QUIC server listening on %s", quicAddrStr)
 
 	go func() {
@@ -75,11 +80,79 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	}
 	defer stream.Close()
 
-	var testParams common.QUICTestParams
+	var init struct {
+		Type     common.TestType `json:"type"`
+		Size     common.TestSize `json:"size"`
+		Duration int             `json:"duration"`
+		Mode     string          `json:"mode"`
+	}
 
-	if err := json.NewDecoder(stream).Decode(&testParams); err != nil {
-		log.Printf("Error decoding test parameters: %v", err)
+	if err := json.NewDecoder(stream).Decode(&init); err != nil {
+		log.Printf("Error decoding test init: %v", err)
 		return
+	}
+
+	switch init.Type {
+	case common.QUICTest:
+		if init.Mode == "echo" || init.Size == "" {
+			s.handleQUICEchoTest(stream)
+		} else {
+			s.handleQUICThroughputTest(stream, common.QUICTestParams{Size: init.Size, Duration: init.Duration})
+		}
+	default:
+
+		s.handleQUICThroughputTest(stream)
+	}
+}
+
+func (s *Server) handleQUICEchoTest(stream quic.Stream) {
+	ack := map[string]string{"status": "ready"}
+	if err := json.NewEncoder(stream).Encode(ack); err != nil {
+		log.Printf("Error sending acknowledgment: %v", err)
+		return
+	}
+
+	for {
+		var packet struct {
+			Timestamp int64 `json:"timestamp"`
+		}
+
+		if err := json.NewDecoder(stream).Decode(&packet); err != nil {
+			if s.verbose {
+				log.Printf("QUIC echo session ended: %v", err)
+			}
+			break
+		}
+
+		response := struct {
+			Received  int64 `json:"received"`
+			Timestamp int64 `json:"timestamp"`
+		}{
+			Received:  time.Now().UnixNano(),
+			Timestamp: packet.Timestamp,
+		}
+
+		if err := json.NewEncoder(stream).Encode(response); err != nil {
+			if s.verbose {
+				log.Printf("Error sending echo response: %v", err)
+			}
+			break
+		}
+	}
+}
+
+func (s *Server) handleQUICThroughputTest(stream quic.Stream, requested ...common.QUICTestParams) {
+	testParams := common.QUICTestParams{
+		Size:     common.MediumTest,
+		Duration: 10,
+	}
+	if len(requested) > 0 {
+		if requested[0].Size != "" {
+			testParams.Size = requested[0].Size
+		}
+		if requested[0].Duration > 0 {
+			testParams.Duration = requested[0].Duration
+		}
 	}
 
 	ack := map[string]string{"status": "ready"}

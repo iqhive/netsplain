@@ -12,7 +12,7 @@ func TestConfiguredUDPPort(t *testing.T) {
 	}
 	port := reserve.LocalAddr().(*net.UDPAddr).Port
 	reserve.Close()
-	s := NewServer("127.0.0.1", 0, port, 0, false, false, "", "")
+	s := NewServer("127.0.0.1", 0, 0, port, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}

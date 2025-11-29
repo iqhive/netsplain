@@ -106,7 +106,7 @@ func validateQoSParams(params common.QoSTestParams) bool {
 }
 
 func TestMajorDSCPValues(t *testing.T) {
-	majorDSCPValues := []int{0, 8, 16, 24, 32, 40, 46, 48}
+	majorDSCPValues := common.MajorDSCPValues
 
 	for _, dscp := range majorDSCPValues {
 		t.Run(fmt.Sprintf("DSCP_%d", dscp), func(t *testing.T) {

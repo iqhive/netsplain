@@ -7,7 +7,7 @@ import (
 )
 
 func TestRunMSSClampTest_InvalidParams(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 
 	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
 		OriginalMSS: -1,
@@ -33,7 +33,7 @@ func TestRunMSSClampTest_InvalidParams(t *testing.T) {
 }
 
 func TestRunMSSClampTest_DefaultValues(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 
 	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
 		OriginalMSS: 0,
@@ -48,7 +48,7 @@ func TestRunMSSClampTest_DefaultValues(t *testing.T) {
 }
 
 func TestRunMSSClampTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 59993, 5202, 5203, 53, "8.8.8.8", false, false, false, false, true, nil)
+	c := NewClient("127.0.0.1", 59993, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
 	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
 		OriginalMSS: 1460,
 		MaxTTL:      5,

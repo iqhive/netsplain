@@ -128,8 +128,9 @@ func TestExportResultsToFile(t *testing.T) {
 	summary := TestSummary{
 		ServerAddress:  "127.0.0.1",
 		ServerTCPPort:  5201,
-		ServerUDPPort:  5202,
-		ServerQUICPort: 5203,
+		ServerTLSPort:  5202,
+		ServerUDPPort:  5201,
+		ServerQUICPort: 5202,
 		ClientAddress:  "192.168.1.10",
 		StartTime:      time.Now().Add(-1 * time.Minute),
 		EndTime:        time.Now(),

@@ -7,6 +7,7 @@ import (
 	"testing"
 )
 
+// Helper to create a Config with a custom Client and ServerPort
 func makeConfig(client string, serverPort int) *Config {
 	return &Config{
 		Client: func() string { return client },
@@ -16,15 +17,21 @@ func makeConfig(client string, serverPort int) *Config {
 			}
 			return serverPort
 		},
-		UDPPort: func() int {
+		TLSPort: func() int {
 			if serverPort == 0 {
 				return 5202
 			}
 			return serverPort
 		},
+		UDPPort: func() int {
+			if serverPort == 0 {
+				return 5201
+			}
+			return serverPort
+		},
 		QUICPort: func() int {
 			if serverPort == 0 {
-				return 5203
+				return 5202
 			}
 			return serverPort
 		},

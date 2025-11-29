@@ -30,9 +30,11 @@ import (
 type Server struct {
 	address      string
 	tcpPort      int
+	tlsPort      int
 	udpPort      int
 	quicPort     int
 	tcpListener  net.Listener
+	tlsListener  net.Listener
 	udpConn      *net.UDPConn
 	quicListener *quic.Listener
 	running      bool
@@ -45,10 +47,11 @@ type Server struct {
 }
 
 // NewServer constructs the configured measurement server.
-func NewServer(address string, tcpPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
+func NewServer(address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
 	return &Server{
 		address:     address,
 		tcpPort:     tcpPort,
+		tlsPort:     tlsPort,
 		udpPort:     udpPort,
 		quicPort:    quicPort,
 		verbose:     verbose,
@@ -68,11 +71,27 @@ func (s *Server) Start() error {
 	}
 
 	tcpAddr := net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.tcpPort))
-	var listener net.Listener
-	var err error
+	tcpListener, err := net.Listen("tcp", tcpAddr)
+	if err != nil {
+		return fmt.Errorf("failed to start TCP listener: %w", err)
+	}
+	s.tcpListener = tcpListener
 
-	switch {
-	case s.useTLS:
+	if s.tcpPort == 0 {
+		s.tcpPort = tcpListener.Addr().(*net.TCPAddr).Port
+	}
+
+	switch err := enableTCPFastOpenListener(tcpListener); {
+	case err != nil:
+		if s.verbose {
+			log.Printf("Warning: Failed to enable TCP Fast Open on TCP listener: %v", err)
+		}
+
+	case s.verbose && isTCPFastOpenSupported():
+		log.Printf("TCP Fast Open enabled on TCP listener")
+	}
+
+	if s.useTLS {
 		var cert tls.Certificate
 		var err error
 
@@ -83,12 +102,14 @@ func (s *Server) Start() error {
 			}
 			cert, err = s.generateSelfSignedCert()
 			if err != nil {
+				s.tcpListener.Close()
 				return fmt.Errorf("failed to generate self-signed certificate: %w", err)
 			}
 
 		default:
 			cert, err = tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
 			if err != nil {
+				s.tcpListener.Close()
 				return fmt.Errorf("failed to load TLS certificates: %w", err)
 			}
 		}
@@ -101,27 +122,27 @@ func (s *Server) Start() error {
 			ClientSessionCache:     nil,
 		}
 
-		listener, err = tls.Listen("tcp", tcpAddr, tlsConfig)
+		tlsAddr := net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.tlsPort))
+		tlsListener, err := tls.Listen("tcp", tlsAddr, tlsConfig)
 		if err != nil {
+			s.tcpListener.Close()
 			return fmt.Errorf("failed to start TLS listener: %w", err)
 		}
+		s.tlsListener = tlsListener
 
-	default:
-		listener, err = net.Listen("tcp", tcpAddr)
-		if err != nil {
-			return fmt.Errorf("failed to start TCP listener: %w", err)
-		}
-	}
-	s.tcpListener = listener
-
-	switch err := enableTCPFastOpenListener(listener); {
-	case err != nil:
-		if s.verbose {
-			log.Printf("Warning: Failed to enable TCP Fast Open on listener: %v", err)
+		if s.tlsPort == 0 {
+			s.tlsPort = tlsListener.Addr().(*net.TCPAddr).Port
 		}
 
-	case s.verbose && isTCPFastOpenSupported():
-		log.Printf("TCP Fast Open enabled on listener")
+		switch err := enableTCPFastOpenListener(tlsListener); {
+		case err != nil:
+			if s.verbose {
+				log.Printf("Warning: Failed to enable TCP Fast Open on TLS listener: %v", err)
+			}
+
+		case s.verbose && isTCPFastOpenSupported():
+			log.Printf("TCP Fast Open enabled on TLS listener")
+		}
 	}
 
 	var udpNetwork string
@@ -163,28 +184,49 @@ func (s *Server) Start() error {
 	udpAddr, err := net.ResolveUDPAddr(udpNetwork, udpAddrStr)
 	if err != nil {
 		s.tcpListener.Close()
+		if s.tlsListener != nil {
+			s.tlsListener.Close()
+		}
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
 	}
 
 	udpConn, err := net.ListenUDP(udpNetwork, udpAddr)
 	if err != nil {
 		s.tcpListener.Close()
+		if s.tlsListener != nil {
+			s.tlsListener.Close()
+		}
 		return fmt.Errorf("failed to start UDP listener: %w", err)
 	}
 	s.udpConn = udpConn
 
+	if s.udpPort == 0 {
+		s.udpPort = udpConn.LocalAddr().(*net.UDPAddr).Port
+	}
+
 	if err := s.handleQUICConnections(); err != nil {
 		s.tcpListener.Close()
+		if s.tlsListener != nil {
+			s.tlsListener.Close()
+		}
 		s.udpConn.Close()
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
 
 	s.running = true
 
-	go s.handleTCPConnections()
+	go s.handleTCPConnections(s.tcpListener, false)
+	if s.tlsListener != nil {
+		go s.handleTCPConnections(s.tlsListener, true)
+	}
 	go s.handleUDPPackets()
 
-	log.Printf("NetSplain server started on %s:%d (TCP), %s:%d (UDP), %s:%d (QUIC)", s.address, s.tcpPort, s.address, s.udpPort, s.address, s.quicPort)
+	logMsg := fmt.Sprintf("NetSplain server started on %s:%d (TCP)", s.address, s.tcpPort)
+	if s.tlsListener != nil {
+		logMsg += fmt.Sprintf(", %s:%d (TLS)", s.address, s.tlsPort)
+	}
+	logMsg += fmt.Sprintf(", %s:%d (UDP), %s:%d (QUIC)", s.address, s.udpPort, s.address, s.quicPort)
+	log.Print(logMsg)
 	return nil
 }
 
@@ -201,6 +243,10 @@ func (s *Server) Stop() error {
 		s.tcpListener.Close()
 	}
 
+	if s.tlsListener != nil {
+		s.tlsListener.Close()
+	}
+
 	if s.udpConn != nil {
 		s.udpConn.Close()
 	}
@@ -214,9 +260,14 @@ func (s *Server) Stop() error {
 	return nil
 }
 
-func (s *Server) handleTCPConnections() {
+func (s *Server) handleTCPConnections(listener net.Listener, isTLS bool) {
+	protocol := "TCP"
+	if isTLS {
+		protocol = "TLS"
+	}
+
 	for {
-		conn, err := s.tcpListener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			s.mu.Lock()
 			running := s.running
@@ -224,7 +275,7 @@ func (s *Server) handleTCPConnections() {
 			if !running {
 				return
 			}
-			log.Printf("Error accepting TCP connection: %v", err)
+			log.Printf("Error accepting %s connection: %v", protocol, err)
 			continue
 		}
 
@@ -246,10 +297,11 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		Size        common.TestSize `json:"size"`
 		Parallel    int             `json:"parallel"`
 		Duration    int             `json:"duration"`
-		BufferSize  int             `json:"buffer_size"`
+		BufferSize  int             `json:"buffer-size"`
 		UploadEOF   bool            `json:"upload-eof,omitempty"`
-		UseFastOpen bool            `json:"use_fast_open,omitempty"`
-		MTUHint     int             `json:"mtu_hint,omitempty"`
+		UseFastOpen bool            `json:"use-fast-open,omitempty"`
+		MTUHint     int             `json:"mtu-hint,omitempty"`
+		Mode        string          `json:"mode,omitempty"`
 	}
 
 	decoder := json.NewDecoder(conn)
@@ -276,12 +328,62 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		testTypeStr = "TLS Fast Open"
 	}
 
+	if testParams.Type == common.TCPTest && testParams.Size == "" && testParams.Parallel == 0 && testParams.Duration == 0 {
+		s.handleTCPEchoTest(conn)
+		return
+	}
+
 	log.Printf("%s test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB, FastOpen=%v, MTUHint=%d",
 		testTypeStr, tcpParams.Size, tcpParams.Parallel, tcpParams.Duration, tcpParams.BufferSize, tcpParams.UseFastOpen, tcpParams.MTUHint)
 
 	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready", "upload-eof": fmt.Sprint(testParams.UploadEOF)}); err != nil {
 		log.Printf("Error sending acknowledgment: %v", err)
 		return
+	}
+	if testParams.Mode == "download" {
+		if tcpConn, ok := conn.(*net.TCPConn); ok && testParams.BufferSize > 0 {
+			_ = tcpConn.SetWriteBuffer(testParams.BufferSize * 1024)
+		}
+		startTime := time.Now()
+		bytesSent := int64(0)
+		buf := make([]byte, 64*1024)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tcpParams.Duration)*time.Second)
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				endTime := time.Now()
+				duration := time.Since(startTime).Seconds()
+				result := common.TestResult{
+					Type:      testParams.Type,
+					Size:      tcpParams.Size,
+					Parallel:  tcpParams.Parallel,
+					StartTime: startTime,
+					EndTime:   endTime,
+					Duration:  duration,
+					BytesSent: bytesSent,
+					MTUHint:   tcpParams.MTUHint,
+				}
+				_ = json.NewEncoder(conn).Encode(result)
+				switch tcpConn, ok := conn.(*net.TCPConn); {
+				case ok:
+					_ = tcpConn.CloseWrite()
+					time.Sleep(200 * time.Millisecond)
+
+				default:
+					time.Sleep(200 * time.Millisecond)
+				}
+				return
+			default:
+				if _, err := conn.Write(buf); err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						continue
+					}
+					return
+				}
+				bytesSent += int64(len(buf))
+			}
+		}
 	}
 
 	if tcpParams.BufferSize > 0 {
@@ -306,7 +408,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		endTime := time.Now()
 		duration := time.Since(startTime).Seconds()
 
-		log.Printf("%s test completed: Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Throughput=%s",
+		log.Printf("%s test completed: Size=%s, Parallel=%d, Duration=%.2fs, Received=%.2f MB, Average Speed=%s",
 			testTypeStr, tcpParams.Size, tcpParams.Parallel, duration, float64(bytesReceived)/1024/1024, common.FormatThroughputDual(bytesReceived, duration))
 
 		result := common.TestResult{
@@ -494,6 +596,8 @@ func (s *Server) handleUDPPackets() {
 		isQoSTest       bool
 		dscpReceived    int
 		dscpSent        int
+		burstRecvSeq    map[int]int
+		burstPackets    []common.PacketInfo
 	}
 
 	sessions := make(map[string]*clientSession)
@@ -578,6 +682,32 @@ func (s *Server) handleUDPPackets() {
 					log.Printf("Out of sequence packet from %s, expected %d, got %d",
 						addr.String(), session.expectedSeq, seq)
 				}
+
+				if flags&common.FlagQoSBurst != 0 {
+					if n >= 24 {
+						burstIdx := int(binary.BigEndian.Uint32(buffer[8:12]))
+						dscpVal := int(binary.BigEndian.Uint32(buffer[12:16]))
+						uniqID := binary.BigEndian.Uint64(buffer[16:24])
+
+						if session.burstRecvSeq == nil {
+							session.burstRecvSeq = make(map[int]int)
+						}
+						recvSeq := session.burstRecvSeq[burstIdx]
+						session.burstRecvSeq[burstIdx] = recvSeq + 1
+
+						session.burstPackets = append(session.burstPackets, common.PacketInfo{
+							ID:         uniqID,
+							DSCP:       dscpVal,
+							BurstIndex: burstIdx,
+							SendSeq:    int(seq),
+							RecvSeq:    recvSeq,
+						})
+					}
+					_, _ = s.udpConn.WriteToUDP(buffer[:n], addr)
+					sessionsMu.Unlock()
+					continue
+				}
+
 			}
 			session.expectedSeq = seq + 1
 		}
@@ -599,6 +729,7 @@ func (s *Server) handleUDPPackets() {
 					var network string
 					switch {
 					case s.udpConn.LocalAddr().(*net.UDPAddr).IP.To4() == nil:
+
 						network = "udp6"
 
 					default:
@@ -652,6 +783,19 @@ func (s *Server) handleUDPPackets() {
 				_, err = s.udpConn.WriteToUDP(resultBytes, addr)
 				if err != nil {
 					log.Printf("Error sending UDP result: %v", err)
+				}
+			}
+
+			if len(session.burstPackets) > 0 {
+				sum := common.AnalyzeOrdering(session.burstPackets)
+				if result.QoSResults == nil {
+					result.QoSResults = make(map[string]interface{})
+				}
+				result.QoSResults["ordering_server"] = map[string]int{
+					"total":              sum.Total,
+					"out_of_order":       sum.OutOfOrder,
+					"priority_scheduled": sum.PriorityScheduled,
+					"misordered":         sum.Misordered,
 				}
 			}
 
@@ -758,4 +902,75 @@ func (s *Server) StopPCAPCapture() error {
 // IsPCAPActive reports whether the server is currently capturing packets.
 func (s *Server) IsPCAPActive() bool {
 	return s.pcapCapture != nil && s.pcapCapture.IsActive()
+}
+
+// GetTCPPort returns the actual TCP port the server is listening on
+func (s *Server) GetTCPPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tcpPort
+}
+
+// GetUDPPort returns the actual UDP port the server is listening on
+func (s *Server) GetUDPPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.udpPort
+}
+
+// GetQUICPort returns the actual QUIC port the server is listening on
+func (s *Server) GetQUICPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.quicPort
+}
+
+// GetTLSPort returns the actual TLS port the server is listening on
+func (s *Server) GetTLSPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tlsPort
+}
+
+func (s *Server) handleTCPEchoTest(conn net.Conn) {
+	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready"}); err != nil {
+		log.Printf("Error sending TCP echo acknowledgment: %v", err)
+		return
+	}
+
+	if s.verbose {
+		log.Printf("TCP echo test started for %s", conn.RemoteAddr().String())
+	}
+
+	for {
+		var packet struct {
+			Timestamp int64 `json:"timestamp"`
+		}
+
+		if err := json.NewDecoder(conn).Decode(&packet); err != nil {
+			if s.verbose {
+				log.Printf("TCP echo session ended: %v", err)
+			}
+			break
+		}
+
+		response := struct {
+			Received  int64 `json:"received"`
+			Timestamp int64 `json:"timestamp"`
+		}{
+			Received:  time.Now().UnixNano(),
+			Timestamp: packet.Timestamp,
+		}
+
+		if err := json.NewEncoder(conn).Encode(response); err != nil {
+			if s.verbose {
+				log.Printf("Error sending TCP echo response: %v", err)
+			}
+			break
+		}
+	}
+
+	if s.verbose {
+		log.Printf("TCP echo test completed for %s", conn.RemoteAddr().String())
+	}
 }

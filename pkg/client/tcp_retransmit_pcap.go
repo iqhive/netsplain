@@ -3,12 +3,13 @@
 package client
 
 import (
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
 )
 
 type packetCaptureDetector struct {
@@ -46,7 +47,7 @@ func (c *Client) tryPacketCapture(conn net.Conn) *TCPRetransmitStats {
 		if device.Name == "lo" || device.Name == "any" {
 			continue
 		}
-		handle, err = pcap.OpenLive(device.Name, 1600, true, pcap.BlockForever)
+		handle, err = pcap.OpenLive(device.Name, 1600, true, 100*time.Millisecond)
 		if err == nil {
 			break
 		}
