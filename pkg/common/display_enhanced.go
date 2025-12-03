@@ -11,49 +11,40 @@ func PrintEnhancedResults(grouped GroupedResults) {
 	fmt.Println("└────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘")
 	fmt.Println()
 
-	if len(grouped.TCPResults) > 0 {
-		printEnhancedTCPResults(grouped.TCPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.UDPResults) > 0 {
-		printEnhancedUDPResults(grouped.UDPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.QUICResults) > 0 {
-		printEnhancedQUICResults(grouped.QUICResults)
-		fmt.Println()
-	}
-
-	if len(grouped.DNSResults) > 0 {
-		printEnhancedDNSResults(grouped.DNSResults)
-		fmt.Println()
-	}
-
-	if len(grouped.HTTPResults) > 0 {
-		printEnhancedHTTPResults(grouped.HTTPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.QoSResults) > 0 {
-		printEnhancedQoSResults(grouped.QoSResults)
-		fmt.Println()
-	}
+	displayPerAddress(grouped.TCPResults, printEnhancedTCPResults)
+	displayPerAddress(grouped.TCPFastOpenResults, func(r []TestResult) { printEnhancedTCPResultsTitled("ENHANCED TCP FAST OPEN TEST RESULTS", r) })
+	displayPerAddress(grouped.TLSFastOpenResults, func(r []TestResult) { printEnhancedTCPResultsTitled("ENHANCED TLS FAST OPEN TEST RESULTS", r) })
+	displayPerAddress(grouped.UDPResults, printEnhancedUDPResults)
+	displayPerAddress(grouped.QUICResults, printEnhancedQUICResults)
+	displayPerAddress(grouped.DNSResults, printEnhancedDNSResults)
+	displayPerAddress(grouped.HTTPResults, printEnhancedHTTPResults)
+	displayPerAddress(grouped.QoSResults, printEnhancedQoSResults)
+	// Bufferbloat and MTU carry no per-size breakdown, so the standard
+	// tables are the detailed view.
+	displayPerAddress(grouped.BufferbloatResults, DisplayBufferbloatResults)
+	displayPerAddress(grouped.MTUResults, DisplayMTUResults)
 }
 
 func printEnhancedTCPResults(results []TestResult) {
-	fmt.Println("┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                      ENHANCED TCP TEST RESULTS                                                  │")
-	fmt.Println("└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘")
+	printEnhancedTCPResultsTitled("ENHANCED TCP TEST RESULTS", results)
+}
 
+// printEnhancedTCPResultsTitled renders the enhanced TCP sections under the
+// given banner title; shared by the TCP, TCP Fast Open and TLS Fast Open
+// groups.
+func printEnhancedTCPResultsTitled(title string, results []TestResult) {
+	printEnhancedBanner(title)
+
+	// Group results by size
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
 
+	// Basic throughput table
 	printBasicThroughputTable("TCP", resultsBySize)
 
+	// TCP-specific metrics
 	fmt.Println("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
 	fmt.Println("│                                        TCP RETRANSMISSION ANALYSIS                                              │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤")
@@ -68,6 +59,7 @@ func printEnhancedTCPResults(results []TestResult) {
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┴──────────────────────────┘")
 
+	// Connection timing details
 	fmt.Println("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
 	fmt.Println("│                                          CONNECTION TIMING DETAILS                                              │")
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤")
@@ -80,6 +72,7 @@ func printEnhancedTCPResults(results []TestResult) {
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┴──────────────────────────┘")
 
+	// Interval metrics summary
 	printIntervalMetricsSummary("TCP", resultsBySize)
 }
 
@@ -442,4 +435,17 @@ func printIntervalMetricsSummary(testType string, resultsBySize map[TestSize]Tes
 
 func printTableRowWithNotes(metric, small, medium, large, notes string) {
 	fmt.Printf("│ %-24s │ %-16s │ %-16s │ %-16s │ %-24s │\n", metric, small, medium, large, notes)
+}
+
+func printEnhancedBanner(title string) {
+	const inner = 114
+	pad := inner - len([]rune(title))
+	if pad < 0 {
+		pad = 0
+	}
+	left := pad / 2
+	right := pad - left
+	fmt.Println("┌" + strings.Repeat("─", inner) + "┐")
+	fmt.Println("│" + strings.Repeat(" ", left) + title + strings.Repeat(" ", right) + "│")
+	fmt.Println("└" + strings.Repeat("─", inner) + "┘")
 }

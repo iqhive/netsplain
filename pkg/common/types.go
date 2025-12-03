@@ -33,6 +33,7 @@ const (
 
 // TestResult records the observations from one measurement.
 type TestResult struct {
+	Address       string    `json:"address,omitempty"`
 	Type          TestType  `json:"type"`
 	Size          TestSize  `json:"size"`
 	Parallel      int       `json:"parallel"`

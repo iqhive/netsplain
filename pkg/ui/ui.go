@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -44,6 +46,7 @@ type model struct {
 	selected      map[int]struct{}
 	serverAddr    string
 	testResults   []common.TestResult
+	testErrors    []string // per-test failures from the last run, shown on the results screen
 	running       bool
 	message       string
 
@@ -51,7 +54,7 @@ type model struct {
 	apiEndpoint string
 	apiKey      string
 	inputBuffer string
-	inputMode   string
+	inputMode   string // "endpoint" or "key"
 
 	currentTest    string
 	totalTests     int
@@ -59,12 +62,16 @@ type model struct {
 	testProgress   float64
 	currentStats   string
 
-	skippedMainMenu bool
+	skippedMainMenu bool // tracks if we skipped main menu due to pre-configured client
 }
 
 type testCompleteMsg struct {
 	results []common.TestResult
-	err     error
+	// errors lists individual tests that failed ("<test>: <error>") while the
+	// run as a whole still completed; err is reserved for fatal failures that
+	// abort the run and return to the main menu.
+	errors []string
+	err    error
 }
 
 type testProgressMsg struct {
@@ -97,8 +104,8 @@ var (
 			Foreground(lipgloss.Color("#FF0000"))
 )
 
-// NewModel initialises the terminal interface from the configured connection settings.
 func NewModel(cfg *config.Config) model {
+	// Check if client mode is already configured
 	clientTarget := cfg.Client()
 	var initialScreen screen
 	var serverAddr string
@@ -106,13 +113,13 @@ func NewModel(cfg *config.Config) model {
 
 	switch {
 	case clientTarget != "":
-
+		// Client mode is already configured, skip connection mode and main menu screens
 		initialScreen = testSelectionScreen
 		serverAddr = clientTarget
 		skippedMainMenu = true
 
 	default:
-
+		// No client configured, start with connection mode selection
 		initialScreen = connectionModeScreen
 		serverAddr = "localhost:5201"
 		skippedMainMenu = false
@@ -137,14 +144,12 @@ func NewModel(cfg *config.Config) model {
 	}
 }
 
-// Init schedules the first update for the terminal interface.
 func (m model) Init() tea.Cmd {
 	return tea.Tick(time.Millisecond*100, func(t time.Time) tea.Msg {
 		return tea.KeyMsg{}
 	})
 }
 
-// Update handles a terminal message and returns the next model and command.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -167,6 +172,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case testCompleteMsg:
 		m.running = false
 		m.testResults = msg.results
+		m.testErrors = msg.errors
 		m.currentTest = ""
 		m.testProgress = 0.0
 		m.completedTests = 0
@@ -176,6 +182,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.err != nil:
 			m.message = fmt.Sprintf("Test failed: %v", msg.err)
 			m.currentScreen = mainMenuScreen
+			m.cursor = 0
 
 		default:
 			m.currentScreen = resultsScreen
@@ -227,6 +234,7 @@ func (m model) updateMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "esc":
 		m.currentScreen = connectionModeScreen
+		m.cursor = 0
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -243,7 +251,11 @@ func (m model) updateMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.currentScreen = serverConfigScreen
 
 			default:
-				m.currentScreen = testSelectionScreen
+				// Prime the text entry the same way updateConnectionMode does;
+				// without an inputMode the remote config screen ignores Enter.
+				m.currentScreen = remoteConfigScreen
+				m.inputMode = "endpoint"
+				m.inputBuffer = m.apiEndpoint
 			}
 			m.cursor = 0
 		case 1:
@@ -257,11 +269,14 @@ func (m model) updateMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) updateServerConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Text-entry screen: only ctrl+c quits so that "q" can be typed as part
+	// of a hostname.
 	switch msg.String() {
-	case "ctrl+c", "q":
+	case "ctrl+c":
 		return m, tea.Quit
 	case "esc":
 		m.currentScreen = mainMenuScreen
+		m.cursor = 0
 	case "enter":
 		m.currentScreen = mainMenuScreen
 		m.cursor = 0
@@ -270,9 +285,7 @@ func (m model) updateServerConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.serverAddr = m.serverAddr[:len(m.serverAddr)-1]
 		}
 	default:
-		if len(msg.String()) == 1 {
-			m.serverAddr += msg.String()
-		}
+		m.serverAddr += typedText(msg)
 	}
 	return m, nil
 }
@@ -285,11 +298,11 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch {
 		case m.skippedMainMenu:
 			m.currentScreen = connectionModeScreen
-			m.cursor = 0
 
 		default:
 			m.currentScreen = mainMenuScreen
 		}
+		m.cursor = 0
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -332,11 +345,14 @@ func (m model) updateTestRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) updateRemoteConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Text-entry screen: only ctrl+c quits so that "q" can be typed as part
+	// of an endpoint URL or API key.
 	switch msg.String() {
-	case "ctrl+c", "q":
+	case "ctrl+c":
 		return m, tea.Quit
 	case "esc":
 		m.currentScreen = connectionModeScreen
+		m.cursor = 0
 		m.inputBuffer = ""
 		m.inputMode = ""
 	case "enter":
@@ -349,6 +365,7 @@ func (m model) updateRemoteConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case m.inputMode == "key":
 			m.apiKey = m.inputBuffer
 			m.currentScreen = mainMenuScreen
+			m.cursor = 0
 			m.inputBuffer = ""
 			m.inputMode = ""
 		}
@@ -357,11 +374,34 @@ func (m model) updateRemoteConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.inputBuffer = m.inputBuffer[:len(m.inputBuffer)-1]
 		}
 	default:
-		if len(msg.String()) == 1 {
-			m.inputBuffer += msg.String()
-		}
+		m.inputBuffer += typedText(msg)
 	}
 	return m, nil
+}
+
+// typedText returns the text a key event contributes to a text-entry field.
+// A tea.KeyRunes event carries one typed character, a burst of characters
+// the terminal delivered at once, or a bracketed paste; all of its runes are
+// accepted minus control characters and line breaks. Other keys count only
+// when they name a single printable character (space). Named keys and alt
+// combinations contribute nothing.
+func typedText(msg tea.KeyMsg) string {
+	if msg.Type == tea.KeyRunes {
+		if msg.Alt {
+			return ""
+		}
+		var b strings.Builder
+		for _, r := range msg.Runes {
+			if !unicode.IsControl(r) {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	if s := msg.String(); len(s) == 1 {
+		return s
+	}
+	return ""
 }
 
 func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -370,7 +410,9 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "esc", "enter":
 		m.currentScreen = mainMenuScreen
+		m.cursor = 0
 		m.testResults = nil
+		m.testErrors = nil
 		m.message = ""
 	}
 	return m, nil
@@ -387,8 +429,15 @@ func (m model) runTests() tea.Cmd {
 
 func (m model) runLocalTestsWithProgress() tea.Msg {
 	var results []common.TestResult
+	var errs []string
 
-	_, ipv4, ipv6, err := m.cfg.GetClientAddresses()
+	// The Server Configuration screen edits m.serverAddr; use it when the
+	// --client flag was not set, so the configured address is not ignored.
+	target := m.cfg.Client()
+	if target == "" {
+		target = m.serverAddr
+	}
+	_, ipv4, ipv6, err := m.cfg.GetAddressesFor(target)
 	if err != nil {
 		return testCompleteMsg{err: fmt.Errorf("failed to resolve server address: %v", err)}
 	}
@@ -396,8 +445,15 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 	addresses := []struct {
 		label string
 		addr  string
-	}{
-		{"IPv4", ipv4.String()},
+	}{}
+
+	// netip.Addr{}.String() returns "invalid IP"; only include valid
+	// addresses so tests are not aimed at a garbage hostname.
+	if ipv4.IsValid() {
+		addresses = append(addresses, struct {
+			label string
+			addr  string
+		}{"IPv4", ipv4.String()})
 	}
 
 	if ipv6.IsValid() && m.cfg.UseIPv6() {
@@ -410,11 +466,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 	completedTests := 0
 
 	for _, a := range addresses {
-		if a.addr == "<invalid>" || a.addr == "" {
+		if a.addr == "<invalid>" || a.addr == "" || a.addr == "invalid IP" {
 			continue
 		}
 
-		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.TLSPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), false, true, m.cfg)
+		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.TLSPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
 		if _, ok := m.selected[5]; ok {
 			result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
 				Duration:        m.cfg.BBDuration(),
@@ -427,7 +483,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 				Uplink:          m.cfg.BBUplink(),
 				Downlink:        m.cfg.BBDownlink(),
 			})
-			if err == nil {
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Sprintf("Bufferbloat (%s): %v", a.label, err))
+
+			default:
 				results = append(results, *result)
 			}
 			completedTests++
@@ -442,7 +502,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					Duration:   m.cfg.Duration(),
 					BufferSize: m.cfg.TCPBufferSize(),
 				})
-				if err == nil {
+				switch {
+				case err != nil:
+					errs = append(errs, fmt.Sprintf("TCP %s (%s): %v", size, a.label, err))
+
+				default:
 					results = append(results, *result)
 				}
 			}
@@ -457,7 +521,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					Duration:  m.cfg.Duration(),
 					Bandwidth: m.cfg.UDPBandwidth(),
 				})
-				if err == nil {
+				switch {
+				case err != nil:
+					errs = append(errs, fmt.Sprintf("UDP %s (%s): %v", size, a.label, err))
+
+				default:
 					results = append(results, *result)
 				}
 			}
@@ -471,7 +539,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					Size:     size,
 					Duration: m.cfg.Duration(),
 				})
-				if err == nil {
+				switch {
+				case err != nil:
+					errs = append(errs, fmt.Sprintf("QUIC %s (%s): %v", size, a.label, err))
+
+				default:
 					results = append(results, *result)
 				}
 			}
@@ -480,7 +552,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 
 		if _, ok := m.selected[3]; ok {
 			mtu, err := c.DiscoverMTU()
-			if err == nil {
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Sprintf("MTU Discovery (%s): %v", a.label, err))
+
+			default:
 				result := common.TestResult{
 					Type: common.MTUTest,
 					MTU:  mtu,
@@ -498,14 +574,18 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 				RecordType: m.cfg.DNSRecordType(),
 				RecordName: m.cfg.DNSRecordName(),
 			})
-			if err == nil {
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Sprintf("DNS (%s): %v", a.label, err))
+
+			default:
 				results = append(results, *result)
 			}
 			completedTests++
 		}
 	}
 
-	return testCompleteMsg{results: results}
+	return testCompleteMsg{results: results, errors: errs}
 }
 
 func (m model) runRemoteTestsWithProgress() tea.Msg {
@@ -514,10 +594,24 @@ func (m model) runRemoteTestsWithProgress() tea.Msg {
 
 func (m model) runRemoteTests() tea.Msg {
 	var results []common.TestResult
+	var errs []string
+
+	// record appends a successful result or records the failure so the
+	// results screen can explain why a selected test produced nothing.
+	record := func(name string, result *common.TestResult, err error) {
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+		case result == nil:
+			errs = append(errs, fmt.Sprintf("%s: empty response", name))
+		default:
+			results = append(results, *result)
+		}
+	}
 
 	if _, ok := m.selected[0]; ok {
 		result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
-			"server-addr":     m.serverAddr,
+			"server-addr":     serverHost(m.serverAddr),
 			"server-tcp-port": m.cfg.TCPPort(),
 			"size":            common.SmallTest,
 			"parallel":        m.cfg.Parallel(),
@@ -527,14 +621,12 @@ func (m model) runRemoteTests() tea.Msg {
 			"use-tls":         m.cfg.UseTLS(),
 			"use-ipv6":        m.cfg.UseIPv6(),
 		})
-		if err == nil && result != nil {
-			results = append(results, *result)
-		}
+		record("TCP", result, err)
 	}
 
 	if _, ok := m.selected[1]; ok {
 		result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
-			"server-addr":     m.serverAddr,
+			"server-addr":     serverHost(m.serverAddr),
 			"server-udp-port": m.cfg.UDPPort(),
 			"size":            common.SmallTest,
 			"duration":        m.cfg.Duration(),
@@ -543,37 +635,18 @@ func (m model) runRemoteTests() tea.Msg {
 			"use-tls":         m.cfg.UseTLS(),
 			"use-ipv6":        m.cfg.UseIPv6(),
 		})
-		if err == nil && result != nil {
-			results = append(results, *result)
-		}
-		if _, ok := m.selected[5]; ok {
-			result, err := m.callRemoteAPI("/api/test/bufferbloat", map[string]interface{}{
-				"server-addr":      m.serverAddr,
-				"server-udp-port":  m.cfg.UDPPort(),
-				"server-quic-port": m.cfg.QUICPort(),
-				"duration":         m.cfg.BBDuration(),
-				"probe-hz":         m.cfg.BBProbeHz(),
-				"bandwidth":        m.cfg.BBLoadBandwidth(),
-				"packet-size":      m.cfg.BBLoadPacketSize(),
-				"proto-test":       m.cfg.BBProtoTest(),
-				"proto-load":       m.cfg.BBProtoLoad(),
-				"enable-pcap":      m.cfg.BBPCAP(),
-				"uplink":           m.cfg.BBUplink(),
-				"downlink":         m.cfg.BBDownlink(),
-				"verbose":          m.cfg.Verbose(),
-				"use-tls":          m.cfg.UseTLS(),
-				"use-ipv6":         m.cfg.UseIPv6(),
-			})
-			if err == nil && result != nil {
-				results = append(results, *result)
-			}
-		}
+		record("UDP", result, err)
+	}
 
+	// Bufferbloat runs independently of the UDP selection.
+	if _, ok := m.selected[5]; ok {
+		result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, serverHost(m.serverAddr)))
+		record("Bufferbloat", result, err)
 	}
 
 	if _, ok := m.selected[2]; ok {
 		result, err := m.callRemoteAPI("/api/test/quic", map[string]interface{}{
-			"server_addr":      m.serverAddr,
+			"server_addr":      serverHost(m.serverAddr),
 			"server_quic_port": m.cfg.QUICPort(),
 			"size":             common.SmallTest,
 			"duration":         m.cfg.Duration(),
@@ -581,22 +654,18 @@ func (m model) runRemoteTests() tea.Msg {
 			"use_tls":          m.cfg.UseTLS(),
 			"use_ipv6":         m.cfg.UseIPv6(),
 		})
-		if err == nil && result != nil {
-			results = append(results, *result)
-		}
+		record("QUIC", result, err)
 	}
 
 	if _, ok := m.selected[3]; ok {
 		mtuResult, err := m.callRemoteMTU("/api/test/mtu", map[string]interface{}{
-			"server_addr": m.serverAddr,
+			"server_addr": serverHost(m.serverAddr),
 			"server_port": m.cfg.UDPPort(),
 			"verbose":     m.cfg.Verbose(),
 			"use_tls":     m.cfg.UseTLS(),
 			"use_ipv6":    m.cfg.UseIPv6(),
 		})
-		if err == nil && mtuResult != nil {
-			results = append(results, *mtuResult)
-		}
+		record("MTU Discovery", mtuResult, err)
 	}
 
 	if _, ok := m.selected[4]; ok {
@@ -610,12 +679,27 @@ func (m model) runRemoteTests() tea.Msg {
 			"record_name":     m.cfg.DNSRecordName(),
 			"verbose":         m.cfg.Verbose(),
 		})
-		if err == nil && result != nil {
-			results = append(results, *result)
-		}
+		record("DNS", result, err)
 	}
 
-	return testCompleteMsg{results: results}
+	return testCompleteMsg{results: results, errors: errs}
+}
+
+// normaliseEndpoint turns the API endpoint as the user typed it into a base
+// URL the /api/... paths can be appended to. Surrounding whitespace and
+// trailing slashes are dropped, because "host//api/test/tcp" makes the API's
+// ServeMux redirect the POST to a GET that it then rejects with 405, and
+// "http://" is prepended when no scheme was given so http.NewRequest does
+// not fail on "localhost:5200".
+func normaliseEndpoint(endpoint string) string {
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if endpoint == "" {
+		return ""
+	}
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "http://" + endpoint
+	}
+	return endpoint
 }
 
 func (m model) callRemoteAPI(endpoint string, params map[string]interface{}) (*common.TestResult, error) {
@@ -624,7 +708,7 @@ func (m model) callRemoteAPI(endpoint string, params map[string]interface{}) (*c
 		return nil, err
 	}
 
-	req, err := http.NewRequest("POST", m.apiEndpoint+endpoint, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequest("POST", normaliseEndpoint(m.apiEndpoint)+endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +716,7 @@ func (m model) callRemoteAPI(endpoint string, params map[string]interface{}) (*c
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", m.apiKey)
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Minute} // bound requests; remote tests may run for minutes
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -657,7 +741,7 @@ func (m model) callRemoteMTU(endpoint string, params map[string]interface{}) (*c
 		return nil, err
 	}
 
-	req, err := http.NewRequest("POST", m.apiEndpoint+endpoint, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequest("POST", normaliseEndpoint(m.apiEndpoint)+endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return nil, err
 	}
@@ -665,7 +749,7 @@ func (m model) callRemoteMTU(endpoint string, params map[string]interface{}) (*c
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", m.apiKey)
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 10 * time.Minute} // bound requests; remote tests may run for minutes
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -691,7 +775,6 @@ func (m model) callRemoteMTU(endpoint string, params map[string]interface{}) (*c
 	return result, nil
 }
 
-// View renders the currently selected screen.
 func (m model) View() string {
 	switch m.currentScreen {
 	case connectionModeScreen:
@@ -831,7 +914,7 @@ func (m model) viewTestSelection() string {
 		}
 
 		switch {
-		case i < 5:
+		case i < 6: // The first six rows are selectable tests (index 6 is "Run Selected Tests")
 			checkbox := "[ ]"
 			if _, ok := m.selected[i]; ok {
 				checkbox = "[x]"
@@ -857,6 +940,7 @@ func (m model) viewTestSelection() string {
 		s += fmt.Sprintf("%s %s\n", cursor, test)
 	}
 
+	// Update help text based on whether we skipped the main menu
 	var helpText string
 	switch {
 	case m.skippedMainMenu:
@@ -878,7 +962,9 @@ func (m model) viewTestRunning() string {
 		s += fmt.Sprintf("Overall Progress: %d/%d tests (%.1f%%)\n", m.completedTests, m.totalTests, overallProgress)
 
 		progressBarWidth := 40
-		filledWidth := int(overallProgress / 100 * float64(progressBarWidth))
+		// Clamp to [0, width] so out-of-range progress values cannot produce
+		// a negative strings.Repeat count and panic the render loop.
+		filledWidth := clampProgressWidth(overallProgress/100*float64(progressBarWidth), progressBarWidth)
 		progressBar := strings.Repeat("█", filledWidth) + strings.Repeat("░", progressBarWidth-filledWidth)
 		s += fmt.Sprintf("[%s] %.1f%%\n\n", progressBar, overallProgress)
 
@@ -887,7 +973,7 @@ func (m model) viewTestRunning() string {
 			if m.testProgress > 0 {
 				s += fmt.Sprintf("Test Progress: %.1f%%\n", m.testProgress)
 
-				testFilledWidth := int(m.testProgress / 100 * float64(progressBarWidth))
+				testFilledWidth := clampProgressWidth(m.testProgress/100*float64(progressBarWidth), progressBarWidth)
 				testProgressBar := strings.Repeat("█", testFilledWidth) + strings.Repeat("░", progressBarWidth-testFilledWidth)
 				s += fmt.Sprintf("[%s] %.1f%%\n", testProgressBar, m.testProgress)
 			}
@@ -935,6 +1021,14 @@ func (m model) viewResults() string {
 		s += m.formatGroupedResults() + "\n"
 	}
 
+	if len(m.testErrors) > 0 {
+		s += errorStyle.Render("Errors:") + "\n"
+		for _, e := range m.testErrors {
+			s += errorStyle.Render("  "+e) + "\n"
+		}
+		s += "\n"
+	}
+
 	s += "\n" + helpStyle.Render("Press Enter or Esc to return to main menu")
 	return s
 }
@@ -959,10 +1053,56 @@ func (m model) formatResult(result common.TestResult) string {
 			result.MeanLatency))
 	case common.BufferbloatTest:
 		s.WriteString(fmt.Sprintf("Bufferbloat Test - Baseline: %.2fms, Loaded: %.2fms, Bufferbloat: %.2fms\n",
-			result.BaselineLatencyMs, result.DownlinkLoadedLatencyMs, result.BufferbloatMs))
+			result.BaselineLatencyMs, loadedLatencyMs(result), result.BufferbloatMs))
 	}
 
 	return s.String()
+}
+
+// resultSectionOrder fixes the order in which result sections are rendered;
+// iterating the grouping map directly reshuffled sections on every re-render.
+var resultSectionOrder = []common.TestType{
+	common.TCPTest,
+	common.TCPFastOpenTest,
+	common.TLSFastOpenTest,
+	common.UDPTest,
+	common.QUICTest,
+	common.MTUTest,
+	common.DNSTest,
+	common.HTTPTest,
+	common.QoSTest,
+	common.BufferbloatTest,
+}
+
+// orderedResultTypes returns the test types present in results: the known
+// types in resultSectionOrder first, then any others in first-seen order.
+func orderedResultTypes(results []common.TestResult) []common.TestType {
+	present := make(map[common.TestType]bool, len(results))
+	var extra []common.TestType
+	for _, r := range results {
+		if present[r.Type] {
+			continue
+		}
+		present[r.Type] = true
+		known := false
+		for _, t := range resultSectionOrder {
+			if t == r.Type {
+				known = true
+				break
+			}
+		}
+		if !known {
+			extra = append(extra, r.Type)
+		}
+	}
+
+	ordered := make([]common.TestType, 0, len(present))
+	for _, t := range resultSectionOrder {
+		if present[t] {
+			ordered = append(ordered, t)
+		}
+	}
+	return append(ordered, extra...)
 }
 
 func (m model) formatGroupedResults() string {
@@ -973,7 +1113,8 @@ func (m model) formatGroupedResults() string {
 
 	var s strings.Builder
 
-	for testType, results := range groupedResults {
+	for _, testType := range orderedResultTypes(m.testResults) {
+		results := groupedResults[testType]
 		if len(results) == 0 {
 			continue
 		}
@@ -1001,6 +1142,52 @@ func (m model) formatGroupedResults() string {
 	return s.String()
 }
 
+// sizeRowLabel names a table row for a result size; results that carry no
+// size (DNS, some remote responses) are shown as a single "All" row, or as
+// "DNS" for the DNS table.
+func sizeRowLabel(testType common.TestType, size common.TestSize) string {
+	if size == "" {
+		if testType == common.DNSTest {
+			return "DNS"
+		}
+		return "All"
+	}
+	return cases.Title(language.Und).String(string(size))
+}
+
+// orderedSizes returns the sizes present in results: Small, Medium and
+// Large first, then any other size (including "") in first-seen order, so
+// that every result ends up in some row.
+func orderedSizes(results []common.TestResult) []common.TestSize {
+	known := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
+	present := make(map[common.TestSize]bool, len(results))
+	var extra []common.TestSize
+	for _, r := range results {
+		if present[r.Size] {
+			continue
+		}
+		present[r.Size] = true
+		isKnown := false
+		for _, k := range known {
+			if k == r.Size {
+				isKnown = true
+				break
+			}
+		}
+		if !isKnown {
+			extra = append(extra, r.Size)
+		}
+	}
+
+	ordered := make([]common.TestSize, 0, len(present))
+	for _, k := range known {
+		if present[k] {
+			ordered = append(ordered, k)
+		}
+	}
+	return append(ordered, extra...)
+}
+
 func (m model) formatThroughputTable(testType common.TestType, results []common.TestResult) string {
 	var s strings.Builder
 
@@ -1012,49 +1199,46 @@ func (m model) formatThroughputTable(testType common.TestType, results []common.
 	s.WriteString(fmt.Sprintf("%-12s %-15s %-15s %-15s %-15s\n", "Size", "Min (Mbps)", "Average (Mbps)", "Max (Mbps)", "Packet Loss (%)"))
 	s.WriteString(strings.Repeat("-", 80) + "\n")
 
-	sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
-	for _, size := range sizes {
-		if sizeResults, exists := sizeGroups[size]; exists && len(sizeResults) > 0 {
-			var throughputs []float64
-			var packetLosses []float64
-
-			var minThroughput, avgThroughput, maxThroughput float64
-
-			for _, result := range sizeResults {
-				{
-					branchTaken := result.MinThroughput > 0 && result.MaxThroughput > 0
-					if branchTaken {
-						minThroughput = result.MinThroughput
-						avgThroughput = result.MeanThroughput
-						maxThroughput = result.MaxThroughput
-						break
-					}
-					if !branchTaken {
-						throughputs = append(throughputs, result.MeanThroughput)
-					}
-				}
-				if testType == common.UDPTest {
-					packetLosses = append(packetLosses, result.PacketLoss)
-				}
-			}
-
-			if minThroughput == 0 && len(throughputs) > 0 {
-				minThroughput, avgThroughput, _, maxThroughput = common.CalculateStatistics(throughputs)
-			}
-
-			var packetLossStr string
-			switch {
-			case len(packetLosses) > 0:
-				_, avgLoss, _, _ := common.CalculateStatistics(packetLosses)
-				packetLossStr = fmt.Sprintf("%.2f", avgLoss)
-
-			default:
-				packetLossStr = "N/A"
-			}
-
-			s.WriteString(fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s\n",
-				cases.Title(language.Und).String(string(size)), minThroughput, avgThroughput, maxThroughput, packetLossStr))
+	for _, size := range orderedSizes(results) {
+		sizeResults := sizeGroups[size]
+		if len(sizeResults) == 0 {
+			continue
 		}
+
+		// Every result in the group contributes: a result with interval
+		// min/max supplies those directly, otherwise its mean stands in for
+		// both. Packet loss is recorded for every UDP result regardless.
+		var minThroughput, maxThroughput float64
+		var means, packetLosses []float64
+
+		for i, result := range sizeResults {
+			lo, hi := result.MinThroughput, result.MaxThroughput
+			if lo <= 0 || hi <= 0 {
+				lo, hi = result.MeanThroughput, result.MeanThroughput
+			}
+			if i == 0 || lo < minThroughput {
+				minThroughput = lo
+			}
+			if i == 0 || hi > maxThroughput {
+				maxThroughput = hi
+			}
+			means = append(means, result.MeanThroughput)
+
+			if testType == common.UDPTest {
+				packetLosses = append(packetLosses, result.PacketLoss)
+			}
+		}
+
+		_, avgThroughput, _, _ := common.CalculateStatistics(means)
+
+		packetLossStr := "N/A"
+		if len(packetLosses) > 0 {
+			_, avgLoss, _, _ := common.CalculateStatistics(packetLosses)
+			packetLossStr = fmt.Sprintf("%.2f", avgLoss)
+		}
+
+		s.WriteString(fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s\n",
+			sizeRowLabel(testType, size), minThroughput, avgThroughput, maxThroughput, packetLossStr))
 	}
 
 	return s.String()
@@ -1071,41 +1255,43 @@ func (m model) formatLatencyTable(testType common.TestType, results []common.Tes
 	s.WriteString(fmt.Sprintf("%-12s %-15s %-15s %-15s\n", "Size", "Min (ms)", "Average (ms)", "Max (ms)"))
 	s.WriteString(strings.Repeat("-", 60) + "\n")
 
-	sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
-	for _, size := range sizes {
-		if sizeResults, exists := sizeGroups[size]; exists && len(sizeResults) > 0 {
-			var latencies []float64
-
-			var minLatency, avgLatency, maxLatency float64
-			var hasIntervalData bool
-
-			for _, result := range sizeResults {
-				{
-					branchTaken1 := result.MinLatency > 0 && result.MaxLatency > 0
-					if branchTaken1 {
-						minLatency = result.MinLatency
-						avgLatency = result.MeanLatency
-						maxLatency = result.MaxLatency
-						hasIntervalData = true
-						break
-					}
-					if !branchTaken1 {
-						if result.MeanLatency > 0 {
-							latencies = append(latencies, result.MeanLatency)
-						}
-					}
-				}
-			}
-
-			if !hasIntervalData && len(latencies) > 0 {
-				minLatency, avgLatency, _, maxLatency = common.CalculateStatistics(latencies)
-			}
-
-			if hasIntervalData || len(latencies) > 0 {
-				s.WriteString(fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f\n",
-					cases.Title(language.Und).String(string(size)), minLatency, avgLatency, maxLatency))
-			}
+	// DNS results carry no Size, so they land in the "" group and are shown
+	// as a single row; sized results keep their Small/Medium/Large rows.
+	for _, size := range orderedSizes(results) {
+		sizeResults := sizeGroups[size]
+		if len(sizeResults) == 0 {
+			continue
 		}
+
+		var minLatency, avgLatency, maxLatency float64
+		var means []float64
+		found := false
+
+		for _, result := range sizeResults {
+			lo, hi := result.MinLatency, result.MaxLatency
+			if lo <= 0 || hi <= 0 {
+				if result.MeanLatency <= 0 {
+					continue
+				}
+				lo, hi = result.MeanLatency, result.MeanLatency
+			}
+			if !found || lo < minLatency {
+				minLatency = lo
+			}
+			if !found || hi > maxLatency {
+				maxLatency = hi
+			}
+			found = true
+			means = append(means, result.MeanLatency)
+		}
+
+		if !found {
+			continue
+		}
+		_, avgLatency, _, _ = common.CalculateStatistics(means)
+
+		s.WriteString(fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f\n",
+			sizeRowLabel(testType, size), minLatency, avgLatency, maxLatency))
 	}
 
 	return s.String()
@@ -1130,31 +1316,37 @@ func (m model) formatBufferbloatTable(results []common.TestResult) string {
 		return ""
 	}
 
-	result := results[0]
+	result := results[0] // Bufferbloat tests typically return one result
 	var s strings.Builder
 
 	s.WriteString(fmt.Sprintf("%-20s %-12s %-12s %-12s\n", "Metric", "Low Load", "Delta", "High Load"))
 	s.WriteString(strings.Repeat("-", 60) + "\n")
 
-	if result.BaselineLatencyMs > 0 && result.DownlinkLoadedLatencyMs > 0 {
-		delta := result.DownlinkLoadedLatencyMs - result.BaselineLatencyMs
-		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Latency (ms)", result.BaselineLatencyMs, delta, result.DownlinkLoadedLatencyMs))
+	// Network latency metrics. The loaded figure comes from whichever phase
+	// ran (uplink-only runs never set DownlinkLoadedLatencyMs).
+	loaded := loadedLatencyMs(result)
+	if result.BaselineLatencyMs > 0 && loaded > 0 {
+		delta := loaded - result.BaselineLatencyMs
+		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Latency (ms)", result.BaselineLatencyMs, delta, loaded))
 	}
 
 	if result.BufferbloatMs != 0 {
 		s.WriteString(fmt.Sprintf("%-20s %-12s %-12.2f %-12s\n", "Bufferbloat (ms)", "-", result.BufferbloatMs, "-"))
 	}
 
+	// Uplink metrics
 	if result.LoadedThroughputUplinkMbps > 0 {
 		delta := result.LoadedThroughputUplinkMbps - 0
 		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Uplink throughput", 0.0, delta, result.LoadedThroughputUplinkMbps))
 	}
 
+	// Downlink metrics
 	if result.LoadedThroughputDownlinkMbps > 0 {
 		delta := result.LoadedThroughputDownlinkMbps - 0
 		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Downlink throughput", 0.0, delta, result.LoadedThroughputDownlinkMbps))
 	}
 
+	// Application suitability - only in Low Load and High Load columns
 	if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
 		keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
 		for _, k := range keys {
@@ -1174,9 +1366,67 @@ func (m model) formatBufferbloatTable(results []common.TestResult) string {
 	return s.String()
 }
 
-// RunInteractiveUI runs the terminal interface in the alternate screen until the program exits.
 func RunInteractiveUI(cfg *config.Config) error {
 	p := tea.NewProgram(NewModel(cfg), tea.WithAltScreen())
 	_, err := p.Run()
 	return err
+}
+
+// loadedLatencyMs returns the under-load latency for a bufferbloat result.
+// Read the combined figure first, then the per-direction measurements.
+func loadedLatencyMs(result common.TestResult) float64 {
+	switch {
+	case result.LoadedLatencyMs > 0:
+		return result.LoadedLatencyMs
+	case result.DownlinkLoadedLatencyMs > 0:
+		return result.DownlinkLoadedLatencyMs
+	default:
+		return result.LoadedUplinkLatencyMs
+	}
+}
+
+// clampProgressWidth bounds a computed bar fill to [0, width] so progress
+// values outside 0..100 cannot trigger a negative strings.Repeat count.
+func clampProgressWidth(filled float64, width int) int {
+	if filled < 0 {
+		return 0
+	}
+	if filled > float64(width) {
+		return width
+	}
+	return int(filled)
+}
+
+// bufferbloatAPIParams builds the request body for /api/test/bufferbloat.
+// Keys match the request type accepted by the API.
+func bufferbloatAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} {
+	return map[string]interface{}{
+		"server_addr":      serverAddr,
+		"server_tcp_port":  cfg.TCPPort(),
+		"server_tls_port":  cfg.TLSPort(),
+		"server_udp_port":  cfg.UDPPort(),
+		"server_quic_port": cfg.QUICPort(),
+		"duration":         cfg.BBDuration(),
+		"probe_hz":         cfg.BBProbeHz(),
+		"bandwidth":        cfg.BBLoadBandwidth(),
+		"packet_size":      cfg.BBLoadPacketSize(),
+		"proto_test":       cfg.BBProtoTest(),
+		"proto_load":       cfg.BBProtoLoad(),
+		"enable_pcap":      cfg.BBPCAP(),
+		"uplink":           cfg.BBUplink(),
+		"downlink":         cfg.BBDownlink(),
+		"verbose":          cfg.Verbose(),
+		"use_tls":          cfg.UseTLS(),
+		"use_ipv6":         cfg.UseIPv6(),
+	}
+}
+
+// serverHost strips an optional :port from the configured server address.
+// The remote API takes the bare host and adds the per-protocol port itself;
+// sending "host:port" made every remote test dial host:port:port.
+func serverHost(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")
 }

@@ -266,3 +266,8 @@ func NewConfig() (*Config, error) {
 	}
 	return cfg, nil
 }
+
+// GetAddressesFor resolves the target entered in the interactive client.
+func (c *Config) GetAddressesFor(address string) (string, netip.Addr, netip.Addr, error) {
+	return c.getAddresses(address)
+}

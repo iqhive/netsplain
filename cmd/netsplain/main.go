@@ -332,6 +332,7 @@ func runClient(cfg *config.Config) {
 				continue
 			}
 			fmt.Printf("\n--- Testing %s address: %s ---\n", a.label, a.addr)
+			firstResultForAddr := len(summary.Results)
 			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSServerPort(), cfg.DNSServerIP(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
 			{
@@ -815,6 +816,11 @@ func runClient(cfg *config.Config) {
 					fmt.Printf("Stopped PCAP capture\n")
 				}
 			}
+			resultsMutex.Lock()
+			for i := firstResultForAddr; i < len(summary.Results); i++ {
+				summary.Results[i].Address = a.addr
+			}
+			resultsMutex.Unlock()
 		}
 	}
 

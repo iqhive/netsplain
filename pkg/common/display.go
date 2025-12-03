@@ -8,7 +8,13 @@ import (
 )
 
 type GroupedResults struct {
-	TCPResults         []TestResult
+	TCPResults []TestResult
+	// TCPFastOpenResults and TLSFastOpenResults hold the Fast Open variants
+	// separately so they render as their own tables instead of being
+	// silently dropped (or colliding with plain TCP results of the same
+	// size).
+	TCPFastOpenResults []TestResult
+	TLSFastOpenResults []TestResult
 	UDPResults         []TestResult
 	QUICResults        []TestResult
 	DNSResults         []TestResult
@@ -18,7 +24,6 @@ type GroupedResults struct {
 	BufferbloatResults []TestResult
 }
 
-// GroupResultsByType collects measurements for each test type, preserving their input order within each group.
 func GroupResultsByType(results []TestResult) GroupedResults {
 	grouped := GroupedResults{}
 
@@ -26,6 +31,10 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 		switch result.Type {
 		case TCPTest:
 			grouped.TCPResults = append(grouped.TCPResults, result)
+		case TCPFastOpenTest:
+			grouped.TCPFastOpenResults = append(grouped.TCPFastOpenResults, result)
+		case TLSFastOpenTest:
+			grouped.TLSFastOpenResults = append(grouped.TLSFastOpenResults, result)
 		case UDPTest:
 			grouped.UDPResults = append(grouped.UDPResults, result)
 		case QUICTest:
@@ -46,47 +55,60 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 	return grouped
 }
 
-// PrintGroupedResults writes the populated measurement groups to standard output.
+// addressGroup is the subset of a result group measured against one server
+// address.
+type addressGroup struct {
+	Address string
+	Results []TestResult
+}
+
+// splitByAddress partitions results by the address they were measured
+// against, preserving first-seen order. Results without an address form a
+// single group. Rendering each address separately keeps dual-stack runs from
+// overwriting one family's rows with the other's (the per-size tables keep
+// one result per size).
+func splitByAddress(results []TestResult) []addressGroup {
+	var groups []addressGroup
+	index := make(map[string]int)
+	for _, r := range results {
+		i, ok := index[r.Address]
+		if !ok {
+			i = len(groups)
+			index[r.Address] = i
+			groups = append(groups, addressGroup{Address: r.Address})
+		}
+		groups[i].Results = append(groups[i].Results, r)
+	}
+	return groups
+}
+
+// displayPerAddress renders results with display once per server address,
+// labelling each table when more than one address was tested.
+func displayPerAddress(results []TestResult, display func([]TestResult)) {
+	if len(results) == 0 {
+		return
+	}
+	groups := splitByAddress(results)
+	for _, g := range groups {
+		if len(groups) > 1 && g.Address != "" {
+			fmt.Printf("Server address: %s\n", g.Address)
+		}
+		display(g.Results)
+		fmt.Println()
+	}
+}
+
 func PrintGroupedResults(grouped GroupedResults) {
-	if len(grouped.TCPResults) > 0 {
-		DisplayTCPResults(grouped.TCPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.UDPResults) > 0 {
-		DisplayUDPResults(grouped.UDPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.QUICResults) > 0 {
-		DisplayQUICResults(grouped.QUICResults)
-		fmt.Println()
-	}
-
-	if len(grouped.DNSResults) > 0 {
-		DisplayDNSResults(grouped.DNSResults)
-		fmt.Println()
-	}
-
-	if len(grouped.HTTPResults) > 0 {
-		DisplayHTTPResults(grouped.HTTPResults)
-		fmt.Println()
-	}
-
-	if len(grouped.QoSResults) > 0 {
-		DisplayQoSResults(grouped.QoSResults)
-		fmt.Println()
-	}
-
-	if len(grouped.BufferbloatResults) > 0 {
-		DisplayBufferbloatResults(grouped.BufferbloatResults)
-		fmt.Println()
-	}
-
-	if len(grouped.MTUResults) > 0 {
-		DisplayMTUResults(grouped.MTUResults)
-		fmt.Println()
-	}
+	displayPerAddress(grouped.TCPResults, DisplayTCPResults)
+	displayPerAddress(grouped.TCPFastOpenResults, func(r []TestResult) { displayTCPResultsTitled(tcpFastOpenTableTitle, r) })
+	displayPerAddress(grouped.TLSFastOpenResults, func(r []TestResult) { displayTCPResultsTitled(tlsFastOpenTableTitle, r) })
+	displayPerAddress(grouped.UDPResults, DisplayUDPResults)
+	displayPerAddress(grouped.QUICResults, DisplayQUICResults)
+	displayPerAddress(grouped.DNSResults, DisplayDNSResults)
+	displayPerAddress(grouped.HTTPResults, DisplayHTTPResults)
+	displayPerAddress(grouped.QoSResults, DisplayQoSResults)
+	displayPerAddress(grouped.BufferbloatResults, DisplayBufferbloatResults)
+	displayPerAddress(grouped.MTUResults, DisplayMTUResults)
 }
 
 func printTCPGroupedResults(results []TestResult) {
@@ -808,7 +830,20 @@ func DisplayUDPResults(results []TestResult) {
 	DisplayTable("UDP TEST RESULTS", headers, rows)
 }
 
+const (
+	tcpTableTitle         = "TCP TEST RESULTS"
+	tcpFastOpenTableTitle = "TCP FAST OPEN TEST RESULTS"
+	tlsFastOpenTableTitle = "TLS FAST OPEN TEST RESULTS"
+)
+
 func DisplayTCPResults(results []TestResult) {
+	displayTCPResultsTitled(tcpTableTitle, results)
+}
+
+// displayTCPResultsTitled renders the per-size TCP metrics table under the
+// given title; it is shared by the plain TCP, TCP Fast Open and TLS Fast
+// Open result groups.
+func displayTCPResultsTitled(title string, results []TestResult) {
 	if len(results) == 0 {
 		return
 	}
@@ -912,7 +947,7 @@ func DisplayTCPResults(results []TestResult) {
 		Data:   createTTFBDataArray(func(r TestResult) float64 { return r.TimeToFirstByte }),
 	})
 
-	DisplayTable("TCP TEST RESULTS", headers, rows)
+	DisplayTable(title, headers, rows)
 
 	if len(results) > 0 {
 		r := results[0]

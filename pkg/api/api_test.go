@@ -147,14 +147,14 @@ func TestHTTPHandlerMethodNotAllowed(t *testing.T) {
 	}
 }
 
-func TestRunFullTest(t *testing.T) {
+func runFullTestAgainstNothing(t *testing.T, runTCP, runUDP, runMTU bool) (*common.TestSummary, error) {
+	t.Helper()
 	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
 	if err != nil {
 		t.Fatalf("Failed to create auth manager: %v", err)
 	}
 	a := NewAPI(authManager)
-
-	summary, _ := a.RunFullTest(
+	return a.RunFullTest(
 		context.Background(),
 		"127.0.0.1",
 		59999,
@@ -162,9 +162,9 @@ func TestRunFullTest(t *testing.T) {
 		59998,
 		59997,
 		59996,
-		true,
-		true,
-		true,
+		runTCP,
+		runUDP,
+		runMTU,
 		1,
 		1,
 		1,
@@ -173,9 +173,35 @@ func TestRunFullTest(t *testing.T) {
 		false,
 		false,
 	)
+}
 
-	if summary == nil {
-		t.Error("RunFullTest() returned nil summary")
+func TestRunFullTest(t *testing.T) {
+	summary, err := runFullTestAgainstNothing(t, true, true, true)
+	if err == nil {
+		t.Fatalf("expected an error when no test produced a result, got summary %+v", summary)
+	}
+	if summary != nil {
+		t.Errorf("expected nil summary on error, got %+v", summary)
+	}
+	for _, want := range []string{"no test produced a result", "mtu discovery", "tcp small", "tls fast open large", "udp large"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should mention %q, got: %v", want, err)
+		}
+	}
+
+	_, err = runFullTestAgainstNothing(t, true, false, false)
+	if err == nil {
+		t.Fatal("expected an error with TCP only and no server")
+	}
+	if strings.Contains(err.Error(), "mtu discovery") {
+		t.Errorf("runMTU=false must not attempt MTU discovery, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "udp") {
+		t.Errorf("runUDP=false must not run UDP tests, got: %v", err)
+	}
+
+	if _, err := runFullTestAgainstNothing(t, false, false, false); err == nil || !strings.Contains(err.Error(), "no tests selected") {
+		t.Errorf("expected 'no tests selected' error, got: %v", err)
 	}
 }
 
@@ -381,20 +407,20 @@ func TestHTTPHandlerRunFullTest(t *testing.T) {
 	handler := a.HTTPHandler()
 
 	reqBody := `{
-		"server-addr":"127.0.0.1",
-		"server-tcp-port":59999,
-		"server-udp-port":59998,
-		"server-quic-port":59997,
-		"run-tcp":true,
-		"run-udp":true,
-		"run-mtu":true,
+		"server_addr":"127.0.0.1",
+		"server_tcp_port":59999,
+		"server_udp_port":59998,
+		"server_quic_port":59997,
+		"run_tcp":true,
+		"run_udp":true,
+		"run_mtu":true,
 		"parallel":1,
 		"duration":1,
-		"tcp-buffer-size":1024,
-		"udp-bandwidth":1024,
+		"tcp_buffer_size":1024,
+		"udp_bandwidth":1024,
 		"verbose":false,
-		"use-tls":false,
-		"use-ipv6":false
+		"use_tls":false,
+		"use_ipv6":false
 	}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/full", strings.NewReader(reqBody))
 	req.Header.Set("X-API-Key", "test_key")
@@ -402,8 +428,18 @@ func TestHTTPHandlerRunFullTest(t *testing.T) {
 
 	handler.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status code %d, got %d", http.StatusOK, w.Code)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("Expected status code %d (no test produced a result), got %d: %s", http.StatusInternalServerError, w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "no test produced a result") {
+		t.Errorf("error body should explain that no test produced a result, got: %s", body)
+	}
+
+	for _, want := range []string{"mtu discovery", "tcp small", "udp small"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("error body should mention the attempted %q test, got: %s", want, body)
+		}
 	}
 }
 
