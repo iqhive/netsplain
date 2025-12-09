@@ -1,0 +1,101 @@
+package client
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iqhive/netsplain/pkg/common"
+)
+
+// TCP dial addresses must bracket IPv6 and accept pre-bracketed input.
+func TestJoinHostPort(t *testing.T) {
+	cases := []struct {
+		host string
+		port int
+		want string
+	}{
+		{"2001:db8::1", 5201, "[2001:db8::1]:5201"},
+		{"[2001:db8::1]", 5201, "[2001:db8::1]:5201"},
+		{"192.168.1.10", 5201, "192.168.1.10:5201"},
+		{"localhost", 5201, "localhost:5201"},
+		{"example.com", 443, "example.com:443"},
+		{"::1", 80, "[::1]:80"},
+	}
+	for _, tc := range cases {
+		if got := joinHostPort(tc.host, tc.port); got != tc.want {
+			t.Errorf("joinHostPort(%q, %d) = %q, want %q", tc.host, tc.port, got, tc.want)
+		}
+	}
+}
+
+// An unspecified HTTP parallelism value must still allow the request to finish.
+func TestRunHTTPTestWithParallelZeroCompletes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	c := NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", false, false, false, false, true, nil)
+
+	testReq := &common.TestRequest{
+		TestType: common.HTTPTest,
+		URL:      srv.URL,
+		Method:   http.MethodGet,
+		Queries:  3,
+		Serial:   1,
+		Parallel: 0,
+	}
+
+	done := make(chan struct{})
+	var (
+		result *common.TestResult
+		err    error
+	)
+	go func() {
+		defer close(done)
+		result, err = c.runHTTPTestWithRequest(testReq, nil)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("HTTP test with parallel=0 did not complete")
+	}
+
+	if err != nil {
+		t.Fatalf("runHTTPTestWithRequest failed: %v", err)
+	}
+	if result.PacketsSent != 3 {
+		t.Errorf("expected 3 requests, got %d", result.PacketsSent)
+	}
+	if result.PacketsReceived != 3 {
+		t.Errorf("expected 3 successful requests, got %d", result.PacketsReceived)
+	}
+}
+
+// HTTP response bodies must be bounded by maxHTTPResponseBodyBytes.
+func TestHTTPResponseSizeCapped(t *testing.T) {
+	originalCap := maxHTTPResponseBodyBytes
+	maxHTTPResponseBodyBytes = 1024
+	defer func() { maxHTTPResponseBodyBytes = originalCap }()
+
+	body := strings.Repeat("x", 10*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	c := NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", false, false, false, false, true, nil)
+
+	got := c.performHTTPRequest(http.MethodGet, srv.URL, nil)
+	if got.Error != nil {
+		t.Fatalf("performHTTPRequest failed: %v", got.Error)
+	}
+	if got.ResponseSize != maxHTTPResponseBodyBytes {
+		t.Errorf("expected response size capped at %d, got %d", maxHTTPResponseBodyBytes, got.ResponseSize)
+	}
+}

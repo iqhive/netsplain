@@ -54,7 +54,7 @@ func TestConfiguredDNSAndHTTPMeasurements(t *testing.T) {
 	if queries.Load() < 2 || result.PacketsReceived != 2 || result.PacketLoss != 0 {
 		t.Fatalf("configured resolver was not measured: %+v (%d requests)", result, queries.Load())
 	}
-	if err := c.performDNSQuery("INVALID", "netsplain.test"); err == nil {
+	if err := c.performDNSQuery(&common.TestRequest{}, "INVALID", "netsplain.test"); err == nil {
 		t.Fatal("unsupported record type accepted")
 	}
 	var requests atomic.Int32

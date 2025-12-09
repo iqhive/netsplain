@@ -137,3 +137,88 @@ func TestQUICWithTLS(t *testing.T) {
 		t.Errorf("Expected at least 1024 bytes received, got %d", result.BytesReceived)
 	}
 }
+
+func TestQUICSessionRouting(t *testing.T) {
+	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
+	if err := s.Start(); err != nil {
+		t.Fatalf("start QUIC server: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Stop() })
+	tlsConf := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"netsplain-quic"}} //nolint:gosec // test server
+	dial := func(t *testing.T) quic.Stream {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		t.Cleanup(cancel)
+		sess, err := quic.DialAddr(ctx, s.quicListener.Addr().String(), tlsConf, nil)
+		if err != nil {
+			t.Fatalf("dial quic: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.CloseWithError(0, "done") })
+		stream, err := sess.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		return stream
+	}
+
+	t.Run("throughput", func(t *testing.T) {
+		stream := dial(t)
+		enc := json.NewEncoder(stream)
+		dec := json.NewDecoder(stream)
+		_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if err := enc.Encode(map[string]interface{}{"type": "quic", "size": "small", "duration": 5}); err != nil {
+			t.Fatal(err)
+		}
+		var ack map[string]string
+		if err := dec.Decode(&ack); err != nil || ack["status"] != "ready" {
+			t.Fatalf("ack: %v %v", ack, err)
+		}
+		data := make([]byte, 1000)
+		if err := enc.Encode(map[string]interface{}{"timestamp": time.Now().UnixNano(), "data": data}); err != nil {
+			t.Fatal(err)
+		}
+		var a struct {
+			Received int64 `json:"received"`
+		}
+		if err := dec.Decode(&a); err != nil || a.Received == 0 {
+			t.Fatalf("data ack: %+v %v", a, err)
+		}
+		if err := enc.Encode(map[string]bool{"end": true}); err != nil {
+			t.Fatal(err)
+		}
+		var result common.TestResult
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("result: %v", err)
+		}
+		if result.BytesReceived != int64(len(data)) || result.PacketsReceived != 1 {
+			t.Fatalf("server result bytes=%d packets=%d, want %d/1", result.BytesReceived, result.PacketsReceived, len(data))
+		}
+		if result.Size != common.SmallTest {
+			t.Fatalf("server result size = %q, want the requested small", result.Size)
+		}
+	})
+
+	t.Run("echo", func(t *testing.T) {
+		stream := dial(t)
+		enc := json.NewEncoder(stream)
+		dec := json.NewDecoder(stream)
+		_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if err := enc.Encode(map[string]interface{}{"type": common.QUICTest, "mode": "echo"}); err != nil {
+			t.Fatal(err)
+		}
+		var ack map[string]string
+		if err := dec.Decode(&ack); err != nil || ack["status"] != "ready" {
+			t.Fatalf("ack: %v %v", ack, err)
+		}
+		if err := enc.Encode(map[string]int64{"timestamp": 12345}); err != nil {
+			t.Fatal(err)
+		}
+		var resp struct {
+			Received  int64 `json:"received"`
+			Timestamp int64 `json:"timestamp"`
+		}
+		if err := dec.Decode(&resp); err != nil || resp.Timestamp != 12345 || resp.Received == 0 {
+			t.Fatalf("echo: %+v %v", resp, err)
+		}
+	})
+}

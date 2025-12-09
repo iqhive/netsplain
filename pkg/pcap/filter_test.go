@@ -115,3 +115,136 @@ func TestGenerateAutoFilterZeroPorts(t *testing.T) {
 		t.Errorf("GenerateAutoFilter() = %v, expected %v", result, expected)
 	}
 }
+
+// Bind-all server addresses must not become host 0.0.0.0 or host :: filter
+// clauses, which match no traffic.
+func TestGenerateAutoFilterUnspecifiedIPv4(t *testing.T) {
+	result := GenerateAutoFilter(5001, 5002, 0, "0.0.0.0", []string{"tcp", "udp"})
+	expected := "tcp port 5001 or udp port 5002"
+	if result != expected {
+		t.Errorf("GenerateAutoFilter() = %v, expected %v", result, expected)
+	}
+}
+
+func TestGenerateAutoFilterUnspecifiedIPv6(t *testing.T) {
+	result := GenerateAutoFilter(5001, 0, 0, "::", []string{"tcp"})
+	expected := "tcp port 5001"
+	if result != expected {
+		t.Errorf("GenerateAutoFilter() = %v, expected %v", result, expected)
+	}
+}
+
+func TestGenerateAutoFilterUnspecifiedNoEnabledTests(t *testing.T) {
+	result := GenerateAutoFilter(0, 0, 0, "0.0.0.0", nil)
+	expected := "tcp or udp"
+	if result != expected {
+		t.Errorf("GenerateAutoFilter() = %v, expected %v", result, expected)
+	}
+}
+
+// The IPv4-mapped form of the unspecified address is unspecified too.
+func TestGenerateAutoFilterUnspecifiedMappedIPv4(t *testing.T) {
+	result := GenerateAutoFilter(5001, 0, 0, "::ffff:0.0.0.0", []string{"tcp"})
+	expected := "tcp port 5001"
+	if result != expected {
+		t.Errorf("GenerateAutoFilter() = %v, expected %v", result, expected)
+	}
+}
+
+func TestGenerateCaptureFilter(t *testing.T) {
+	ports := FilterOptions{TCPPort: 5201, TLSPort: 5443, UDPPort: 5202, QUICPort: 6121}
+	with := func(addr string, tests ...string) FilterOptions {
+		o := ports
+		o.ServerAddr = addr
+		o.EnabledTests = tests
+		return o
+	}
+
+	cases := []struct {
+		name string
+		opts FilterOptions
+		want string
+	}{
+		{name: "tcp", opts: with("", "tcp"), want: "tcp port 5201"},
+		{name: "tcp_fastopen", opts: with("", "tcp_fastopen"), want: "tcp port 5201"},
+		{name: "tls_fastopen uses the TLS port", opts: with("", "tls_fastopen"), want: "tcp port 5443"},
+		{name: "udp", opts: with("", "udp"), want: "udp port 5202"},
+		{name: "qos runs over the UDP port", opts: with("", "qos"), want: "udp port 5202"},
+		{name: "mtu runs over the UDP port", opts: with("", "mtu"), want: "udp port 5202"},
+		{name: "quic", opts: with("", "quic"), want: "udp port 6121"},
+		{name: "bufferbloat covers every port", opts: with("", "bufferbloat"), want: "tcp port 5201 or tcp port 5443 or udp port 5202 or udp port 6121"},
+
+		{name: "tls variant with TLS port", opts: with("", "tls"), want: "tcp port 5443"},
+		{name: "tcp and tls_fastopen both ports", opts: with("", "tcp", "tls_fastopen"), want: "tcp port 5201 or tcp port 5443"},
+		{
+			name: "tls_fastopen falls back to the TCP port without a TLS port",
+			opts: FilterOptions{TCPPort: 5201, EnabledTests: []string{"tls_fastopen"}},
+			want: "tcp port 5201",
+		},
+		{
+			name: "tls_fastopen with neither port",
+			opts: FilterOptions{UDPPort: 5202, EnabledTests: []string{"tls_fastopen"}},
+			want: "tcp or udp",
+		},
+
+		{name: "repeated tests emit one clause", opts: with("", "tcp", "tcp_fastopen", "tcp"), want: "tcp port 5201"},
+		{
+			name: "TLS on the TCP port emits one clause",
+			opts: FilterOptions{TCPPort: 5201, TLSPort: 5201, EnabledTests: []string{"tcp", "tls_fastopen"}},
+			want: "tcp port 5201",
+		},
+		{
+			name: "QUIC on the UDP port emits one clause",
+			opts: FilterOptions{UDPPort: 5202, QUICPort: 5202, EnabledTests: []string{"udp", "quic"}},
+			want: "udp port 5202",
+		},
+		{name: "stable order regardless of input order", opts: with("", "quic", "udp", "tls_fastopen", "tcp"), want: "tcp port 5201 or tcp port 5443 or udp port 5202 or udp port 6121"},
+
+		{name: "IPv4 host", opts: with("192.0.2.1", "tcp"), want: "(tcp port 5201) and (host 192.0.2.1)"},
+		{name: "IPv4 host with port", opts: with("192.0.2.1:5201", "tcp"), want: "(tcp port 5201) and (host 192.0.2.1)"},
+		{name: "IPv6 host", opts: with("2001:db8::1", "tcp"), want: "(tcp port 5201) and (host 2001:db8::1)"},
+		{name: "bracketed IPv6 host", opts: with("[2001:db8::1]", "tcp"), want: "(tcp port 5201) and (host 2001:db8::1)"},
+		{name: "bracketed IPv6 host with port", opts: with("[2001:db8::1]:5201", "udp"), want: "(udp port 5202) and (host 2001:db8::1)"},
+		{name: "unspecified IPv4 adds no host clause", opts: with("0.0.0.0", "tcp", "udp"), want: "tcp port 5201 or udp port 5202"},
+		{name: "unspecified IPv6 adds no host clause", opts: with("::", "tcp"), want: "tcp port 5201"},
+		{name: "bracketed unspecified IPv6 adds no host clause", opts: with("[::]:5201", "tcp"), want: "tcp port 5201"},
+		{name: "mapped unspecified adds no host clause", opts: with("::ffff:0.0.0.0", "tcp"), want: "tcp port 5201"},
+		{name: "hostname adds no host clause", opts: with("server.example", "tcp"), want: "tcp port 5201"},
+		{name: "host only", opts: with("192.0.2.1"), want: "host 192.0.2.1"},
+
+		{name: "no tests", opts: with(""), want: "tcp or udp"},
+		{name: "unknown tests", opts: with("", "dns", "http"), want: "tcp or udp"},
+		{name: "zero ports", opts: FilterOptions{EnabledTests: []string{"tcp", "udp", "quic", "bufferbloat"}}, want: "tcp or udp"},
+		{name: "unspecified address and no tests", opts: with("0.0.0.0"), want: "tcp or udp"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := GenerateCaptureFilter(tc.opts); got != tc.want {
+				t.Errorf("GenerateCaptureFilter(%+v) = %q, want %q", tc.opts, got, tc.want)
+			}
+		})
+	}
+}
+
+// GenerateAutoFilter must stay a thin wrapper: the same inputs give the same
+// filter as GenerateCaptureFilter without a TLS port.
+func TestGenerateAutoFilterDelegatesToGenerateCaptureFilter(t *testing.T) {
+	cases := []struct {
+		tcp, udp, quic int
+		addr           string
+		tests          []string
+	}{
+		{5201, 5202, 6121, "", []string{"tcp", "udp", "quic"}},
+		{5201, 5202, 6121, "203.0.113.1", []string{"tcp", "tcp_fastopen", "tls_fastopen", "udp"}},
+		{5201, 5202, 6121, "[2001:db8::1]", []string{"bufferbloat"}},
+		{0, 0, 0, "0.0.0.0", nil},
+	}
+	for _, tc := range cases {
+		got := GenerateAutoFilter(tc.tcp, tc.udp, tc.quic, tc.addr, tc.tests)
+		want := GenerateCaptureFilter(FilterOptions{TCPPort: tc.tcp, UDPPort: tc.udp, QUICPort: tc.quic, ServerAddr: tc.addr, EnabledTests: tc.tests})
+		if got != want {
+			t.Errorf("GenerateAutoFilter(%d, %d, %d, %q, %v) = %q, want %q", tc.tcp, tc.udp, tc.quic, tc.addr, tc.tests, got, want)
+		}
+	}
+}

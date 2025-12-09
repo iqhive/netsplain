@@ -3,8 +3,8 @@
 package pcap
 
 import (
-	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/google/gopacket"
@@ -22,18 +22,19 @@ type BufferbloatLossAnalyzer struct {
 	protoTest string
 	phase     string
 
-	baseSent int64
-	baseRecv int64
-	dlSent   int64
-	dlRecv   int64
-	ulSent   int64
-	ulRecv   int64
+	baseData, baseRT   int64
+	dlData, dlRT       int64
+	ulData, ulRT       int64
+	baseBytes, baseRTB int64
+	dlBytes, dlRTB     int64
+	ulBytes, ulRTB     int64
 
-	baseRT int64
-	dlRT   int64
-	ulRT   int64
+	lastSeq map[flowKey]uint32
+}
 
-	lastSeq map[string]uint32
+type flowKey struct {
+	src, dst     netip.Addr
+	sport, dport uint16
 }
 
 func NewBufferbloatLossAnalyzer(clientIP, serverIP net.IP, tcpPort, udpPort, quicPort int, protoLoad, protoTest string) *BufferbloatLossAnalyzer {
@@ -45,7 +46,7 @@ func NewBufferbloatLossAnalyzer(clientIP, serverIP net.IP, tcpPort, udpPort, qui
 		quicPort:  quicPort,
 		protoLoad: protoLoad,
 		protoTest: protoTest,
-		lastSeq:   make(map[string]uint32),
+		lastSeq:   make(map[flowKey]uint32),
 	}
 }
 
@@ -126,165 +127,124 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 
 	isC2S := srcIP.Equal(a.clientIP) && dstIP.Equal(a.serverIP)
 	isS2C := srcIP.Equal(a.serverIP) && dstIP.Equal(a.clientIP)
-
-	if phase == "baseline" {
-		switch {
-		case a.protoTest == "tcp" || a.protoTest == "tls":
-			if l4proto == "tcp" && (int(dstPort) == a.tcpPort || int(srcPort) == a.tcpPort) {
-				switch {
-				case isC2S:
-					a.baseSent++
-
-				case isS2C:
-					a.baseRecv++
-				}
-			}
-
-		default:
-			if l4proto == "udp" && (int(dstPort) == a.quicPort || int(srcPort) == a.quicPort) {
-				switch {
-				case isC2S:
-					a.baseSent++
-
-				case isS2C:
-					a.baseRecv++
-				}
-			}
-		}
+	if !isC2S && !isS2C {
 		return
 	}
 
-	switch a.protoLoad {
-	case "tcp":
-		if l4proto != "tcp" {
-			return
-		}
-		if !(int(dstPort) == a.tcpPort || int(srcPort) == a.tcpPort) {
-			return
-		}
-	case "udp":
-		if l4proto != "udp" {
-			return
-		}
-		if !(int(dstPort) == a.udpPort || int(srcPort) == a.udpPort) {
-			if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
-				key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
-				if last, ok := a.lastSeq[key]; ok {
-					if tcpHdr.Seq <= last {
-						switch phase {
-						case "baseline":
-							a.baseRT++
-						case "uplink":
-							if isC2S {
-								a.ulRT++
-							}
-							if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
-								key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
-								if last, ok := a.lastSeq[key]; ok {
-									if tcpHdr.Seq <= last {
-										switch phase {
-										case "baseline":
-											a.baseRT++
-										case "uplink":
-											if isC2S {
-												a.ulRT++
-											}
-										case "downlink":
-											if isS2C {
-												a.dlRT++
-											}
-										}
-									}
-								}
-								a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
-							}
-
-							if l4proto == "tcp" && tcpHdr != nil && len(tcpHdr.Payload) > 0 {
-								key := fmt.Sprintf("%s:%d->%s:%d", srcIP.String(), srcPort, dstIP.String(), dstPort)
-								if last, ok := a.lastSeq[key]; ok {
-									if tcpHdr.Seq <= last {
-										switch phase {
-										case "baseline":
-											a.baseRT++
-										case "uplink":
-											if isC2S {
-												a.ulRT++
-											}
-										case "downlink":
-											if isS2C {
-												a.dlRT++
-											}
-										}
-									}
-								}
-								a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
-							}
-
-						case "downlink":
-							if isS2C {
-								a.dlRT++
-							}
-						}
-					}
-				}
-				a.lastSeq[key] = tcpHdr.Seq + uint32(len(tcpHdr.Payload))
-			}
-
-			return
-		}
-	case "quic", "":
-		if l4proto != "udp" {
-			return
-		}
-		if !(int(dstPort) == a.quicPort || int(srcPort) == a.quicPort) {
-			return
-		}
+	if !a.flowMatchesPhase(phase, l4proto, srcPort, dstPort) {
+		return
 	}
 
-	switch {
-	case phase == "uplink":
-		switch {
-		case isC2S:
-			a.ulSent++
+	if l4proto != "tcp" || tcpHdr == nil || len(tcpHdr.Payload) == 0 {
+		return
+	}
 
-		case isS2C:
-			a.ulRecv++
+	rtBytes := a.noteTCPSegment(srcIP, dstIP, srcPort, dstPort, tcpHdr)
+	rt := rtBytes > 0
+	size := int64(len(tcpHdr.Payload))
+
+	switch phase {
+	case "baseline":
+
+		a.baseData++
+		a.baseBytes += size
+		a.baseRTB += rtBytes
+		if rt {
+			a.baseRT++
 		}
-
-	case phase == "downlink":
-		switch {
-		case isS2C:
-			a.dlRecv++
-
-		case isC2S:
-			a.dlSent++
+	case "uplink":
+		if isC2S {
+			a.ulData++
+			a.ulBytes += size
+			a.ulRTB += rtBytes
+			if rt {
+				a.ulRT++
+			}
+		}
+	case "downlink":
+		if isS2C {
+			a.dlData++
+			a.dlBytes += size
+			a.dlRTB += rtBytes
+			if rt {
+				a.dlRT++
+			}
 		}
 	}
 }
 
-func pctWithRT(sent, recv, rt int64) float64 {
-	if sent <= 0 {
+func (a *BufferbloatLossAnalyzer) flowMatchesPhase(phase, l4proto string, srcPort, dstPort uint16) bool {
+	onPort := func(port int) bool {
+		return port > 0 && (int(dstPort) == port || int(srcPort) == port)
+	}
+
+	if phase == "baseline" {
+		if a.protoTest == "tcp" || a.protoTest == "tls" {
+			return l4proto == "tcp" && onPort(a.tcpPort)
+		}
+		return l4proto == "udp" && onPort(a.quicPort)
+	}
+
+	switch a.protoLoad {
+	case "tcp":
+		return l4proto == "tcp" && onPort(a.tcpPort)
+	case "udp":
+		return l4proto == "udp" && onPort(a.udpPort)
+	case "quic", "":
+		return l4proto == "udp" && onPort(a.quicPort)
+	}
+	return false
+}
+
+func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, dstPort uint16, tcpHdr *layers.TCP) int64 {
+	src, _ := netip.AddrFromSlice(srcIP)
+	dst, _ := netip.AddrFromSlice(dstIP)
+	key := flowKey{src: src.Unmap(), dst: dst.Unmap(), sport: srcPort, dport: dstPort}
+	seq := tcpHdr.Seq
+	size := uint32(len(tcpHdr.Payload))
+	end := seq + size
+
+	last, ok := a.lastSeq[key]
+	if !ok {
+		a.lastSeq[key] = end
 		return 0
 	}
-	lost := (sent - recv) + rt
-	if lost < 0 {
-		lost = 0
+
+	var rtBytes int64
+	if int32(seq-last) < 0 {
+		behind := last - seq
+		if behind > size {
+			behind = size
+		}
+		rtBytes = int64(behind)
 	}
-	return 100.0 * float64(lost) / float64(sent)
+	if int32(end-last) > 0 {
+		a.lastSeq[key] = end
+	}
+	return rtBytes
+}
+
+func lossPct(dataBytes, rtBytes int64) float64 {
+	if dataBytes <= 0 {
+		return 0
+	}
+	return 100.0 * float64(rtBytes) / float64(dataBytes)
 }
 
 func (a *BufferbloatLossAnalyzer) BaselineLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pctWithRT(a.baseSent, a.baseRecv, a.baseRT)
+	return lossPct(a.baseBytes, a.baseRTB)
 }
+
 func (a *BufferbloatLossAnalyzer) DownlinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pctWithRT(a.dlSent, a.dlRecv, a.dlRT)
+	return lossPct(a.dlBytes, a.dlRTB)
 }
+
 func (a *BufferbloatLossAnalyzer) UplinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return pctWithRT(a.ulSent, a.ulRecv, a.ulRT)
+	return lossPct(a.ulBytes, a.ulRTB)
 }

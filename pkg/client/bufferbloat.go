@@ -89,8 +89,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		_ = c.StartPCAPCapture("netsplain_bufferbloat.pcap", []common.TestType{common.BufferbloatTest})
 	}
 
-	var latencyEncoder *json.Encoder
-	var latencyDecoder *json.Decoder
+	var probes *probeChannel
 	var clientIP net.IP
 
 	switch {
@@ -130,8 +129,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			clientIP = la.IP
 		}
 
-		latencyEncoder = json.NewEncoder(tcpConn)
-		latencyDecoder = json.NewDecoder(tcpConn)
+		probes = newProbeChannel(tcpConn, tcpConn)
 
 		init := struct {
 			Type        common.TestType `json:"type"`
@@ -152,11 +150,9 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			MTUHint:     0,
 			Mode:        "",
 		}
-		if err := latencyEncoder.Encode(init); err != nil {
+		if err := probes.handshake(init); err != nil {
 			return nil, fmt.Errorf("failed to init tcp echo: %w", err)
 		}
-		var ack map[string]string
-		_ = latencyDecoder.Decode(&ack)
 
 	default:
 
@@ -196,19 +192,16 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			clientIP = la.IP
 		}
 
-		latencyEncoder = json.NewEncoder(stream)
-		latencyDecoder = json.NewDecoder(stream)
+		probes = newProbeChannel(stream, stream)
 
 		init := struct {
 			Type common.TestType `json:"type"`
 		}{
 			Type: common.QUICTest,
 		}
-		if err := latencyEncoder.Encode(init); err != nil {
+		if err := probes.handshake(init); err != nil {
 			return nil, fmt.Errorf("failed to init quic echo: %w", err)
 		}
-		var ack map[string]string
-		_ = latencyDecoder.Decode(&ack)
 	}
 
 	var lossAnalyzer interface {
@@ -308,20 +301,11 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			}
 			goto loadPhase
 		default:
-			packet := struct {
-				Timestamp int64 `json:"timestamp"`
-			}{
-				Timestamp: time.Now().UnixNano(),
-			}
-			if err := latencyEncoder.Encode(packet); err != nil {
+			rtt, ok, err := probes.probe()
+			if err != nil {
 				return nil, fmt.Errorf("failed to send baseline probe: %w", err)
 			}
-			var resp struct {
-				Received  int64 `json:"received"`
-				Timestamp int64 `json:"timestamp"`
-			}
-			if err := latencyDecoder.Decode(&resp); err == nil {
-				rtt := float64(time.Now().UnixNano()-packet.Timestamp) / float64(time.Millisecond)
+			if ok {
 				baselineLat = append(baselineLat, rtt)
 			}
 			time.Sleep(probeInterval)
@@ -593,20 +577,11 @@ loadPhase:
 						case <-dlCtx.Done():
 							return
 						default:
-							packet := struct {
-								Timestamp int64 `json:"timestamp"`
-							}{
-								Timestamp: time.Now().UnixNano(),
-							}
-							if err := latencyEncoder.Encode(packet); err != nil {
+							rtt, ok, err := probes.probe()
+							if err != nil {
 								return
 							}
-							var resp struct {
-								Received  int64 `json:"received"`
-								Timestamp int64 `json:"timestamp"`
-							}
-							if err := latencyDecoder.Decode(&resp); err == nil {
-								rtt := float64(time.Now().UnixNano()-packet.Timestamp) / float64(time.Millisecond)
+							if ok {
 								loadedLatDown = append(loadedLatDown, rtt)
 							}
 							if progressCallback != nil {
@@ -788,20 +763,11 @@ loadPhase:
 			return &result, nil
 
 		default:
-			packet := struct {
-				Timestamp int64 `json:"timestamp"`
-			}{
-				Timestamp: time.Now().UnixNano(),
-			}
-			if err := latencyEncoder.Encode(packet); err != nil {
+			rtt, ok, err := probes.probe()
+			if err != nil {
 				return nil, fmt.Errorf("failed to send load probe: %w", err)
 			}
-			var resp struct {
-				Received  int64 `json:"received"`
-				Timestamp int64 `json:"timestamp"`
-			}
-			if err := latencyDecoder.Decode(&resp); err == nil {
-				rtt := float64(time.Now().UnixNano()-packet.Timestamp) / float64(time.Millisecond)
+			if ok {
 				loadedLatUplink = append(loadedLatUplink, rtt)
 			}
 

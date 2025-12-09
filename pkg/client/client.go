@@ -9,12 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"os"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -2139,13 +2138,29 @@ func (c *Client) runMSSClampTestWithRequest(testReq *common.TestRequest, progres
 	return result, nil
 }
 
-// Convenience wrappers for protocol-specific parameter structs
+func applyLatencyStatistics(result *common.TestResult, latencies []float64) {
+	if len(latencies) == 0 {
+		return
+	}
+	result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(latencies)
+	if len(latencies) >= 2 {
+		result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latencies)
+	}
+}
+
+func joinHostPort(host string, port int) string {
+	if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 func (c *Client) RunDNSTest(params common.DNSTestParams) (*common.TestResult, error) {
 	return c.RunDNSTestWithProgress(params, nil)
 }
 
-// RunDNSTestWithProgress times DNS queries for the requested record. The progress callback is optional.
 func (c *Client) RunDNSTestWithProgress(params common.DNSTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	// Create TestRequest from client config and DNS params
 	testReq := common.ConfigToTestRequest(
 		c.serverAddr, c.serverTCPPort, c.serverTLSPort, c.serverUDPPort, c.serverQUICPort, c.dnsServerPort,
 		c.dnsServerIP, c.verbose, c.useTLS, c.useIPv6, c.tlsVerifyCert, c.tlsSessionResume, c.config,
@@ -2154,12 +2169,34 @@ func (c *Client) RunDNSTestWithProgress(params common.DNSTestParams, progressCal
 	return c.runDNSTestWithRequest(testReq, progressCallback)
 }
 
-// TestRequest entry points
 func (c *Client) RunDNSTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	return c.runDNSTestWithRequest(testReq, progressCallback)
 }
 
+// Bounds on request-count parameters: channels and goroutines are sized
+// from them, so an unbounded API value could exhaust memory.
+const (
+	maxQueryCount = 100_000
+	maxParallel   = 1_000
+)
+
+func validateQueryCounts(queries, serial, parallel int) error {
+	if queries < 0 || queries > maxQueryCount {
+		return fmt.Errorf("queries must be between 0 and %d", maxQueryCount)
+	}
+	if serial < 0 || serial > maxQueryCount {
+		return fmt.Errorf("serial must be between 0 and %d", maxQueryCount)
+	}
+	if parallel < 0 || parallel > maxParallel {
+		return fmt.Errorf("parallel must be between 0 and %d", maxParallel)
+	}
+	return nil
+}
+
 func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	if err := validateQueryCounts(testReq.Queries, testReq.Serial, testReq.Parallel); err != nil {
+		return nil, err
+	}
 	startTime := time.Now()
 
 	var latencies []float64
@@ -2182,7 +2219,7 @@ func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCall
 
 	for i := 0; i < testReq.Serial && i < testReq.Queries; i++ {
 		queryStart := time.Now()
-		err := c.performDNSQuery(testReq.RecordType, testReq.RecordName)
+		err := c.performDNSQuery(testReq, testReq.RecordType, testReq.RecordName)
 		queryDuration := time.Since(queryStart)
 
 		switch {
@@ -2221,6 +2258,9 @@ func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCall
 		errorsChan := make(chan error, remaining)
 
 		batchSize := testReq.Parallel
+		if batchSize < 1 {
+			batchSize = 1 // Avoid an infinite loop when parallel is unset
+		}
 		for i := 0; i < remaining; i += batchSize {
 			batchEnd := i + batchSize
 			if batchEnd > remaining {
@@ -2232,7 +2272,7 @@ func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCall
 				go func(queryNum int) {
 					defer wg.Done()
 					queryStart := time.Now()
-					err := c.performDNSQuery(testReq.RecordType, testReq.RecordName)
+					err := c.performDNSQuery(testReq, testReq.RecordType, testReq.RecordName)
 					queryDuration := time.Since(queryStart)
 
 					switch {
@@ -2291,65 +2331,7 @@ func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCall
 		Duration:  duration,
 	}
 
-	if len(latencies) > 0 {
-		sort.Float64s(latencies)
-		result.MinLatency = latencies[0]
-		result.MaxLatency = latencies[len(latencies)-1]
-
-		sum := 0.0
-		for _, lat := range latencies {
-			sum += lat
-		}
-		result.MeanLatency = sum / float64(len(latencies))
-
-		switch {
-		case len(latencies)%2 == 0:
-			result.MedianLatency = (latencies[len(latencies)/2-1] + latencies[len(latencies)/2]) / 2
-
-		default:
-			result.MedianLatency = latencies[len(latencies)/2]
-		}
-
-		if len(latencies) > 1 {
-			var jitters []float64
-			for i := 1; i < len(latencies); i++ {
-				jitter := math.Abs(latencies[i] - latencies[i-1])
-				jitters = append(jitters, jitter)
-			}
-
-			if len(jitters) > 0 {
-				sort.Float64s(jitters)
-				result.MinJitter = jitters[0]
-				result.MaxJitter = jitters[len(jitters)-1]
-
-				jitterSum := 0.0
-				for _, jit := range jitters {
-					jitterSum += jit
-				}
-				result.MeanJitter = jitterSum / float64(len(jitters))
-
-				switch {
-				case len(jitters)%2 == 0:
-					result.MedianJitter = (jitters[len(jitters)/2-1] + jitters[len(jitters)/2]) / 2
-
-				default:
-					result.MedianJitter = jitters[len(jitters)/2]
-				}
-
-				p95Index := int(float64(len(jitters)) * 0.95)
-				if p95Index >= len(jitters) {
-					p95Index = len(jitters) - 1
-				}
-				result.JitterP95 = jitters[p95Index]
-
-				p99Index := int(float64(len(jitters)) * 0.99)
-				if p99Index >= len(jitters) {
-					p99Index = len(jitters) - 1
-				}
-				result.JitterP99 = jitters[p99Index]
-			}
-		}
-	}
+	applyLatencyStatistics(result, latencies)
 
 	result.PacketsSent = int64(testReq.Queries)
 	result.PacketsReceived = int64(successCount)
@@ -2370,31 +2352,49 @@ func (c *Client) runDNSTestWithRequest(testReq *common.TestRequest, progressCall
 	return result, nil
 }
 
-func (c *Client) performDNSQuery(recordType string, recordName string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(c.dnsServerIP, fmt.Sprintf("%d", c.dnsServerPort)))
-	}}
+// dnsQueryTimeout bounds a single DNS query.
+const dnsQueryTimeout = 5 * time.Second
 
+// dnsResolver uses the configured DNS endpoint for every query.
+func dnsResolver(serverIP string, serverPort int) *net.Resolver {
+	if serverIP == "" {
+		return net.DefaultResolver
+	}
+	if serverPort <= 0 {
+		serverPort = 53
+	}
+	target := joinHostPort(serverIP, serverPort)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: dnsQueryTimeout}
+			return d.DialContext(ctx, network, target)
+		},
+	}
+}
+
+func (c *Client) performDNSQuery(testReq *common.TestRequest, recordType string, recordName string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsQueryTimeout)
+	defer cancel()
+	r := dnsResolver(testReq.DNSServerIP, testReq.DNSServerPort)
 	switch strings.ToUpper(recordType) {
 	case "A":
-		_, err := resolver.LookupIP(ctx, "ip4", recordName)
+		_, err := r.LookupIP(ctx, "ip4", recordName)
 		return err
 	case "AAAA":
-		_, err := resolver.LookupIP(ctx, "ip6", recordName)
+		_, err := r.LookupIP(ctx, "ip6", recordName)
 		return err
 	case "CNAME":
-		_, err := resolver.LookupCNAME(ctx, recordName)
+		_, err := r.LookupCNAME(ctx, recordName)
 		return err
 	case "MX":
-		_, err := resolver.LookupMX(ctx, recordName)
+		_, err := r.LookupMX(ctx, recordName)
 		return err
 	case "TXT":
-		_, err := resolver.LookupTXT(ctx, recordName)
+		_, err := r.LookupTXT(ctx, recordName)
 		return err
 	case "NS":
-		_, err := resolver.LookupNS(ctx, recordName)
+		_, err := r.LookupNS(ctx, recordName)
 		return err
 	default:
 		return fmt.Errorf("unsupported DNS record type: %s", recordType)
@@ -2412,13 +2412,12 @@ type httpRequestResult struct {
 	Error            error
 }
 
-// Convenience wrappers for protocol-specific parameter structs
 func (c *Client) RunHTTPTest(params common.HTTPTestParams) (*common.TestResult, error) {
 	return c.RunHTTPTestWithProgress(params, nil)
 }
 
-// RunHTTPTestWithProgress times HTTP requests to the configured URL. The progress callback is optional.
 func (c *Client) RunHTTPTestWithProgress(params common.HTTPTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	// Create TestRequest from client config and HTTP params
 	testReq := common.ConfigToTestRequest(
 		c.serverAddr, c.serverTCPPort, c.serverTLSPort, c.serverUDPPort, c.serverQUICPort, c.dnsServerPort,
 		c.dnsServerIP, c.verbose, c.useTLS, c.useIPv6, c.tlsVerifyCert, c.tlsSessionResume, c.config,
@@ -2427,12 +2426,14 @@ func (c *Client) RunHTTPTestWithProgress(params common.HTTPTestParams, progressC
 	return c.runHTTPTestWithRequest(testReq, progressCallback)
 }
 
-// TestRequest entry points
 func (c *Client) RunHTTPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	return c.runHTTPTestWithRequest(testReq, progressCallback)
 }
 
 func (c *Client) runHTTPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	if err := validateQueryCounts(testReq.Queries, testReq.Serial, testReq.Parallel); err != nil {
+		return nil, err
+	}
 	startTime := time.Now()
 
 	var latencies []float64
@@ -2507,6 +2508,9 @@ func (c *Client) runHTTPTestWithRequest(testReq *common.TestRequest, progressCal
 		errorsChan := make(chan error, remaining)
 
 		batchSize := testReq.Parallel
+		if batchSize < 1 {
+			batchSize = 1 // Avoid an infinite loop when parallel is unset
+		}
 		for i := 0; i < remaining; i += batchSize {
 			batchEnd := i + batchSize
 			if batchEnd > remaining {
@@ -2575,65 +2579,7 @@ func (c *Client) runHTTPTestWithRequest(testReq *common.TestRequest, progressCal
 		Duration:  duration,
 	}
 
-	if len(latencies) > 0 {
-		sort.Float64s(latencies)
-		result.MinLatency = latencies[0]
-		result.MaxLatency = latencies[len(latencies)-1]
-
-		sum := 0.0
-		for _, lat := range latencies {
-			sum += lat
-		}
-		result.MeanLatency = sum / float64(len(latencies))
-
-		switch {
-		case len(latencies)%2 == 0:
-			result.MedianLatency = (latencies[len(latencies)/2-1] + latencies[len(latencies)/2]) / 2
-
-		default:
-			result.MedianLatency = latencies[len(latencies)/2]
-		}
-
-		if len(latencies) > 1 {
-			var jitters []float64
-			for i := 1; i < len(latencies); i++ {
-				jitter := math.Abs(latencies[i] - latencies[i-1])
-				jitters = append(jitters, jitter)
-			}
-
-			if len(jitters) > 0 {
-				sort.Float64s(jitters)
-				result.MinJitter = jitters[0]
-				result.MaxJitter = jitters[len(jitters)-1]
-
-				jitterSum := 0.0
-				for _, jit := range jitters {
-					jitterSum += jit
-				}
-				result.MeanJitter = jitterSum / float64(len(jitters))
-
-				switch {
-				case len(jitters)%2 == 0:
-					result.MedianJitter = (jitters[len(jitters)/2-1] + jitters[len(jitters)/2]) / 2
-
-				default:
-					result.MedianJitter = jitters[len(jitters)/2]
-				}
-
-				p95Index := int(float64(len(jitters)) * 0.95)
-				if p95Index >= len(jitters) {
-					p95Index = len(jitters) - 1
-				}
-				result.JitterP95 = jitters[p95Index]
-
-				p99Index := int(float64(len(jitters)) * 0.99)
-				if p99Index >= len(jitters) {
-					p99Index = len(jitters) - 1
-				}
-				result.JitterP99 = jitters[p99Index]
-			}
-		}
-	}
+	applyLatencyStatistics(result, latencies)
 
 	if len(httpResults) > 0 {
 		var dnsLookupTimes, tcpConnectTimes, tlsHandshakeTimes []float64
@@ -2812,18 +2758,23 @@ func (c *Client) performHTTPRequest(method, url string, payload []byte) *httpReq
 
 	result.StatusCode = resp.StatusCode
 
-	body, err := io.ReadAll(resp.Body)
+	// Count the body without holding it in memory: buffering up to the cap
+	// per in-flight request multiplied memory use by the parallelism.
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPResponseBodyBytes))
 	if err != nil {
 		result.Error = err
 		return result
 	}
 
-	result.ResponseSize = int64(len(body))
+	result.ResponseSize = n
 
 	return result
 }
 
-// Convenience wrappers for protocol-specific parameter structs
+// maxHTTPResponseBodyBytes caps how much of a response body is read into
+// memory so a huge (or malicious) response cannot exhaust client memory.
+var maxHTTPResponseBodyBytes int64 = 100 * 1024 * 1024
+
 func (c *Client) RunQoSTest(params common.QoSTestParams) (*common.TestResult, error) {
 	return c.RunQoSTestWithProgress(params, nil)
 }

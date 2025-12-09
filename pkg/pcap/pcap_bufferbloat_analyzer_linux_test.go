@@ -1,6 +1,7 @@
 package pcap
 
 import (
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -28,6 +29,53 @@ func TestBufferbloatAnalyzer_TCPRetransmitCountsAsLoss(t *testing.T) {
 
 	if an.UplinkLossPct() <= 0 {
 		t.Fatalf("expected uplink loss > 0 due to retransmit, got %.2f", an.UplinkLossPct())
+	}
+	if an.ulRT == 0 {
+		t.Fatalf("expected retransmission counter to be incremented, got ulRT=%d", an.ulRT)
+	}
+}
+
+func TestBufferbloatAnalyzer_BaselineTCPRetransmitCountsAsLoss(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartBaseline()
+
+	p1 := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+	p1rt := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+
+	an.Observe(p1)
+	an.Observe(p1rt)
+
+	if an.baseRT == 0 {
+		t.Fatalf("expected baseline retransmission counter to be incremented, got baseRT=%d", an.baseRT)
+	}
+	if an.BaselineLossPct() <= 0 {
+		t.Fatalf("expected baseline loss > 0 due to retransmit, got %.2f", an.BaselineLossPct())
+	}
+}
+
+func TestBufferbloatAnalyzer_IgnoresUnrelatedFlows(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartBaseline()
+
+	other1 := makeTCPDataPacket(net.ParseIP("192.0.2.50"), net.ParseIP("192.0.2.60"), 55555, 443, 100, 100)
+	other2 := makeTCPDataPacket(net.ParseIP("192.0.2.50"), net.ParseIP("192.0.2.60"), 55555, 443, 100, 100)
+
+	an.Observe(other1)
+	an.Observe(other2)
+
+	if an.BaselineLossPct() != 0 {
+		t.Fatalf("unrelated flow retransmissions must not count as loss, got %.2f", an.BaselineLossPct())
+	}
+	if an.baseData != 0 {
+		t.Fatalf("unrelated flow packets must not inflate counters, got baseData=%d", an.baseData)
 	}
 }
 
@@ -159,31 +207,25 @@ func TestBufferbloatAnalyzer_LoadedLoss(t *testing.T) {
 
 	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, udpPort, quicPort, "tcp", "tcp")
 	an.StartUplink()
-	pu1 := makePacket(client, server, "tcp", 40001, uint16(tcpPort))
-	pu2 := makePacket(server, client, "tcp", uint16(tcpPort), 40001)
+	empty := makePacket(client, server, "tcp", 40001, uint16(tcpPort))
+	data := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+	dataRT := makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100)
+	ack := makeTCPAckPacket(server, client, uint16(tcpPort), 40001, 1100)
 
-	if pu1.Layer(layers.LayerTypeIPv4) == nil && pu1.Layer(layers.LayerTypeIPv6) == nil {
-		t.Fatalf("pu1 missing IP layer")
-	}
-	if pu1.Layer(layers.LayerTypeTCP) == nil {
-		t.Fatalf("pu1 missing TCP layer")
-	}
-	if pu2.Layer(layers.LayerTypeIPv4) == nil && pu2.Layer(layers.LayerTypeIPv6) == nil {
-		t.Fatalf("pu2 missing IP layer")
-	}
-	if pu2.Layer(layers.LayerTypeTCP) == nil {
-		t.Fatalf("pu2 missing TCP layer")
+	if data.Layer(layers.LayerTypeIPv4) == nil || data.Layer(layers.LayerTypeTCP) == nil {
+		t.Fatalf("data packet missing IP or TCP layer")
 	}
 
-	an.Observe(pu1)
-	an.Observe(pu1)
-	an.Observe(pu2)
+	an.Observe(empty)
+	an.Observe(data)
+	an.Observe(dataRT)
+	an.Observe(ack)
 
-	if an.ulSent == 0 && an.ulRecv == 0 {
-		t.Fatalf("uplink counters not incremented: sent=%d recv=%d pct=%.2f", an.ulSent, an.ulRecv, an.UplinkLossPct())
+	if an.ulData != 2 || an.ulRT != 1 {
+		t.Fatalf("uplink counters: data=%d rt=%d, want data=2 rt=1", an.ulData, an.ulRT)
 	}
-	if an.UplinkLossPct() <= 0 {
-		t.Fatalf("expected uplink loss > 0, got %.2f (sent=%d recv=%d)", an.UplinkLossPct(), an.ulSent, an.ulRecv)
+	if got := an.UplinkLossPct(); got != 50 {
+		t.Fatalf("expected uplink loss 50%% (1 retransmit of 2 data segments), got %.2f", got)
 	}
 	an.EndPhase()
 
@@ -192,23 +234,180 @@ func TestBufferbloatAnalyzer_LoadedLoss(t *testing.T) {
 	pd1 := makePacket(server, client, "udp", uint16(quicPort), 40002)
 	pd2 := makePacket(client, server, "udp", 40002, uint16(quicPort))
 
-	if pd1.Layer(layers.LayerTypeIPv4) == nil && pd1.Layer(layers.LayerTypeIPv6) == nil {
-		t.Fatalf("pd1 missing IP layer")
-	}
-	if pd1.Layer(layers.LayerTypeUDP) == nil {
-		t.Fatalf("pd1 missing UDP layer")
+	if pd1.Layer(layers.LayerTypeIPv4) == nil || pd1.Layer(layers.LayerTypeUDP) == nil {
+		t.Fatalf("pd1 missing IP or UDP layer")
 	}
 
-	an2.Observe(pd2)
-	an2.Observe(pd2)
 	an2.Observe(pd1)
-	if an2.dlSent == 0 && an2.dlRecv == 0 {
-		t.Fatalf("downlink counters not incremented: sent=%d recv=%d pct=%.2f", an2.dlSent, an2.dlRecv, an2.DownlinkLossPct())
+	an2.Observe(pd1)
+	an2.Observe(pd2)
+	if got := an2.DownlinkLossPct(); got != 0 {
+		t.Fatalf("QUIC downlink asymmetry must not be reported as loss, got %.2f", got)
 	}
-	if an2.DownlinkLossPct() <= 0 {
-		t.Fatalf("expected downlink loss > 0, got %.2f (sent=%d recv=%d)", an2.DownlinkLossPct(), an2.dlSent, an2.dlRecv)
+	if an2.dlData != 0 || an2.dlRT != 0 {
+		t.Fatalf("UDP/QUIC packets must not feed the TCP counters: data=%d rt=%d", an2.dlData, an2.dlRT)
 	}
 	an2.EndPhase()
+}
+
+func TestBufferbloatAnalyzer_InOrderSegmentsAreNotLoss(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+	const n = 20
+	const payload = 100
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+
+	seq := uint32(1000)
+	for i := 0; i < n; i++ {
+		an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+		seq += payload
+	}
+	if an.ulData != n || an.ulRT != 0 {
+		t.Fatalf("after %d in-order segments: data=%d rt=%d, want data=%d rt=0", n, an.ulData, an.ulRT, n)
+	}
+	if got := an.UplinkLossPct(); got != 0 {
+		t.Fatalf("%d in-order segments must give 0%% loss, got %.2f", n, got)
+	}
+	an.EndPhase()
+
+	an = NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+	seq = 1000
+	for i := 0; i < n-1; i++ {
+		an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+		seq += payload
+	}
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq-payload, payload))
+
+	if an.ulData != n || an.ulRT != 1 {
+		t.Fatalf("one retransmit among %d segments: data=%d rt=%d, want data=%d rt=1", n, an.ulData, an.ulRT, n)
+	}
+	want := 100.0 / float64(n)
+	if got := an.UplinkLossPct(); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("one retransmit among %d segments must give %.4f%% loss, got %.4f", n, want, got)
+	}
+}
+
+func TestBufferbloatAnalyzer_RetransmitBurstCountedInFull(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+
+	for _, seq := range []uint32{1000, 1100, 1200} {
+		an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, 100))
+	}
+	for _, seq := range []uint32{1000, 1100, 1200} {
+		an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, 100))
+	}
+
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1300, 100))
+
+	if an.ulData != 7 || an.ulRT != 3 {
+		t.Fatalf("data=%d rt=%d, want data=7 rt=3", an.ulData, an.ulRT)
+	}
+}
+
+func TestBufferbloatAnalyzer_SeqWraparound(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+
+	const payload = 100
+	seq := uint32(0xFFFFFFFF - 150)
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+	seq += payload
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+	seq += payload
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+	seq += payload
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), seq, payload))
+
+	if an.ulData != 4 || an.ulRT != 0 {
+		t.Fatalf("in-order segments across the wrap: data=%d rt=%d, want data=4 rt=0", an.ulData, an.ulRT)
+	}
+
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 0xFFFFFFFF-50, payload))
+	if an.ulRT != 1 {
+		t.Fatalf("retransmission across the wrap not detected: rt=%d", an.ulRT)
+	}
+}
+
+func TestBufferbloatAnalyzer_PhaseDirection(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	tcpPort := 5201
+
+	an := NewBufferbloatLossAnalyzer(client, server, tcpPort, 0, 0, "tcp", "tcp")
+
+	an.StartDownlink()
+	an.Observe(makeTCPDataPacket(server, client, uint16(tcpPort), 40001, 5000, 100))
+	an.Observe(makeTCPDataPacket(server, client, uint16(tcpPort), 40001, 5000, 100))
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100))
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1000, 100))
+	an.Observe(makeTCPAckPacket(client, server, 40001, uint16(tcpPort), 5100))
+	an.EndPhase()
+
+	if an.dlData != 2 || an.dlRT != 1 {
+		t.Fatalf("downlink counters: data=%d rt=%d, want data=2 rt=1", an.dlData, an.dlRT)
+	}
+	if an.ulData != 0 || an.ulRT != 0 {
+		t.Fatalf("downlink phase must not touch uplink counters: data=%d rt=%d", an.ulData, an.ulRT)
+	}
+	if got := an.DownlinkLossPct(); got != 50 {
+		t.Fatalf("downlink loss = %.2f, want 50", got)
+	}
+
+	an.StartUplink()
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1100, 100))
+	an.Observe(makeTCPDataPacket(client, server, 40001, uint16(tcpPort), 1200, 100))
+	an.Observe(makeTCPDataPacket(server, client, uint16(tcpPort), 40001, 5100, 100))
+	an.Observe(makeTCPDataPacket(server, client, uint16(tcpPort), 40001, 5100, 100))
+	an.EndPhase()
+
+	if an.ulData != 2 || an.ulRT != 0 {
+		t.Fatalf("uplink counters: data=%d rt=%d, want data=2 rt=0", an.ulData, an.ulRT)
+	}
+	if got := an.UplinkLossPct(); got != 0 {
+		t.Fatalf("uplink loss = %.2f, want 0", got)
+	}
+
+	if an.dlData != 2 || an.dlRT != 1 {
+		t.Fatalf("uplink phase must not touch downlink counters: data=%d rt=%d", an.dlData, an.dlRT)
+	}
+}
+
+func TestBufferbloatAnalyzer_UDPLoadReportsZero(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	udpPort := 5202
+
+	an := NewBufferbloatLossAnalyzer(client, server, 5201, udpPort, 6121, "udp", "tcp")
+	an.StartUplink()
+	for i := 0; i < 10; i++ {
+		an.Observe(makePacket(client, server, "udp", 40003, uint16(udpPort)))
+	}
+	an.EndPhase()
+	if got := an.UplinkLossPct(); got != 0 {
+		t.Fatalf("UDP uplink load must report 0 loss, got %.2f", got)
+	}
+
+	an.StartDownlink()
+	for i := 0; i < 10; i++ {
+		an.Observe(makePacket(server, client, "udp", uint16(udpPort), 40003))
+	}
+	an.EndPhase()
+	if got := an.DownlinkLossPct(); got != 0 {
+		t.Fatalf("UDP downlink load must report 0 loss, got %.2f", got)
+	}
 }
 
 func TestGenerateAutoFilter_WithIP(t *testing.T) {
