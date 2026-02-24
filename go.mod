@@ -1,6 +1,6 @@
 module github.com/iqhive/netsplain
 
-go 1.23.6
+go 1.26.0
 
 require (
 	bitbucket.org/iqhive/iqlog/v3 v3.0.15
