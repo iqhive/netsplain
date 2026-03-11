@@ -2005,6 +2005,10 @@ func (c *Client) testMTU(mtuSize int) (bool, error) {
 	}
 	defer conn.Close()
 
+	if err := setDontFragment(conn, network); err != nil {
+		return false, fmt.Errorf("enable path-MTU discovery: %w", err)
+	}
+
 	packetSize := mtuSize - 28
 	packet := make([]byte, packetSize)
 
