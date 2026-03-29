@@ -1,63 +1,67 @@
 package client
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
+// Out-of-range values would be silently truncated when converted to the
+// uint8 TTL / uint16 MSS fields, so they must be rejected before any probe
+// is sent.
 func TestRunMSSClampTest_InvalidParams(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
-
-	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
-		OriginalMSS: -1,
-		MaxTTL:      30,
+	fake := useFakeMSSClampProber(t, func(p *mssProbe) (*mssProbeReply, error) {
+		return p.timeoutReply(), nil
 	})
-	if err != nil {
-		t.Errorf("Unexpected error for negative MSS value: %v", err)
-	}
-	if result == nil {
-		t.Error("Expected result even with negative MSS value")
-	}
+	c := newMSSClampTestClient(5201)
 
-	result, err = c.RunMSSClampTest(common.MSSClampTestParams{
-		OriginalMSS: 1460,
-		MaxTTL:      -1,
-	})
-	if err != nil {
-		t.Errorf("Unexpected error for negative MaxTTL value: %v", err)
+	tests := []struct {
+		name    string
+		params  common.MSSClampTestParams
+		wantErr string
+	}{
+		{"negative MSS", common.MSSClampTestParams{OriginalMSS: -1, MaxTTL: 30}, "invalid original MSS"},
+		{"MSS too large for the option", common.MSSClampTestParams{OriginalMSS: 65536, MaxTTL: 30}, "invalid original MSS"},
+		{"negative MaxTTL", common.MSSClampTestParams{OriginalMSS: 1460, MaxTTL: -1}, "invalid max TTL"},
+		{"MaxTTL too large for the IP header", common.MSSClampTestParams{OriginalMSS: 1460, MaxTTL: 256}, "invalid max TTL"},
 	}
-	if result == nil {
-		t.Error("Expected result even with negative MaxTTL value")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := c.RunMSSClampTest(tt.params)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected error containing %q, got %v (result %+v)", tt.wantErr, err, result)
+			}
+			if result != nil {
+				t.Errorf("expected nil result on validation error, got %+v", result)
+			}
+		})
+	}
+	if len(fake.probes) != 0 {
+		t.Errorf("invalid parameters must not send probes, sent %d", len(fake.probes))
 	}
 }
 
+// Zero values are "use the default" (1460 / 30), not invalid.
 func TestRunMSSClampTest_DefaultValues(t *testing.T) {
-	c := NewClient("127.0.0.1", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
-
-	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
-		OriginalMSS: 0,
-		MaxTTL:      0,
+	fake := useFakeMSSClampProber(t, func(p *mssProbe) (*mssProbeReply, error) {
+		return p.timeoutReply(), nil
 	})
-	if err != nil {
-		t.Errorf("Unexpected error for zero values: %v", err)
-	}
-	if result == nil {
-		t.Error("Expected result even with zero values")
-	}
-}
 
-func TestRunMSSClampTest_ConnectionRefused(t *testing.T) {
-	c := NewClient("127.0.0.1", 59993, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
-	result, err := c.RunMSSClampTest(common.MSSClampTestParams{
-		OriginalMSS: 1460,
-		MaxTTL:      5,
-	})
+	result, err := newMSSClampTestClient(5201).RunMSSClampTest(common.MSSClampTestParams{OriginalMSS: 0, MaxTTL: 0})
 	if err != nil {
-		t.Errorf("Unexpected error for unreachable server: %v", err)
+		t.Fatalf("unexpected error for zero values: %v", err)
 	}
-	if result == nil {
-		t.Error("Expected result even for unreachable server")
+	if result == nil || result.Type != common.MSSClampTest {
+		t.Fatalf("expected an MSS clamp result, got %+v", result)
+	}
+	if len(result.MSSClampResults) != 30 {
+		t.Errorf("expected default MaxTTL of 30 hops, got %d", len(result.MSSClampResults))
+	}
+	for _, p := range fake.probes {
+		if p.originalMSS != 1460 {
+			t.Errorf("expected default MSS 1460 in probe for TTL %d, got %d", p.ttl, p.originalMSS)
+		}
 	}
 }
 
@@ -111,25 +115,28 @@ func TestMSSClampHopResult_Structure(t *testing.T) {
 	}
 }
 
+// analyzeMSSClampResults reports the first hop whose quoted MSS differs from
+// the one sent; hops that quoted nothing (ReceivedMSS 0) are not clamps.
 func TestMSSClampDetection_EdgeCases(t *testing.T) {
 	tests := []struct {
-		name        string
-		originalMSS int
-		receivedMSS int
-		expected    bool
+		name         string
+		results      []common.MSSClampHopResult
+		wantDetected bool
+		wantHop      int
 	}{
-		{"No clamping", 1460, 1460, false},
-		{"MSS reduced", 1460, 1452, true},
-		{"MSS increased", 1400, 1460, true},
-		{"Zero MSS", 1460, 0, true},
-		{"Large MSS", 9000, 1460, true},
+		{"no hops", nil, false, 0},
+		{"no clamping", []common.MSSClampHopResult{{TTL: 1, OriginalMSS: 1460, ReceivedMSS: 1460}, {TTL: 2, OriginalMSS: 1460, ReceivedMSS: 1460}}, false, 0},
+		{"MSS reduced at hop 2", []common.MSSClampHopResult{{TTL: 1, OriginalMSS: 1460, ReceivedMSS: 1460}, {TTL: 2, OriginalMSS: 1460, ReceivedMSS: 1452, Clamped: true}}, true, 2},
+		{"MSS increased", []common.MSSClampHopResult{{TTL: 1, OriginalMSS: 1400, ReceivedMSS: 1460, Clamped: true}}, true, 1},
+		{"first clamp wins", []common.MSSClampHopResult{{TTL: 1, OriginalMSS: 9000, ReceivedMSS: 1460, Clamped: true}, {TTL: 2, OriginalMSS: 9000, ReceivedMSS: 1400, Clamped: true}}, true, 1},
+		{"timeouts and unquoted MSS are not clamps", []common.MSSClampHopResult{{TTL: 1, OriginalMSS: 1460, Error: mssProbeTimeoutError}, {TTL: 2, OriginalMSS: 1460, ReceivedMSS: 0}}, false, 0},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			clamped := test.originalMSS != test.receivedMSS
-			if clamped != test.expected {
-				t.Errorf("MSS clamping detection for %s: expected %v, got %v", test.name, test.expected, clamped)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			detected, hop := analyzeMSSClampResults(tt.results)
+			if detected != tt.wantDetected || hop != tt.wantHop {
+				t.Errorf("got detected=%v hop=%d, want detected=%v hop=%d", detected, hop, tt.wantDetected, tt.wantHop)
 			}
 		})
 	}
