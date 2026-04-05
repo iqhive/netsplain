@@ -593,6 +593,7 @@ func (s *Server) handleUDPPackets() {
 		packetsReceived int64
 		expectedSeq     uint32
 		corrupted       int64
+		jitter          udpJitter
 		isQoSTest       bool
 		dscpReceived    int
 		dscpSent        int
@@ -712,6 +713,11 @@ func (s *Server) handleUDPPackets() {
 			session.expectedSeq = seq + 1
 		}
 
+		if flags&common.FlagUDPControl == 0 && flags&common.FlagUDPTimestamp != 0 && n >= 16 {
+			sendTime := int64(binary.BigEndian.Uint64(buffer[8:16]))
+			session.jitter.observe(time.Now().UnixNano() - sendTime)
+		}
+
 		switch {
 		case flags&1 != 0:
 			// Exclude the control datagram from the throughput and loss totals.
@@ -758,6 +764,7 @@ func (s *Server) handleUDPPackets() {
 				PacketsReceived: session.packetsReceived,
 				Corrupted:       session.corrupted,
 			}
+			session.jitter.apply(&result)
 
 			if session.isQoSTest {
 				result.DSCPSent = session.dscpSent

@@ -14,6 +14,19 @@ const (
 	MSSClampTest    TestType = "mss_clamp"
 )
 
+// Direction labels which leg of a bidirectional throughput test a TestResult
+// describes. The two legs are measured one after the other on the same
+// client-established connection and are never combined into one figure.
+type Direction string
+
+const (
+	// DirectionUpload is client -> server: the top-level result of every
+	// tcp, tcp_fastopen, tls_fastopen, udp and quic throughput test.
+	DirectionUpload Direction = "upload"
+	// DirectionDownload is server -> client: the nested TestResult.Download.
+	DirectionDownload Direction = "download"
+)
+
 // TestSize selects a configured measurement payload size.
 type TestSize string
 
@@ -24,17 +37,34 @@ const (
 )
 
 const (
-	QUICTest        TestType = "quic"
+	QUICTest TestType = "quic"
+
+	QUICEchoTest    TestType = "quic_echo"
 	DNSTest         TestType = "dns"
 	HTTPTest        TestType = "http"
 	QoSTest         TestType = "qos"
 	BufferbloatTest TestType = "bufferbloat"
+
+	ProbeTest TestType = "probe"
 )
+
+// QUICSinkMode is the QUIC session mode in which the server discards the
+// raw stream (the bufferbloat load generator's session).
+const QUICSinkMode = "sink"
 
 // TestResult records the observations from one measurement.
 type TestResult struct {
-	Address       string    `json:"address,omitempty"`
-	Type          TestType  `json:"type"`
+	Type TestType `json:"type"`
+
+	Address string `json:"address,omitempty"`
+
+	Direction Direction `json:"direction,omitempty"`
+
+	Download *TestResult `json:"download,omitempty"`
+
+	DownloadError string `json:"download_error,omitempty"`
+
+	Aborted       string    `json:"aborted,omitempty"`
 	Size          TestSize  `json:"size"`
 	Parallel      int       `json:"parallel"`
 	StartTime     time.Time `json:"start-time"`
@@ -62,10 +92,18 @@ type TestResult struct {
 
 	TimeToFirstByte float64 `json:"time-to-first-byte-ms,omitempty"`
 
-	PacketsSent     int64   `json:"packets-sent,omitempty"`
-	PacketsReceived int64   `json:"packets-received,omitempty"`
-	PacketLoss      float64 `json:"packet-loss-percent,omitempty"`
-	Corrupted       int64   `json:"corrupted-packets,omitempty"`
+	PacketsSent     int64 `json:"packets-sent,omitempty"`
+	PacketsReceived int64 `json:"packets-received,omitempty"`
+
+	PacketsLost      int64   `json:"packets-lost,omitempty"`
+	PacketsReordered int64   `json:"packets-reordered,omitempty"`
+	PacketLoss       float64 `json:"packet-loss-percent,omitempty"`
+
+	Corrupted        int64 `json:"corrupted-packets,omitempty"`
+	PayloadCorrupted int64 `json:"payload-corrupted-packets,omitempty"`
+
+	TCPSendBufferKB          int  `json:"tcp-send-buffer-kb,omitempty"`
+	TCPSendBufferIsOSDefault bool `json:"tcp-send-buffer-is-os-default,omitempty"`
 
 	MTU int `json:"mtu,omitempty"`
 
@@ -76,9 +114,11 @@ type TestResult struct {
 	ResponseSize     int64   `json:"response_size_bytes,omitempty"`
 	RequestSize      int64   `json:"request_size_bytes,omitempty"`
 
-	FastOpenSuccessful bool  `json:"fast_open_successful,omitempty"`
-	FastOpenDataSent   int64 `json:"fast_open_data_sent,omitempty"`
-	MTUHint            int   `json:"mtu_hint,omitempty"`
+	FastOpenSuccessful bool `json:"fast_open_successful,omitempty"`
+
+	FastOpenAttempted bool  `json:"fast_open_attempted,omitempty"`
+	FastOpenDataSent  int64 `json:"fast_open_data_sent,omitempty"`
+	MTUHint           int   `json:"mtu_hint,omitempty"`
 
 	DSCPSent      int                    `json:"dscp_sent,omitempty"`
 	DSCPReceived  int                    `json:"dscp_received,omitempty"`
@@ -127,6 +167,9 @@ type TestResult struct {
 	SuitabilityUnloaded map[string]string `json:"suitability_unloaded,omitempty"`
 	SuitabilityLoaded   map[string]string `json:"suitability_loaded,omitempty"`
 
+	SuitabilityLoadedDownlink map[string]string `json:"suitability_loaded_downlink,omitempty"`
+	SuitabilityLoadedUplink   map[string]string `json:"suitability_loaded_uplink,omitempty"`
+
 	BBProtocolLoad    string `json:"bb_protocol_load,omitempty"`
 	BBProtocolTest    string `json:"bb_protocol_test,omitempty"`
 	BBThreadsUplink   int    `json:"bb_threads_uplink,omitempty"`
@@ -137,6 +180,24 @@ type TestResult struct {
 	ECNCE   uint64 `json:"ecn_ce_packets,omitempty"`
 }
 
+// SetAddress stamps the result and its download leg with the server address,
+// so a dual-stack run labels both legs with the family it measured.
+func (r *TestResult) SetAddress(addr string) {
+	r.Address = addr
+	if r.Download != nil {
+		r.Download.Address = addr
+	}
+}
+
+// SetType relabels the result and its download leg (the Fast Open paths
+// measure over a plain TCP/TLS connection and relabel afterwards).
+func (r *TestResult) SetType(t TestType) {
+	r.Type = t
+	if r.Download != nil {
+		r.Download.Type = t
+	}
+}
+
 type IntervalMetric struct {
 	Timestamp   time.Time `json:"timestamp"`
 	Throughput  float64   `json:"throughput_mbps"`
@@ -144,6 +205,11 @@ type IntervalMetric struct {
 	Jitter      float64   `json:"jitter_ms,omitempty"`
 	PacketsSent int64     `json:"packets_sent"`
 	BytesSent   int64     `json:"bytes_sent"`
+	// BytesReceived/PacketsReceived are filled by a download leg's interval
+	// series (the client counts what it received); BytesSent/PacketsSent stay
+	// 0 there, and vice versa for the upload leg.
+	BytesReceived   int64 `json:"bytes_received,omitempty"`
+	PacketsReceived int64 `json:"packets_received,omitempty"`
 }
 
 type TCPTestParams struct {
@@ -156,6 +222,8 @@ type TCPTestParams struct {
 	MTUHint     int      `json:"mtu_hint,omitempty"`
 	UseTLS      bool     `json:"use_tls,omitempty"`
 
+	OneWay bool `json:"one_way,omitempty"`
+
 	MinAutoRunSeconds       int `json:"min_auto_run_seconds,omitempty"`
 	MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds,omitempty"`
 	RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds,omitempty"`
@@ -166,6 +234,13 @@ type UDPTestParams struct {
 	PayloadSize int      `json:"payload_size"`
 	Duration    int      `json:"duration"`
 	Bandwidth   int      `json:"bandwidth"`
+	// MTU is the path MTU, when known, so the datagram size can be kept
+	// under it. A datagram that has to be fragmented loses the whole
+	// datagram whenever any one fragment is lost, which reports far more
+	// loss than the path is really causing; 0 means unknown.
+	MTU int `json:"mtu,omitempty"`
+	// OneWay skips the download leg; see TCPTestParams.OneWay.
+	OneWay bool `json:"one_way,omitempty"`
 
 	MinAutoRunSeconds       int `json:"min_auto_run_seconds,omitempty"`
 	MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds,omitempty"`
@@ -176,6 +251,8 @@ type QUICTestParams struct {
 	Size     TestSize `json:"size"`
 	MTU      int      `json:"mtu"`
 	Duration int      `json:"duration"`
+	// OneWay skips the download leg; see TCPTestParams.OneWay.
+	OneWay bool `json:"one_way,omitempty"`
 }
 
 type DNSTestParams struct {
@@ -219,6 +296,7 @@ type QoSTestParams struct {
 	Duration       int    `json:"duration"`
 	Bandwidth      int    `json:"bandwidth"`
 	NumDSCPPackets int    `json:"num_dscp_packets"`
+	AllDSCP        bool   `json:"all_dscp,omitempty"`
 }
 
 type MSSClampTestParams struct {
@@ -236,15 +314,24 @@ type MSSClampHopResult struct {
 }
 
 type TestProgress struct {
-	TestType    TestType `json:"test_type"`
-	TestSize    TestSize `json:"test_size"`
-	Progress    float64  `json:"progress"`
-	ElapsedTime float64  `json:"elapsed_time"`
-	CurrentRate float64  `json:"current_rate_mbps"`
-	PacketsSent int64    `json:"packets_sent"`
-	BytesSent   int64    `json:"bytes_sent"`
-	LossPct     float64  `json:"loss_pct,omitempty"`
-	Status      string   `json:"status"`
+	TestType TestType `json:"test_type"`
+	TestSize TestSize `json:"test_size"`
+	// Direction tells the two legs of a bidirectional test apart: the
+	// download phase reuses the Status values with Direction set to
+	// DirectionDownload and Progress restarting at 0. Empty for tests that
+	// have no direction.
+	Direction   Direction `json:"direction,omitempty"`
+	Progress    float64   `json:"progress"`          // 0.0 to 100.0
+	ElapsedTime float64   `json:"elapsed_time"`      // seconds
+	CurrentRate float64   `json:"current_rate_mbps"` // current throughput
+	PacketsSent int64     `json:"packets_sent"`
+	BytesSent   int64     `json:"bytes_sent"`
+	// BytesReceived/PacketsReceived are what the client has received so far
+	// during a download leg (BytesSent/PacketsSent stay 0 there).
+	BytesReceived   int64   `json:"bytes_received,omitempty"`
+	PacketsReceived int64   `json:"packets_received,omitempty"`
+	LossPct         float64 `json:"loss_pct,omitempty"`
+	Status          string  `json:"status"` // "connecting", "running", "finishing"
 }
 
 type ProgressCallback func(progress TestProgress)
@@ -271,6 +358,8 @@ type TestSummary struct {
 	StartTime      time.Time    `json:"start_time"`
 	EndTime        time.Time    `json:"end_time"`
 	Results        []TestResult `json:"results"`
+
+	Errors []string `json:"errors,omitempty"`
 }
 
 type TestRequest struct {
@@ -289,10 +378,12 @@ type TestRequest struct {
 	TLSVerifyCert    bool `json:"tls_verify_cert"`
 	TLSSessionResume bool `json:"tls_session_resume"`
 
-	MonitoringInterval   int    `json:"monitoring_interval"`
-	TestMode             string `json:"test_mode"`
-	AutoShortTermSeconds int    `json:"auto_short_term_seconds_seconds"`
-	AutoLongTermSeconds  int    `json:"auto_long_term_seconds_seconds"`
+	MonitoringInterval int    `json:"monitoring_interval"`
+	TestMode           string `json:"test_mode"`
+
+	OneWay               bool   `json:"one_way"`
+	AutoShortTermSeconds int    `json:"auto_short_term_seconds"`
+	AutoLongTermSeconds  int    `json:"auto_long_term_seconds"`
 	PCAPFilter           string `json:"pcap_filter"`
 	PCAPBufferSize       int    `json:"pcap_buffer_size"`
 	PCAPMaxSize          int64  `json:"pcap_max_size"`
@@ -312,6 +403,8 @@ type TestRequest struct {
 	RunAfterPlateauSeconds  int  `json:"run_after_plateau_seconds"`
 
 	Bandwidth int `json:"bandwidth"`
+
+	ImpairSpec string `json:"impair,omitempty"`
 
 	MTU int `json:"mtu"`
 
@@ -339,9 +432,34 @@ type TestRequest struct {
 	Mode           string `json:"mode"`
 	DSCP           int    `json:"dscp"`
 	NumDSCPPackets int    `json:"num_dscp_packets"`
+	AllDSCP        bool   `json:"all_dscp,omitempty"`
 
 	OriginalMSS int `json:"original_mss"`
 	MaxTTL      int `json:"max_ttl"`
+}
+
+// RequestConfig exposes the settings ConfigToTestRequest copies into a
+// TestRequest. Request-prefixed methods adapt func-typed config fields,
+// which cannot directly satisfy method-based interfaces.
+type RequestConfig interface {
+	RequestMonitoringInterval() int
+	RequestTestMode() string
+	RequestAutoShortTermSeconds() int
+	RequestAutoLongTermSeconds() int
+	RequestMinAutoRunSeconds() int
+	RequestMaxTimeToPlateauSeconds() int
+	RequestRunAfterPlateauSeconds() int
+	RequestPCAPFilter() string
+	RequestPCAPBufferSize() int
+	RequestPCAPMaxSize() int64
+	RequestImpair() string
+	RequestOneWay() bool
+}
+
+// FastOpenConfig is implemented by configuration objects that can disable
+// TCP Fast Open globally (--use-tcp-fast-open=false).
+type FastOpenConfig interface {
+	RequestUseTCPFastOpen() bool
 }
 
 func ConfigToTestRequest(
@@ -372,8 +490,38 @@ func ConfigToTestRequest(
 	}
 
 	if config != nil {
+		if rc, ok := config.(RequestConfig); ok {
+			if v := rc.RequestMonitoringInterval(); v > 0 {
+				tr.MonitoringInterval = v
+			}
+			if v := rc.RequestTestMode(); v != "" {
+				tr.TestMode = v
+			}
+			if v := rc.RequestAutoShortTermSeconds(); v > 0 {
+				tr.AutoShortTermSeconds = v
+			}
+			if v := rc.RequestAutoLongTermSeconds(); v > 0 {
+				tr.AutoLongTermSeconds = v
+			}
+
+			tr.MinAutoRunSeconds = rc.RequestMinAutoRunSeconds()
+			tr.MaxTimeToPlateauSeconds = rc.RequestMaxTimeToPlateauSeconds()
+			tr.RunAfterPlateauSeconds = rc.RequestRunAfterPlateauSeconds()
+			tr.PCAPFilter = rc.RequestPCAPFilter()
+			if v := rc.RequestPCAPBufferSize(); v > 0 {
+				tr.PCAPBufferSize = v
+			}
+			if v := rc.RequestPCAPMaxSize(); v > 0 {
+				tr.PCAPMaxSize = v
+			}
+			tr.ImpairSpec = rc.RequestImpair()
+			tr.OneWay = rc.RequestOneWay()
+		}
+
 		if configWithInterval, ok := config.(interface{ MonitoringInterval() int }); ok {
-			tr.MonitoringInterval = configWithInterval.MonitoringInterval()
+			if v := configWithInterval.MonitoringInterval(); v > 0 {
+				tr.MonitoringInterval = v
+			}
 		}
 
 		if cfg, ok := config.(interface {
@@ -415,30 +563,73 @@ func (tr *TestRequest) WithTCPParams(params TCPTestParams) *TestRequest {
 	tr.BufferSize = params.BufferSize
 	tr.UseFastOpen = params.UseFastOpen
 	tr.MTUHint = params.MTUHint
-	tr.UseTLS = params.UseTLS
-	tr.MinAutoRunSeconds = params.MinAutoRunSeconds
-	tr.MaxTimeToPlateauSeconds = params.MaxTimeToPlateauSeconds
-	tr.RunAfterPlateauSeconds = params.RunAfterPlateauSeconds
+
+	tr.UseTLS = tr.UseTLS || params.UseTLS
+
+	if params.OneWay {
+		tr.OneWay = true
+	}
+	applyPlateauParams(tr, params.MinAutoRunSeconds, params.MaxTimeToPlateauSeconds, params.RunAfterPlateauSeconds)
 	return tr
 }
 
+// WithUDPParams adds UDP test parameters to the TestRequest
 func (tr *TestRequest) WithUDPParams(params UDPTestParams) *TestRequest {
 	tr.TestType = UDPTest
 	tr.Size = params.Size
 	tr.PayloadSize = params.PayloadSize
 	tr.Duration = params.Duration
 	tr.Bandwidth = params.Bandwidth
-	tr.MinAutoRunSeconds = params.MinAutoRunSeconds
-	tr.MaxTimeToPlateauSeconds = params.MaxTimeToPlateauSeconds
-	tr.RunAfterPlateauSeconds = params.RunAfterPlateauSeconds
+	if params.MTU > 0 {
+		tr.MTU = params.MTU
+	}
+	if params.OneWay {
+		tr.OneWay = true
+	}
+	applyPlateauParams(tr, params.MinAutoRunSeconds, params.MaxTimeToPlateauSeconds, params.RunAfterPlateauSeconds)
 	return tr
 }
 
+// DownloadDurationSeconds is the length of the download leg the client asks
+// for: the full duration, or the auto-mode forced-plateau budget when one is
+// configured, so --mode auto shortens both legs symmetrically (the download
+// is server-timed and has no plateau detection of its own).
+func (tr *TestRequest) DownloadDurationSeconds() int {
+	if tr.TestMode == "auto" && tr.MaxTimeToPlateauSeconds > 0 {
+		if d := tr.MaxTimeToPlateauSeconds + tr.RunAfterPlateauSeconds; d < tr.Duration {
+			return d
+		}
+	}
+	return tr.Duration
+}
+
+// applyPlateauParams overrides the config-derived auto-mode plateau
+// tunables with a caller-supplied TCPTestParams/UDPTestParams value, field
+// by field: TCPTestParams{} and UDPTestParams{} are still built as bare
+// struct literals throughout the CLI and TUI, which leaves these three
+// fields at their Go zero value, so a zero here means "not explicitly set"
+// and the config-derived (possibly also zero, i.e. disabled) value stands.
+func applyPlateauParams(tr *TestRequest, minAutoRun, maxTimeToPlateau, runAfterPlateau int) {
+	if minAutoRun != 0 {
+		tr.MinAutoRunSeconds = minAutoRun
+	}
+	if maxTimeToPlateau != 0 {
+		tr.MaxTimeToPlateauSeconds = maxTimeToPlateau
+	}
+	if runAfterPlateau != 0 {
+		tr.RunAfterPlateauSeconds = runAfterPlateau
+	}
+}
+
+// WithQUICParams adds QUIC test parameters to the TestRequest
 func (tr *TestRequest) WithQUICParams(params QUICTestParams) *TestRequest {
 	tr.TestType = QUICTest
 	tr.Size = params.Size
 	tr.MTU = params.MTU
 	tr.Duration = params.Duration
+	if params.OneWay {
+		tr.OneWay = true
+	}
 	return tr
 }
 
@@ -487,6 +678,7 @@ func (tr *TestRequest) WithBufferbloatParams(params BufferbloatTestParams) *Test
 	return tr
 }
 
+// WithQoSParams adds QoS test parameters to the TestRequest
 func (tr *TestRequest) WithQoSParams(params QoSTestParams) *TestRequest {
 	tr.TestType = QoSTest
 	tr.Mode = params.Mode
@@ -494,6 +686,7 @@ func (tr *TestRequest) WithQoSParams(params QoSTestParams) *TestRequest {
 	tr.Duration = params.Duration
 	tr.Bandwidth = params.Bandwidth
 	tr.NumDSCPPackets = params.NumDSCPPackets
+	tr.AllDSCP = params.AllDSCP
 	return tr
 }
 
@@ -548,5 +741,6 @@ type MultiTestResults struct {
 	StartTime     time.Time               `json:"start_time"`
 	EndTime       time.Time               `json:"end_time"`
 	Results       map[TestType]TestResult `json:"results"`
-	Errors        map[TestType]error      `json:"errors"`
+
+	Errors map[TestType]string `json:"errors"`
 }

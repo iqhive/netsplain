@@ -62,7 +62,7 @@ func TestUDPImpairmentTotalLossDropsEveryPacket(t *testing.T) {
 	}
 	defer im.stop()
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		n, err := im.send(conn, []byte("dropped"))
 		if err != nil {
 			t.Fatalf("send: %v", err)
@@ -117,7 +117,7 @@ func TestUDPImpairmentStopWaitsForQueueToDrain(t *testing.T) {
 	im := newUDPImpairment(common.ImpairmentConfig{DelayMs: 100}, time.Millisecond, conn)
 
 	const total = 20
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if _, err := im.send(conn, []byte{byte(i)}); err != nil {
 			t.Fatalf("send %d: %v", i, err)
 		}
@@ -127,7 +127,7 @@ func TestUDPImpairmentStopWaitsForQueueToDrain(t *testing.T) {
 
 	_ = listener.SetReadDeadline(time.Now().Add(time.Second))
 	buf := make([]byte, 1)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if _, _, err := listener.ReadFromUDP(buf); err != nil {
 			t.Fatalf("packet %d was lost: stop returned before it was flushed: %v", i, err)
 		}
@@ -142,7 +142,7 @@ func TestUDPImpairmentPlainDelayPreservesOrder(t *testing.T) {
 	defer im.stop()
 
 	const total = 200
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if _, err := im.send(conn, []byte{byte(i)}); err != nil {
 			t.Fatalf("send %d: %v", i, err)
 		}
@@ -150,7 +150,7 @@ func TestUDPImpairmentPlainDelayPreservesOrder(t *testing.T) {
 
 	_ = listener.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 1)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		n, _, err := listener.ReadFromUDP(buf)
 		if err != nil {
 			t.Fatalf("packet %d never arrived: %v", i, err)

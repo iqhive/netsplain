@@ -162,3 +162,52 @@ func TestExportResultsToFile(t *testing.T) {
 		t.Errorf("Exported data doesn't match the original summary")
 	}
 }
+
+// BytesToMbps must return finite values for zero duration and empty
+// results.
+func TestBytesToMbpsZeroDuration(t *testing.T) {
+	cases := []struct {
+		name     string
+		bytes    int64
+		duration float64
+		want     float64
+	}{
+		{"zero duration", 1000, 0, 0},
+		{"negative duration", 1000, -1, 0},
+		{"normal", 125000, 1, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BytesToMbps(tc.bytes, tc.duration)
+			if got != tc.want {
+				t.Errorf("BytesToMbps(%d, %v) = %v, want %v", tc.bytes, tc.duration, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExportResultsToFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "sub", "results.json")
+
+	summary := &TestSummary{ServerAddress: "127.0.0.1"}
+	if err := ExportResultsToFile(summary, target); err != nil {
+		t.Fatalf("ExportResultsToFile failed: %v", err)
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Errorf("exported file permissions = %o, want 600", perm)
+	}
+
+	dirInfo, err := os.Stat(filepath.Join(dir, "sub"))
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0750 {
+		t.Errorf("created directory permissions = %o, want 750", perm)
+	}
+}

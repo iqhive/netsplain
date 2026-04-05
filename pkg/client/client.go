@@ -1690,8 +1690,7 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 			return &result, nil
 
 		case <-ticker.C:
-			binary.BigEndian.PutUint32(packet[0:4], packetsSent)
-			binary.BigEndian.PutUint32(packet[4:8], 0) // Regular data packet
+			stampUDPDataPacket(packet, packetsSent)
 
 			n, err := conn.Write(packet)
 			if err != nil {
@@ -3316,8 +3315,7 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 			return result, nil
 
 		case <-ticker.C:
-			binary.BigEndian.PutUint32(packet[0:4], packetsSent)
-			binary.BigEndian.PutUint32(packet[4:8], 0) // Regular data packet
+			stampUDPDataPacket(packet, packetsSent)
 
 			n, err := conn.Write(packet)
 			if err != nil {
@@ -3464,7 +3462,7 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 		ServerAddress: testReq.ServerAddr,
 		StartTime:     startTime,
 		Results:       make(map[common.TestType]common.TestResult),
-		Errors:        make(map[common.TestType]error),
+		Errors:        make(map[common.TestType]string),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -3539,7 +3537,7 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 
 		switch {
 		case err != nil:
-			results.Errors[testType] = err
+			results.Errors[testType] = err.Error()
 
 		case result != nil:
 			results.Results[testType] = *result
@@ -3571,4 +3569,10 @@ func (c *Client) RunSingleTestWithRequest(testReq *common.TestRequest) (*common.
 	default:
 		return nil, fmt.Errorf("unsupported test type: %s", testReq.TestType)
 	}
+}
+
+func stampUDPDataPacket(packet []byte, seq uint32) {
+	binary.BigEndian.PutUint32(packet[0:4], seq)
+	binary.BigEndian.PutUint32(packet[4:8], common.FlagUDPTimestamp)
+	binary.BigEndian.PutUint64(packet[8:16], uint64(time.Now().UnixNano()))
 }

@@ -1,13 +1,20 @@
 // Package common defines measurement results, options, and shared utilities.
 package common
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
+// windowAverages returns time-weighted throughput over the most recent
+// recentSec and baselineSec seconds, ending at now, and each window's
+// covered interval duration. Intervals crossing a window boundary contribute
+// only their overlapping portion.
 func windowAverages(intervals []IntervalMetric, now time.Time, recentSec, baselineSec int, stepSec float64) (float64, float64, float64, float64) {
-	var recentSum float64
-	var baselineSum float64
-	var recentDur float64
-	var baselineDur float64
+	var recentSum, baselineSum float64
+	var recentDur, baselineDur float64
+	recentWin := float64(recentSec)
+	baselineWin := float64(baselineSec)
 	var accumulated float64
 	prev := now
 	for i := len(intervals) - 1; i >= 0; i-- {
@@ -16,17 +23,23 @@ func windowAverages(intervals []IntervalMetric, now time.Time, recentSec, baseli
 		if d <= 0 {
 			d = stepSec
 		}
-		accumulated += d
-		if accumulated <= float64(baselineSec) {
-			baselineSum += intervals[i].Throughput * d
-			baselineDur += d
+		if d <= 0 {
+			prev = ts
+			continue
 		}
-		if accumulated <= float64(recentSec) {
-			recentSum += intervals[i].Throughput * d
-			recentDur += d
+		start := accumulated
+		accumulated += d
+
+		if portion := clampPortion(start, d, baselineWin); portion > 0 {
+			baselineSum += intervals[i].Throughput * portion
+			baselineDur += portion
+		}
+		if portion := clampPortion(start, d, recentWin); portion > 0 {
+			recentSum += intervals[i].Throughput * portion
+			recentDur += portion
 		}
 		prev = ts
-		if accumulated >= float64(baselineSec) && accumulated >= float64(recentSec) {
+		if accumulated >= baselineWin && accumulated >= recentWin {
 			break
 		}
 	}
@@ -40,6 +53,26 @@ func windowAverages(intervals []IntervalMetric, now time.Time, recentSec, baseli
 	return recentAvg, baselineAvg, recentDur, baselineDur
 }
 
+// clampPortion returns how much of an interval that starts `start` seconds
+// before now and lasts d seconds lies within the last `window` seconds.
+func clampPortion(start, d, window float64) float64 {
+	if start >= window {
+		return 0
+	}
+	if start+d <= window {
+		return d
+	}
+	return window - start
+}
+
+// windowTolerance absorbs floating-point rounding in the covered-duration
+// comparison so a window that is fully covered is never rejected.
+const windowTolerance = 1e-6
+
+// HasConverged reports whether the throughput over the most recent recentSec
+// seconds is within threshold (a fraction, e.g. 0.01 for 1%) of the average
+// over the last baselineSec seconds. It requires the baseline window to be
+// fully covered by interval data.
 func HasConverged(intervals []IntervalMetric, recentSec, baselineSec int, threshold float64, monitoringIntervalSec int) bool {
 	if recentSec <= 0 || baselineSec <= 0 || threshold < 0 {
 		return false
@@ -50,11 +83,12 @@ func HasConverged(intervals []IntervalMetric, recentSec, baselineSec int, thresh
 	now := intervals[len(intervals)-1].Timestamp
 	step := float64(monitoringIntervalSec)
 	recentAvg, baselineAvg, recentDur, baselineDur := windowAverages(intervals, now, recentSec, baselineSec, step)
-	if baselineDur < float64(baselineSec) {
+	if baselineDur+windowTolerance < float64(baselineSec) {
 		return false
 	}
 	if recentDur <= 0 || baselineAvg <= 0 {
 		return false
 	}
-	return recentAvg <= baselineAvg*(1.0+threshold)
+
+	return math.Abs(recentAvg-baselineAvg) <= baselineAvg*threshold
 }

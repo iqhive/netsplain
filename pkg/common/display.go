@@ -748,11 +748,13 @@ func DisplayUDPResults(results []TestResult) {
 		return
 	}
 
+	// Group results by size
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
 
+	// Create headers and determine the order of test sizes
 	headers := []string{"Metric"}
 	var testSizes []TestSize
 
@@ -769,6 +771,7 @@ func DisplayUDPResults(results []TestResult) {
 		testSizes = append(testSizes, LargeTest)
 	}
 
+	// Helper function to create data array for a metric
 	createDataArray := func(getValue func(TestResult) float64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -776,7 +779,15 @@ func DisplayUDPResults(results []TestResult) {
 		}
 		return data
 	}
+	createLossDataArray := func(getValue func(TestResult) float64) []string {
+		var data []string
+		for _, size := range testSizes {
+			data = append(data, getPacketLossOrDash(getValue(resultsBySize[size])))
+		}
+		return data
+	}
 
+	// Helper function to create data array for duration metrics
 	createDurationDataArray := func(getValue func(TestResult) float64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -785,8 +796,10 @@ func DisplayUDPResults(results []TestResult) {
 		return data
 	}
 
+	// Create rows
 	var rows []TableRow
 
+	// Throughput metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Throughput (Mbps)",
 		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
@@ -802,6 +815,7 @@ func DisplayUDPResults(results []TestResult) {
 		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
 	})
 
+	// Latency metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Latency (ms)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MinLatency }),
@@ -817,16 +831,36 @@ func DisplayUDPResults(results []TestResult) {
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MaxLatency }),
 	})
 
+	// Packet loss
 	rows = append(rows, TableRow{
 		Metric: "Packet Loss (%)",
-		Data:   createDataArray(func(r TestResult) float64 { return r.PacketLoss }),
+		// Three decimals: the server reports loss to 0.01% and real loss
+		// below 0.05% was displayed as "0.0".
+		Data: createLossDataArray(func(r TestResult) float64 { return r.PacketLoss }),
 	})
 
+	// Jitter
 	rows = append(rows, TableRow{
 		Metric: "Jitter (ms)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MeanJitter }),
 	})
 
+	// Corrupted packets: shown whenever any size saw one, breaking out how
+	// many were genuine payload corruption (a checksum mismatch) rather than
+	// a missed or reordered sequence number, since the two used to be
+	// indistinguishable under one counter.
+	if hasCorruptedPackets(resultsBySize, testSizes) {
+		var corruptedData []string
+		for _, size := range testSizes {
+			corruptedData = append(corruptedData, formatCorruptedPackets(resultsBySize[size]))
+		}
+		rows = append(rows, TableRow{
+			Metric: "Corrupted Packets",
+			Data:   corruptedData,
+		})
+	}
+
+	// Display the table
 	DisplayTable("UDP TEST RESULTS", headers, rows)
 }
 
@@ -848,11 +882,13 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return
 	}
 
+	// Group results by size
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
 
+	// Create headers and determine the order of test sizes
 	headers := []string{"Metric"}
 	var testSizes []TestSize
 
@@ -869,6 +905,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		testSizes = append(testSizes, LargeTest)
 	}
 
+	// Helper function to create data array for a metric
 	createDataArray := func(getValue func(TestResult) float64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -877,6 +914,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return data
 	}
 
+	// Helper function to create data array for duration metrics
 	createDurationDataArray := func(getValue func(TestResult) float64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -885,6 +923,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return data
 	}
 
+	// Helper function to create data array for bytes metrics
 	createBytesDataArray := func(getValue func(TestResult) int64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -893,6 +932,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return data
 	}
 
+	// Helper function to create data array for TTFB metrics
 	createTTFBDataArray := func(getValue func(TestResult) float64) []string {
 		var data []string
 		for _, size := range testSizes {
@@ -901,6 +941,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return data
 	}
 
+	// Helper function to create data array for average speed
 	createAverageSpeedDataArray := func() []string {
 		var data []string
 		for _, size := range testSizes {
@@ -910,8 +951,10 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return data
 	}
 
+	// Create rows
 	var rows []TableRow
 
+	// Throughput metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Throughput (Mbps)",
 		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
@@ -927,28 +970,48 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
 	})
 
+	// Duration
 	rows = append(rows, TableRow{
 		Metric: "Duration (s)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.Duration }),
 	})
 
+	// TCP send buffer: shown whenever at least one size reported it, so a
+	// caller who never asked for --tcp-buffer still sees what the OS
+	// actually used rather than an unexplained gap in the table.
+	if hasTCPSendBufferInfo(resultsBySize, testSizes) {
+		var bufData []string
+		for _, size := range testSizes {
+			bufData = append(bufData, formatTCPSendBuffer(resultsBySize[size]))
+		}
+		rows = append(rows, TableRow{
+			Metric: "TCP Send Buffer (KB)",
+			Data:   bufData,
+		})
+	}
+
+	// Data transferred
 	rows = append(rows, TableRow{
 		Metric: "Data Transferred",
 		Data:   createBytesDataArray(func(r TestResult) int64 { return r.BytesSent }),
 	})
 
+	// Average speed
 	rows = append(rows, TableRow{
 		Metric: "Average Speed",
 		Data:   createAverageSpeedDataArray(),
 	})
 
+	// Time to first byte
 	rows = append(rows, TableRow{
 		Metric: "Time to First Byte (ms)",
 		Data:   createTTFBDataArray(func(r TestResult) float64 { return r.TimeToFirstByte }),
 	})
 
+	// Display the table
 	DisplayTable(title, headers, rows)
 
+	// Display ECN and DSCP information if available (these are global, not per test size)
 	if len(results) > 0 {
 		r := results[0]
 		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
@@ -1338,4 +1401,42 @@ func DisplayBufferbloatResults(results []TestResult) {
 	}
 
 	DisplayTable("BUFFERBLOAT TEST RESULTS", headers, rows)
+}
+
+func hasTCPSendBufferInfo(resultsBySize map[TestSize]TestResult, testSizes []TestSize) bool {
+	for _, size := range testSizes {
+		if resultsBySize[size].TCPSendBufferKB > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func formatTCPSendBuffer(r TestResult) string {
+	if r.TCPSendBufferKB <= 0 {
+		return "-"
+	}
+	if r.TCPSendBufferIsOSDefault {
+		return fmt.Sprintf("%d (OS default)", r.TCPSendBufferKB)
+	}
+	return fmt.Sprintf("%d", r.TCPSendBufferKB)
+}
+
+func hasCorruptedPackets(resultsBySize map[TestSize]TestResult, testSizes []TestSize) bool {
+	for _, size := range testSizes {
+		if resultsBySize[size].Corrupted > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func formatCorruptedPackets(r TestResult) string {
+	if r.Corrupted <= 0 {
+		return "-"
+	}
+	if r.PayloadCorrupted > 0 {
+		return fmt.Sprintf("%d (%d payload)", r.Corrupted, r.PayloadCorrupted)
+	}
+	return fmt.Sprintf("%d", r.Corrupted)
 }

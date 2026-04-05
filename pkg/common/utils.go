@@ -99,9 +99,7 @@ func CalculateIntervalStatistics(intervals []IntervalMetric) (minThroughput, avg
 	latencies := make([]float64, 0, len(intervals))
 
 	for _, interval := range intervals {
-		if interval.Throughput > 0 {
-			throughputs = append(throughputs, interval.Throughput)
-		}
+		throughputs = append(throughputs, interval.Throughput)
 		if interval.Latency > 0 {
 			latencies = append(latencies, interval.Latency)
 		}
@@ -120,6 +118,9 @@ func CalculateIntervalStatistics(intervals []IntervalMetric) (minThroughput, avg
 
 // BytesToMbps converts the byte count over an interval in seconds to megabits per second.
 func BytesToMbps(bytes int64, durationSeconds float64) float64 {
+	if durationSeconds <= 0 {
+		return 0
+	}
 	bits := float64(bytes) * 8
 	mbits := bits / 1000000
 	mbps := mbits / durationSeconds
@@ -213,22 +214,27 @@ func ExportResultsToFile(summary *TestSummary, filename string) error {
 
 	dir := filepath.Dir(filename)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0750); err != nil {
 			return fmt.Errorf("failed to create directories for export file: %w", err)
 		}
 	}
 
-	return os.WriteFile(filename, jsonData, 0644)
+	return os.WriteFile(filename, jsonData, 0600)
 }
 
 type SuitabilityInput struct {
 	LatencyMs float64
 	JitterMs  float64
 	LossPct   float64
-	// Mean throughput in each direction, in megabits per second.
+	// Throughput of a direction that was not loaded is ThroughputNotMeasured
+	// (negative); its throughput criteria are then not applied rather than
+	// scored as 0 Mbit/s.
 	ThroughputDownlinkMbps float64
 	ThroughputUplinkMbps   float64
 }
+
+// ThroughputNotMeasured marks a direction the bufferbloat test did not load.
+const ThroughputNotMeasured = -1.0
 
 // ComputeBaselineAndLoaded returns mean idle and loaded latency in milliseconds. It computes their difference when both means are positive.
 func ComputeBaselineAndLoaded(baseline []float64, loaded []float64) (baselineMs, loadedMs, bloatMs float64) {
@@ -256,11 +262,20 @@ func SuitabilityFromMetrics(in SuitabilityInput) map[string]string {
 		return "POOR"
 	}
 
-	result["web"] = ok(in.LatencyMs < 200 && in.LossPct < 3 && in.ThroughputDownlinkMbps >= 2)
+	if in.LatencyMs <= 0 {
+		for _, k := range []string{"web", "audio", "video_conf", "4k", "gaming"} {
+			result[k] = "N/A"
+		}
+		return result
+	}
+	down := func(min float64) bool { return in.ThroughputDownlinkMbps < 0 || in.ThroughputDownlinkMbps >= min }
+	up := func(min float64) bool { return in.ThroughputUplinkMbps < 0 || in.ThroughputUplinkMbps >= min }
+
+	result["web"] = ok(in.LatencyMs < 200 && in.LossPct < 3 && down(2))
 	result["audio"] = ok(in.LatencyMs < 150 && in.JitterMs < 30 && in.LossPct < 1)
-	result["video_conf"] = ok(in.LatencyMs < 200 && in.JitterMs < 50 && in.LossPct < 2 && in.ThroughputDownlinkMbps >= 2 && in.ThroughputUplinkMbps >= 1)
-	result["4k"] = ok(in.LatencyMs < 200 && in.LossPct < 1 && in.ThroughputDownlinkMbps >= 25)
-	result["gaming"] = ok(in.LatencyMs < 60 && in.JitterMs < 10 && in.LossPct < 1 && in.ThroughputDownlinkMbps >= 2 && in.ThroughputUplinkMbps >= 2)
+	result["video_conf"] = ok(in.LatencyMs < 200 && in.JitterMs < 50 && in.LossPct < 2 && down(2) && up(1))
+	result["4k"] = ok(in.LatencyMs < 200 && in.LossPct < 1 && down(25))
+	result["gaming"] = ok(in.LatencyMs < 60 && in.JitterMs < 10 && in.LossPct < 1 && down(2) && up(2))
 
 	return result
 }
