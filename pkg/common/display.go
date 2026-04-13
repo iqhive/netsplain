@@ -1,6 +1,7 @@
 package common
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,10 +10,7 @@ import (
 
 type GroupedResults struct {
 	TCPResults []TestResult
-	// TCPFastOpenResults and TLSFastOpenResults hold the Fast Open variants
-	// separately so they render as their own tables instead of being
-	// silently dropped (or colliding with plain TCP results of the same
-	// size).
+
 	TCPFastOpenResults []TestResult
 	TLSFastOpenResults []TestResult
 	UDPResults         []TestResult
@@ -22,8 +20,10 @@ type GroupedResults struct {
 	QoSResults         []TestResult
 	MTUResults         []TestResult
 	BufferbloatResults []TestResult
+	MSSClampResults    []TestResult
 }
 
+// GroupResultsByType collects measurements for each test type, preserving their input order within each group.
 func GroupResultsByType(results []TestResult) GroupedResults {
 	grouped := GroupedResults{}
 
@@ -49,10 +49,59 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 			grouped.MTUResults = append(grouped.MTUResults, result)
 		case BufferbloatTest:
 			grouped.BufferbloatResults = append(grouped.BufferbloatResults, result)
+		case MSSClampTest:
+
+			grouped.MSSClampResults = append(grouped.MSSClampResults, result)
 		}
 	}
 
 	return grouped
+}
+
+// AddressGroup is the subset of a result group measured against one server
+// address.
+type AddressGroup struct {
+	Address string
+	Results []TestResult
+}
+
+// GroupResultsByAddress partitions results by the address they were measured
+// against, preserving first-seen order; results without an address form one
+// group.
+func GroupResultsByAddress(results []TestResult) []AddressGroup {
+	groups := splitByAddress(results)
+	out := make([]AddressGroup, len(groups))
+	for i, g := range groups {
+		out[i] = AddressGroup(g)
+	}
+	return out
+}
+
+// DisplayMSSClampResults renders the MSS clamp detection verdict and the
+// per-hop measurements.
+func DisplayMSSClampResults(results []TestResult) {
+	for _, result := range results {
+		headers := []string{"Metric", "Value"}
+		verdict := "no"
+		if result.MSSClampDetected {
+			verdict = fmt.Sprintf("yes (at hop %d)", result.MSSClampHop)
+		}
+		rows := []TableRow{{Metric: "MSS Clamping Detected", Data: []string{verdict}}}
+		for _, hop := range result.MSSClampResults {
+			value := fmt.Sprintf("MSS %d -> %d", hop.OriginalMSS, hop.ReceivedMSS)
+			if hop.HopAddress != "" {
+				value = hop.HopAddress + "  " + value
+			}
+			if hop.Clamped {
+				value += " (clamped)"
+			}
+			if hop.Error != "" {
+				value += " error: " + hop.Error
+			}
+			rows = append(rows, TableRow{Metric: fmt.Sprintf("Hop TTL %d", hop.TTL), Data: []string{value}})
+		}
+		DisplayTable("MSS CLAMP DETECTION RESULTS", headers, rows)
+	}
 }
 
 // addressGroup is the subset of a result group measured against one server
@@ -98,6 +147,7 @@ func displayPerAddress(results []TestResult, display func([]TestResult)) {
 	}
 }
 
+// PrintGroupedResults writes the populated measurement groups to standard output.
 func PrintGroupedResults(grouped GroupedResults) {
 	displayPerAddress(grouped.TCPResults, DisplayTCPResults)
 	displayPerAddress(grouped.TCPFastOpenResults, func(r []TestResult) { displayTCPResultsTitled(tcpFastOpenTableTitle, r) })
@@ -109,6 +159,7 @@ func PrintGroupedResults(grouped GroupedResults) {
 	displayPerAddress(grouped.QoSResults, DisplayQoSResults)
 	displayPerAddress(grouped.BufferbloatResults, DisplayBufferbloatResults)
 	displayPerAddress(grouped.MTUResults, DisplayMTUResults)
+	displayPerAddress(grouped.MSSClampResults, DisplayMSSClampResults)
 }
 
 func printTCPGroupedResults(results []TestResult) {
@@ -479,10 +530,15 @@ func getValueOrDash(value float64) string {
 }
 
 func getDurationOrDash(value float64) string {
-	if value > 0 {
+	switch {
+	case value <= 0:
+		return "-"
+	case value < 1:
+
+		return fmt.Sprintf("%.3f", value)
+	default:
 		return fmt.Sprintf("%.1f", value)
 	}
-	return "-"
 }
 
 func formatTopDSCP(hist map[int]uint64, top int) string {
@@ -515,6 +571,32 @@ func getBytesOrDash(value int64) string {
 		return FormatBytes(value)
 	}
 	return "-"
+}
+
+// hasTCPSendBufferInfo reports whether any column has a TCP send buffer to
+// show, so the row is left out entirely rather than shown as a row of dashes
+// when the socket owner could not read it back from the OS.
+func hasTCPSendBufferInfo(cols []resultColumn) bool {
+	return anyColumn(cols, func(r TestResult) bool { return r.TCPSendBufferKB > 0 })
+}
+
+// formatTCPSendBuffer renders a TCP send buffer size, flagging one nobody
+// asked for (--tcp-buffer left unset) as a default so a reader does not
+// mistake the kernel's own choice for a requested value. An upload column
+// shows the client's socket, a download column the server's, hence the
+// different wording.
+func formatTCPSendBuffer(c resultColumn) string {
+	r := c.R
+	if r.TCPSendBufferKB <= 0 {
+		return "-"
+	}
+	if r.TCPSendBufferIsOSDefault {
+		if c.Dir == DirectionDownload {
+			return fmt.Sprintf("%d (server default)", r.TCPSendBufferKB)
+		}
+		return fmt.Sprintf("%d (OS default)", r.TCPSendBufferKB)
+	}
+	return fmt.Sprintf("%d", r.TCPSendBufferKB)
 }
 
 func getPacketsOrDash(value int64) string {
@@ -565,13 +647,19 @@ func PrintProgress(progress TestProgress) {
 	}
 
 	fmt.Printf("\r\033[K")
+	fmt.Print(formatProgressLine(progress, getTerminalWidth()))
+}
 
-	termWidth := getTerminalWidth()
+func formatProgressLine(progress TestProgress, termWidth int) string {
 	if termWidth < 50 {
 		termWidth = 50
 	}
 
-	testInfo := fmt.Sprintf("[%s %s]", strings.ToUpper(string(progress.TestType)), strings.ToUpper(string(progress.TestSize)))
+	label := fmt.Sprintf("%s %s", strings.ToUpper(string(progress.TestType)), strings.ToUpper(string(progress.TestSize)))
+	if dir := directionWord(progress.Direction); dir != "" {
+		label += " " + strings.ToUpper(dir)
+	}
+	testInfo := fmt.Sprintf("[%s]", label)
 	progressPercent := fmt.Sprintf("%.1f%%", progress.Progress)
 
 	var rateInfo string
@@ -581,16 +669,24 @@ func PrintProgress(progress TestProgress) {
 
 	var dataInfo string
 	switch {
+	case progress.BytesReceived > 0:
+		dataInfo = fmt.Sprintf(" | recv %s", FormatBytes(progress.BytesReceived))
+	case progress.PacketsReceived > 0:
+		dataInfo = fmt.Sprintf(" | recv %d pkts", progress.PacketsReceived)
 	case progress.BytesSent > 0:
 		dataInfo = fmt.Sprintf(" | %s", FormatBytes(progress.BytesSent))
-
 	case progress.PacketsSent > 0:
 		dataInfo = fmt.Sprintf(" | %d pkts", progress.PacketsSent)
 	}
 
 	timeInfo := fmt.Sprintf(" | %.1fs", progress.ElapsedTime)
 
-	fixedTextLen := len(testInfo) + 1 + len(progressPercent) + 1 + len(rateInfo) + len(dataInfo) + len(timeInfo)
+	lossInfo := ""
+	if progress.LossPct > 0 {
+		lossInfo = fmt.Sprintf(" | loss=%.2f%%", progress.LossPct)
+	}
+
+	fixedTextLen := len(testInfo) + 1 + len(progressPercent) + 1 + len(rateInfo) + len(dataInfo) + len(timeInfo) + len(lossInfo)
 	barWidth := termWidth - fixedTextLen - 3
 
 	if barWidth < 10 {
@@ -603,12 +699,7 @@ func PrintProgress(progress TestProgress) {
 	}
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 
-	lossInfo := ""
-	if progress.LossPct > 0 {
-		lossInfo = fmt.Sprintf(" | loss=%.2f%%", progress.LossPct)
-	}
-
-	fmt.Printf("%s %s %s%s%s%s%s", testInfo, progressPercent, bar, rateInfo, dataInfo, timeInfo, lossInfo)
+	return fmt.Sprintf("%s %s %s%s%s%s%s", testInfo, progressPercent, bar, rateInfo, dataInfo, timeInfo, lossInfo)
 }
 
 func ClearProgress() {
@@ -625,6 +716,7 @@ type TableRow struct {
 	Data   []string
 }
 
+// DisplayTable creates a formatted CLI table with the given title, headers, and rows
 func DisplayTable(title string, headers []string, rows []TableRow) {
 	if len(headers) == 0 {
 		return
@@ -665,10 +757,11 @@ func DisplayTable(title string, headers []string, rows []TableRow) {
 	for _, width := range colWidths {
 		totalWidth += width
 	}
-	totalWidth += 1
+	totalWidth += len(headers) - 1
 
 	titleWidth := utf8.RuneCountInString(title) + 4
-	if totalWidth < titleWidth {
+	if totalWidth < titleWidth && len(colWidths) > 0 {
+		colWidths[len(colWidths)-1] += titleWidth - totalWidth
 		totalWidth = titleWidth
 	}
 
@@ -743,63 +836,37 @@ func DisplayTable(title string, headers []string, rows []TableRow) {
 	fmt.Println("┘")
 }
 
+// DisplayUDPResults creates a formatted table for UDP test results
 func DisplayUDPResults(results []TestResult) {
 	if len(results) == 0 {
 		return
 	}
 
-	// Group results by size
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
 
-	// Create headers and determine the order of test sizes
-	headers := []string{"Metric"}
-	var testSizes []TestSize
+	colHeaders, cols, anyDown := directionColumns(resultsBySize)
+	headers := append([]string{"Metric"}, colHeaders...)
 
-	if _, exists := resultsBySize[SmallTest]; exists {
-		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
-		testSizes = append(testSizes, SmallTest)
-	}
-	if _, exists := resultsBySize[MediumTest]; exists {
-		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
-		testSizes = append(testSizes, MediumTest)
-	}
-	if _, exists := resultsBySize[LargeTest]; exists {
-		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
-		testSizes = append(testSizes, LargeTest)
-	}
-
-	// Helper function to create data array for a metric
 	createDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getValueOrDash(getValue(*c.R)) })
 	}
 	createLossDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getPacketLossOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getPacketLossOrDash(getValue(*c.R)) })
+	}
+	createCountDataArray := func(getValue func(TestResult) int64) []string {
+		return columnCells(cols, func(c resultColumn) string { return formatPacketCount(getValue(*c.R)) })
 	}
 
-	// Helper function to create data array for duration metrics
 	createDurationDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getDurationOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getDurationOrDash(getValue(*c.R)) })
 	}
 
 	// Create rows
 	var rows []TableRow
 
-	// Throughput metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Throughput (Mbps)",
 		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
@@ -815,7 +882,6 @@ func DisplayUDPResults(results []TestResult) {
 		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
 	})
 
-	// Latency metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Latency (ms)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MinLatency }),
@@ -831,39 +897,45 @@ func DisplayUDPResults(results []TestResult) {
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MaxLatency }),
 	})
 
-	// Packet loss
 	rows = append(rows, TableRow{
 		Metric: "Packet Loss (%)",
-		// Three decimals: the server reports loss to 0.01% and real loss
-		// below 0.05% was displayed as "0.0".
+
 		Data: createLossDataArray(func(r TestResult) float64 { return r.PacketLoss }),
 	})
 
-	// Jitter
+	rows = append(rows, TableRow{
+		Metric: "Never Arrived (pkts)",
+		Data:   createCountDataArray(func(r TestResult) int64 { return r.PacketsLost }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Out of Order (pkts)",
+		Data:   createCountDataArray(func(r TestResult) int64 { return r.PacketsReordered }),
+	})
+
+	rows = append(rows, TableRow{
+		Metric: "Corrupt (pkts)",
+		Data:   createCountDataArray(func(r TestResult) int64 { return r.PayloadCorrupted }),
+	})
+
 	rows = append(rows, TableRow{
 		Metric: "Jitter (ms)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.MeanJitter }),
 	})
 
-	// Corrupted packets: shown whenever any size saw one, breaking out how
-	// many were genuine payload corruption (a checksum mismatch) rather than
-	// a missed or reordered sequence number, since the two used to be
-	// indistinguishable under one counter.
-	if hasCorruptedPackets(resultsBySize, testSizes) {
-		var corruptedData []string
-		for _, size := range testSizes {
-			corruptedData = append(corruptedData, formatCorruptedPackets(resultsBySize[size]))
-		}
-		rows = append(rows, TableRow{
-			Metric: "Corrupted Packets",
-			Data:   corruptedData,
-		})
-	}
-
-	// Display the table
 	DisplayTable("UDP TEST RESULTS", headers, rows)
+	printDirectionNotes(cols, anyDown)
 }
 
+// formatPacketCount renders a loss-bucket count verbatim, including a real
+// zero: the buckets are shown on every run, so 0 must read as "0" rather
+// than the "-" that would otherwise read as "not measured".
+func formatPacketCount(n int64) string {
+	return fmt.Sprintf("%d", n)
+}
+
+// DisplayTCPResults creates a formatted table for TCP test results
+// Table titles for the TCP family of results.
 const (
 	tcpTableTitle         = "TCP TEST RESULTS"
 	tcpFastOpenTableTitle = "TCP FAST OPEN TEST RESULTS"
@@ -874,87 +946,33 @@ func DisplayTCPResults(results []TestResult) {
 	displayTCPResultsTitled(tcpTableTitle, results)
 }
 
-// displayTCPResultsTitled renders the per-size TCP metrics table under the
-// given title; it is shared by the plain TCP, TCP Fast Open and TLS Fast
-// Open result groups.
 func displayTCPResultsTitled(title string, results []TestResult) {
 	if len(results) == 0 {
 		return
 	}
 
-	// Group results by size
 	resultsBySize := make(map[TestSize]TestResult)
 	for _, result := range results {
 		resultsBySize[result.Size] = result
 	}
 
-	// Create headers and determine the order of test sizes
-	headers := []string{"Metric"}
-	var testSizes []TestSize
+	colHeaders, cols, anyDown := directionColumns(resultsBySize)
+	headers := append([]string{"Metric"}, colHeaders...)
 
-	if _, exists := resultsBySize[SmallTest]; exists {
-		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
-		testSizes = append(testSizes, SmallTest)
-	}
-	if _, exists := resultsBySize[MediumTest]; exists {
-		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
-		testSizes = append(testSizes, MediumTest)
-	}
-	if _, exists := resultsBySize[LargeTest]; exists {
-		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
-		testSizes = append(testSizes, LargeTest)
-	}
-
-	// Helper function to create data array for a metric
 	createDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getValueOrDash(getValue(*c.R)) })
 	}
 
-	// Helper function to create data array for duration metrics
 	createDurationDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getDurationOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getDurationOrDash(getValue(*c.R)) })
 	}
 
-	// Helper function to create data array for bytes metrics
-	createBytesDataArray := func(getValue func(TestResult) int64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getBytesOrDash(getValue(resultsBySize[size])))
-		}
-		return data
-	}
-
-	// Helper function to create data array for TTFB metrics
 	createTTFBDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getTTFBOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getTTFBOrDash(getValue(*c.R)) })
 	}
 
-	// Helper function to create data array for average speed
-	createAverageSpeedDataArray := func() []string {
-		var data []string
-		for _, size := range testSizes {
-			result := resultsBySize[size]
-			data = append(data, getAverageSpeedOrDash(result.BytesSent, result.Duration))
-		}
-		return data
-	}
-
-	// Create rows
 	var rows []TableRow
 
-	// Throughput metrics
 	rows = append(rows, TableRow{
 		Metric: "Min Throughput (Mbps)",
 		Data:   createDataArray(func(r TestResult) float64 { return r.MinThroughput }),
@@ -970,48 +988,38 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		Data:   createDataArray(func(r TestResult) float64 { return r.MaxThroughput }),
 	})
 
-	// Duration
 	rows = append(rows, TableRow{
 		Metric: "Duration (s)",
 		Data:   createDurationDataArray(func(r TestResult) float64 { return r.Duration }),
 	})
 
-	// TCP send buffer: shown whenever at least one size reported it, so a
-	// caller who never asked for --tcp-buffer still sees what the OS
-	// actually used rather than an unexplained gap in the table.
-	if hasTCPSendBufferInfo(resultsBySize, testSizes) {
-		var bufData []string
-		for _, size := range testSizes {
-			bufData = append(bufData, formatTCPSendBuffer(resultsBySize[size]))
-		}
+	if hasTCPSendBufferInfo(cols) {
 		rows = append(rows, TableRow{
 			Metric: "TCP Send Buffer (KB)",
-			Data:   bufData,
+			Data:   columnCells(cols, formatTCPSendBuffer),
 		})
 	}
 
-	// Data transferred
 	rows = append(rows, TableRow{
 		Metric: "Data Transferred",
-		Data:   createBytesDataArray(func(r TestResult) int64 { return r.BytesSent }),
+		Data:   columnCells(cols, func(c resultColumn) string { return getBytesOrDash(transferredBytes(c)) }),
 	})
 
-	// Average speed
 	rows = append(rows, TableRow{
 		Metric: "Average Speed",
-		Data:   createAverageSpeedDataArray(),
+		Data: columnCells(cols, func(c resultColumn) string {
+			return getAverageSpeedOrDash(transferredBytes(c), c.R.Duration)
+		}),
 	})
 
-	// Time to first byte
 	rows = append(rows, TableRow{
 		Metric: "Time to First Byte (ms)",
 		Data:   createTTFBDataArray(func(r TestResult) float64 { return r.TimeToFirstByte }),
 	})
 
-	// Display the table
 	DisplayTable(title, headers, rows)
+	printDirectionNotes(cols, anyDown)
 
-	// Display ECN and DSCP information if available (these are global, not per test size)
 	if len(results) > 0 {
 		r := results[0]
 		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {
@@ -1033,44 +1041,19 @@ func DisplayQUICResults(results []TestResult) {
 		resultsBySize[result.Size] = result
 	}
 
-	headers := []string{"Metric"}
-	var testSizes []TestSize
-
-	if _, exists := resultsBySize[SmallTest]; exists {
-		headers = append(headers, fmt.Sprintf("Small (%dB)", resultsBySize[SmallTest].RequestSize))
-		testSizes = append(testSizes, SmallTest)
-	}
-	if _, exists := resultsBySize[MediumTest]; exists {
-		headers = append(headers, fmt.Sprintf("Medium (%dB)", resultsBySize[MediumTest].RequestSize))
-		testSizes = append(testSizes, MediumTest)
-	}
-	if _, exists := resultsBySize[LargeTest]; exists {
-		headers = append(headers, fmt.Sprintf("Large (%dB)", resultsBySize[LargeTest].RequestSize))
-		testSizes = append(testSizes, LargeTest)
-	}
+	colHeaders, cols, anyDown := directionColumns(resultsBySize)
+	headers := append([]string{"Metric"}, colHeaders...)
 
 	createDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getValueOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getValueOrDash(getValue(*c.R)) })
 	}
 
 	createLatencyDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getLatencyOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getLatencyOrDash(getValue(*c.R)) })
 	}
 
 	createJitterDataArray := func(getValue func(TestResult) float64) []string {
-		var data []string
-		for _, size := range testSizes {
-			data = append(data, getJitterOrDash(getValue(resultsBySize[size])))
-		}
-		return data
+		return columnCells(cols, func(c resultColumn) string { return getJitterOrDash(getValue(*c.R)) })
 	}
 
 	var rows []TableRow
@@ -1121,6 +1104,7 @@ func DisplayQUICResults(results []TestResult) {
 	})
 
 	DisplayTable("QUIC TEST RESULTS", headers, rows)
+	printDirectionNotes(cols, anyDown)
 
 	if len(results) > 0 {
 		r := results[0]
@@ -1236,6 +1220,7 @@ func DisplayHTTPResults(results []TestResult) {
 	DisplayTable("HTTP TEST RESULTS", headers, rows)
 }
 
+// DisplayQoSResults creates a formatted table for QoS test results
 func DisplayQoSResults(results []TestResult) {
 	if len(results) == 0 {
 		return
@@ -1244,39 +1229,97 @@ func DisplayQoSResults(results []TestResult) {
 	result := results[0]
 
 	headers := []string{"Metric", "Value"}
+
+	burst, hasBurst := result.QoSResults["burst"].(map[string]interface{})
+	burstErr, hasBurstErr := result.QoSResults["burst_error"].(string)
+
 	var rows []TableRow
 
-	if result.DSCPSent >= 0 {
-		rows = append(rows, TableRow{
-			Metric: "DSCP Sent",
-			Data:   []string{fmt.Sprintf("%d", result.DSCPSent)},
-		})
-	}
+	switch {
+	case hasBurst:
 
-	if result.DSCPReceived >= 0 {
 		rows = append(rows, TableRow{
-			Metric: "DSCP Received",
-			Data:   []string{fmt.Sprintf("%d", result.DSCPReceived)},
+			Metric: "DSCP Values Tested",
+			Data:   []string{burstTestedCountLabel(result.QoSResults)},
 		})
-	}
+		rows = append(rows, TableRow{
+			Metric: "Packets Echoed",
+			Data:   []string{fmt.Sprintf("%d / %d", burstNumber(burst, "packets_received"), burstNumber(burst, "packets_sent"))},
+		})
+		switch {
+		case len(extractDSCPMatchStats(result.QoSResults)) == 0:
 
-	rows = append(rows, TableRow{
-		Metric: "DSCP Status",
-		Data: []string{func() string {
-			if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
-				if result.DSCPRemarked {
-					return "Remarked"
-				}
-				return "Unchanged"
+			reason := "missing (no per-DSCP data)"
+			if state, ok := extractServerReport(result.QoSResults); ok && state == ServerReportUnavailable {
+				reason = "not received (transport failure)"
 			}
-			return "Unknown"
-		}()},
-	})
+			rows = append(rows, TableRow{
+				Metric: "Server Match Report",
+				Data:   []string{reason},
+			})
+			rows = append(rows, TableRow{
+				Metric: "All DSCPs Matched",
+				Data:   []string{"unknown"},
+			})
 
-	rows = append(rows, TableRow{
-		Metric: "Throughput (Mbps)",
-		Data:   []string{fmt.Sprintf("%.2f", result.MeanThroughput)},
-	})
+		default:
+			allMatched := "unknown"
+			if matched, ok := extractAllMatched(result.QoSResults); ok {
+				switch {
+				case matched:
+					allMatched = "yes"
+
+				default:
+					allMatched = "no"
+				}
+			}
+			rows = append(rows, TableRow{
+				Metric: "All DSCPs Matched",
+				Data:   []string{allMatched},
+			})
+		}
+		rows = append(rows, TableRow{
+			Metric: "Throughput (Mbps)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MeanThroughput)},
+		})
+	case hasBurstErr:
+		rows = append(rows, TableRow{
+			Metric: "Burst Test Failed",
+			Data:   []string{burstErr},
+		})
+	default:
+		if result.DSCPSent >= 0 {
+			rows = append(rows, TableRow{
+				Metric: "DSCP Sent",
+				Data:   []string{fmt.Sprintf("%d", result.DSCPSent)},
+			})
+		}
+
+		if result.DSCPReceived >= 0 {
+			rows = append(rows, TableRow{
+				Metric: "DSCP Received",
+				Data:   []string{fmt.Sprintf("%d", result.DSCPReceived)},
+			})
+		}
+
+		rows = append(rows, TableRow{
+			Metric: "DSCP Status",
+			Data: []string{func() string {
+				if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+					if result.DSCPRemarked {
+						return "Remarked"
+					}
+					return "Unchanged"
+				}
+				return "Unknown"
+			}()},
+		})
+
+		rows = append(rows, TableRow{
+			Metric: "Throughput (Mbps)",
+			Data:   []string{fmt.Sprintf("%.2f", result.MeanThroughput)},
+		})
+	}
 
 	if result.PacketLoss > 0 {
 		rows = append(rows, TableRow{
@@ -1300,6 +1343,36 @@ func DisplayQoSResults(results []TestResult) {
 	}
 
 	DisplayTable("QoS TEST RESULTS", headers, rows)
+}
+
+// burstTestedCountLabel reports how many DSCP values the burst payload carries
+// per-value wire statistics for. Without those statistics the tested set is
+// not carried in the payload, so the count is reported as unknown rather than
+// guessed from the configured DSCP table.
+func burstTestedCountLabel(qosResults map[string]interface{}) string {
+	if stats := extractDSCPMatchStats(qosResults); len(stats) > 0 {
+		return fmt.Sprintf("%d", len(stats))
+	}
+	return "unknown"
+}
+
+// burstNumber reads an integer counter from the burst payload defensively:
+// counters are ints in-process but may surface as float64 (or another JSON
+// number form) after a decode; an absent or non-numeric entry yields 0.
+func burstNumber(burst map[string]interface{}, key string) int {
+	switch n := burst[key].(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case json.Number:
+		if v, err := n.Int64(); err == nil {
+			return int(v)
+		}
+	}
+	return 0
 }
 
 // DisplayMTUResults creates a formatted table for MTU discovery results
@@ -1383,60 +1456,25 @@ func DisplayBufferbloatResults(results []TestResult) {
 
 	if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
 		keys := []string{"web", "audio", "video_conf", "4k", "gaming"}
+		verdict := func(m map[string]string, k string) string {
+			if v, ok := m[k]; ok {
+				return v
+			}
+			return "-"
+		}
+
+		downlink, uplink := result.SuitabilityLoadedDownlink, result.SuitabilityLoadedUplink
+		if len(downlink) == 0 && len(uplink) == 0 {
+			uplink = result.SuitabilityLoaded
+		}
 		for _, k := range keys {
-			var sUnloaded string
-			var sLoaded string
-			if v, ok := result.SuitabilityUnloaded[k]; ok {
-				sUnloaded = v
-			}
-			if v, ok := result.SuitabilityLoaded[k]; ok {
-				sLoaded = v
-			}
 			label := strings.ToUpper(strings.ReplaceAll(k, "_", " "))
 			rows = append(rows, TableRow{
 				Metric: label,
-				Data:   []string{sUnloaded, sLoaded, sLoaded},
+				Data:   []string{verdict(result.SuitabilityUnloaded, k), verdict(downlink, k), verdict(uplink, k)},
 			})
 		}
 	}
 
 	DisplayTable("BUFFERBLOAT TEST RESULTS", headers, rows)
-}
-
-func hasTCPSendBufferInfo(resultsBySize map[TestSize]TestResult, testSizes []TestSize) bool {
-	for _, size := range testSizes {
-		if resultsBySize[size].TCPSendBufferKB > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func formatTCPSendBuffer(r TestResult) string {
-	if r.TCPSendBufferKB <= 0 {
-		return "-"
-	}
-	if r.TCPSendBufferIsOSDefault {
-		return fmt.Sprintf("%d (OS default)", r.TCPSendBufferKB)
-	}
-	return fmt.Sprintf("%d", r.TCPSendBufferKB)
-}
-
-func hasCorruptedPackets(resultsBySize map[TestSize]TestResult, testSizes []TestSize) bool {
-	for _, size := range testSizes {
-		if resultsBySize[size].Corrupted > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func formatCorruptedPackets(r TestResult) string {
-	if r.Corrupted <= 0 {
-		return "-"
-	}
-	if r.PayloadCorrupted > 0 {
-		return fmt.Sprintf("%d (%d payload)", r.Corrupted, r.PayloadCorrupted)
-	}
-	return fmt.Sprintf("%d", r.Corrupted)
 }

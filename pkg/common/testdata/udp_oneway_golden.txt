@@ -1,0 +1,18 @@
+┌─────────────────────────────────────────────────────────┐
+│                    UDP TEST RESULTS                     │
+├────────────────────────┬───────────────┬────────────────┤
+│ Metric                 │  Small (512B) │  Large (1400B) │
+├────────────────────────┼───────────────┼────────────────┤
+│ Min Throughput (Mbps)  │           9.7 │           98.1 │
+│ Avg Throughput (Mbps)  │          10.0 │           99.2 │
+│ Max Throughput (Mbps)  │          10.1 │          100.0 │
+│ Min Latency (ms)       │             - │              - │
+│ Avg Latency (ms)       │             - │              - │
+│ Max Latency (ms)       │             - │              - │
+│ Packet Loss (%)        │         0.100 │          0.800 │
+│ Never Arrived (pkts)   │             0 │              3 │
+│ Out of Order (pkts)    │             0 │              1 │
+│ Corrupt (pkts)         │             0 │              1 │
+│ Jitter (ms)            │         0.110 │          0.200 │
+└────────────────────────┴───────────────┴────────────────┘
+

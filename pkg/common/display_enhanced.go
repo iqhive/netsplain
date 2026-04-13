@@ -2,6 +2,8 @@ package common
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -19,34 +21,51 @@ func PrintEnhancedResults(grouped GroupedResults) {
 	displayPerAddress(grouped.DNSResults, printEnhancedDNSResults)
 	displayPerAddress(grouped.HTTPResults, printEnhancedHTTPResults)
 	displayPerAddress(grouped.QoSResults, printEnhancedQoSResults)
-	// Bufferbloat and MTU carry no per-size breakdown, so the standard
-	// tables are the detailed view.
+
 	displayPerAddress(grouped.BufferbloatResults, DisplayBufferbloatResults)
 	displayPerAddress(grouped.MTUResults, DisplayMTUResults)
+	displayPerAddress(grouped.MSSClampResults, DisplayMSSClampResults)
 }
 
 func printEnhancedTCPResults(results []TestResult) {
 	printEnhancedTCPResultsTitled("ENHANCED TCP TEST RESULTS", results)
 }
 
-// printEnhancedTCPResultsTitled renders the enhanced TCP sections under the
-// given banner title; shared by the TCP, TCP Fast Open and TLS Fast Open
-// groups.
 func printEnhancedTCPResultsTitled(title string, results []TestResult) {
 	printEnhancedBanner(title)
 
-	// Group results by size
-	resultsBySize := make(map[TestSize]TestResult)
-	for _, result := range results {
-		resultsBySize[result.Size] = result
+	displayTCPResultsTitled(strings.TrimPrefix(title, "ENHANCED "), results)
+
+	up, down, failed := splitDirections(results)
+	bidir := len(down) > 0 || len(failed) > 0
+	upSuffix, downSuffix := directionSuffixes(bidir)
+	printEnhancedTCPBlocks(up, upSuffix)
+	if bidir {
+		printEnhancedTCPBlocks(down, downSuffix)
+		printDownloadFailures(failed)
 	}
+}
 
-	// Basic throughput table
-	printBasicThroughputTable("TCP", resultsBySize)
+// directionSuffixes returns the section-title suffixes for the upload and
+// download blocks of the enhanced view. A one-way run has nothing to tell
+// apart, so its titles stay exactly as they always were; a run whose
+// downloads all failed is still bidirectional and is labelled as such.
+func directionSuffixes(bidir bool) (upSuffix, downSuffix string) {
+	if !bidir {
+		return "", ""
+	}
+	return " (UPLOAD)", " (DOWNLOAD)"
+}
 
-	// TCP-specific metrics
+// printEnhancedTCPBlocks prints the throughput, retransmission, timing and
+// interval sections for one leg. The retransmission Method column comes
+// from the leg's own results, so the download block names the server's
+// TCP_INFO source.
+func printEnhancedTCPBlocks(resultsBySize map[TestSize]TestResult, suffix string) {
+	printBasicThroughputTable("TCP", resultsBySize, suffix)
+
 	fmt.Println("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                        TCP RETRANSMISSION ANALYSIS                                              │")
+	enhancedBoxTitle(40, 46, "TCP RETRANSMISSION ANALYSIS", suffix)
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤")
 	fmt.Println("│ Metric                   │   Small (1KB)    │  Medium (64KB)   │  Large (1MB)     │        Method            │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┼──────────────────────────┤")
@@ -59,9 +78,8 @@ func printEnhancedTCPResultsTitled(title string, results []TestResult) {
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┴──────────────────────────┘")
 
-	// Connection timing details
 	fmt.Println("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
-	fmt.Println("│                                          CONNECTION TIMING DETAILS                                              │")
+	enhancedBoxTitle(42, 46, "CONNECTION TIMING DETAILS", suffix)
 	fmt.Println("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤")
 	fmt.Println("│ Metric                   │   Small (1KB)    │  Medium (64KB)   │  Large (1MB)     │        Notes             │")
 	fmt.Println("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┼──────────────────────────┤")
@@ -72,8 +90,7 @@ func printEnhancedTCPResultsTitled(title string, results []TestResult) {
 
 	fmt.Println("└──────────────────────────┴──────────────────┴──────────────────┴──────────────────┴──────────────────────────┘")
 
-	// Interval metrics summary
-	printIntervalMetricsSummary("TCP", resultsBySize)
+	printIntervalMetricsSummary("TCP", resultsBySize, suffix)
 }
 
 func printEnhancedUDPResults(results []TestResult) {
@@ -81,13 +98,16 @@ func printEnhancedUDPResults(results []TestResult) {
 	fmt.Println("│                                      ENHANCED UDP TEST RESULTS                                                  │")
 	fmt.Println("└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘")
 
-	resultsBySize := make(map[TestSize]TestResult)
-	for _, result := range results {
-		resultsBySize[result.Size] = result
-	}
+	DisplayUDPResults(results)
 
-	printBasicThroughputTable("UDP", resultsBySize)
-	printIntervalMetricsSummary("UDP", resultsBySize)
+	up, down, failed := splitDirections(results)
+	bidir := len(down) > 0 || len(failed) > 0
+	upSuffix, downSuffix := directionSuffixes(bidir)
+	printIntervalMetricsSummary("UDP", up, upSuffix)
+	if bidir {
+		printIntervalMetricsSummary("UDP", down, downSuffix)
+		printDownloadFailures(failed)
+	}
 }
 
 func printEnhancedQUICResults(results []TestResult) {
@@ -95,13 +115,27 @@ func printEnhancedQUICResults(results []TestResult) {
 	fmt.Println("│                                     ENHANCED QUIC TEST RESULTS                                                  │")
 	fmt.Println("└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘")
 
-	resultsBySize := make(map[TestSize]TestResult)
-	for _, result := range results {
-		resultsBySize[result.Size] = result
-	}
+	DisplayQUICResults(results)
 
-	printBasicThroughputTable("QUIC", resultsBySize)
-	printIntervalMetricsSummary("QUIC", resultsBySize)
+	up, down, failed := splitDirections(results)
+	bidir := len(down) > 0 || len(failed) > 0
+	upSuffix, downSuffix := directionSuffixes(bidir)
+	printIntervalMetricsSummary("QUIC", up, upSuffix)
+	if bidir {
+		printIntervalMetricsSummary("QUIC", down, downSuffix)
+		printDownloadFailures(failed)
+	}
+}
+
+// enhancedBoxTitle prints a title and optional direction suffix using the
+// caller's left and right padding. The suffix consumes right padding so
+// the title row keeps the same width with or without a direction label.
+func enhancedBoxTitle(left, right int, title, suffix string) {
+	pad := right - len([]rune(suffix))
+	if pad < 0 {
+		pad = 0
+	}
+	fmt.Println("│" + strings.Repeat(" ", left) + title + suffix + strings.Repeat(" ", pad) + "│")
 }
 
 func printEnhancedDNSResults(results []TestResult) {
@@ -151,6 +185,8 @@ func printEnhancedHTTPResults(results []TestResult) {
 	fmt.Println("│                                     ENHANCED HTTP TEST RESULTS                                                  │")
 	fmt.Println("└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘")
 
+	DisplayHTTPResults(results)
+
 	if len(results) > 0 {
 		result := results[0]
 
@@ -195,6 +231,9 @@ func printEnhancedQoSResults(results []TestResult) {
 		fmt.Println("│ Metric                   │                                    Value                                             │")
 		fmt.Println("├──────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────┤")
 
+		if burstErr, ok := result.QoSResults["burst_error"].(string); ok && burstErr != "" {
+			printSimpleTableRow("Burst Test Failed", burstErr)
+		}
 		if result.DSCPSent >= 0 {
 			printSimpleTableRow("DSCP Sent", fmt.Sprintf("%d", result.DSCPSent))
 		}
@@ -203,6 +242,23 @@ func printEnhancedQoSResults(results []TestResult) {
 		}
 
 		printSimpleTableRow("DSCP Status", func() string {
+			if burstErr, ok := result.QoSResults["burst_error"].(string); ok && burstErr != "" {
+				return "Burst failed"
+			}
+			if _, hasBurst := result.QoSResults["burst"].(map[string]interface{}); hasBurst &&
+				len(extractDSCPMatchStats(result.QoSResults)) == 0 {
+				if state, ok := extractServerReport(result.QoSResults); ok && state == ServerReportUnavailable {
+					return "server report not received"
+				}
+				return "server match report missing"
+			}
+			if allMatched, ok := extractAllMatched(result.QoSResults); ok {
+				if allMatched {
+					matched, sent := computeDSCPMatchTotals(result.QoSResults)
+					return fmt.Sprintf("All matched (%d/%d)", matched, sent)
+				}
+				return "Not all matched"
+			}
 			if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
 				if result.DSCPRemarked {
 					return fmt.Sprintf("Remarked (%d → %d)", result.DSCPSent, result.DSCPReceived)
@@ -217,60 +273,240 @@ func printEnhancedQoSResults(results []TestResult) {
 		fmt.Println("└──────────────────────────┴──────────────────────────────────────────────────────────────────────────────────────┘")
 
 		if len(result.QoSResults) > 0 {
-			fmt.Println("\n┌─────────────────────────────────────────────────────────────────────────────────────────┐")
-			fmt.Println("│                                 PER-DSCP CLASS RESULTS                                     │")
-			fmt.Println("├─────────┬─────────┬─────────────┬─────────────┬─────────────┬─────────────┬─────────────┤")
-			fmt.Println("│  DSCP   │ Recvd   │ Throughput  │ Packet Loss │   Latency   │   Jitter    │   Status    │")
-			fmt.Println("│         │         │    (Mbps)   │     (%)     │    (ms)     │    (ms)     │             │")
-			fmt.Println("├─────────┼─────────┼─────────────┼─────────────┼─────────────┼─────────────┼─────────────┤")
-
-			for key, value := range result.QoSResults {
-				if dscpData, ok := value.(map[string]interface{}); ok {
-					dscp := strings.TrimPrefix(key, "dscp_")
-
-					dscpReceived := "N/A"
-					if val, ok := dscpData["dscp_received"].(int); ok {
-						dscpReceived = fmt.Sprintf("%d", val)
-					}
-
-					throughput := "N/A"
-					if val, ok := dscpData["throughput"].(float64); ok {
-						throughput = fmt.Sprintf("%.2f", val)
-					}
-
-					packetLoss := "N/A"
-					if val, ok := dscpData["packet_loss"].(float64); ok {
-						packetLoss = fmt.Sprintf("%.2f", val)
-					}
-
-					latency := "N/A"
-					if val, ok := dscpData["latency"].(float64); ok {
-						latency = fmt.Sprintf("%.2f", val)
-					}
-
-					jitter := "N/A"
-					if val, ok := dscpData["jitter"].(float64); ok {
-						jitter = fmt.Sprintf("%.2f", val)
-					}
-
-					status := "OK"
-					if remarked, ok := dscpData["dscp_remarked"].(bool); ok && remarked {
-						status = "Remarked"
-					}
-
-					fmt.Printf("│ %-7s │ %-7s │ %-11s │ %-11s │ %-11s │ %-11s │ %-11s │\n",
-						dscp, dscpReceived, throughput, packetLoss, latency, jitter, status)
-				}
-			}
-
-			fmt.Println("└─────────┴─────────┴─────────────┴─────────────┴─────────────┴─────────────┴─────────────┘")
+			printPerDSCPClassTable(result)
 		}
 	}
 }
 
-func printBasicThroughputTable(testType string, resultsBySize map[TestSize]TestResult) {
+// printPerDSCPClassTable renders per-DSCP traffic and match results.
+// A dscp_match payload adds MATCH cells and an overall match summary.
+// Stats-only burst rows show "-" for traffic columns. Without match data,
+// the table contains traffic columns only.
+func printPerDSCPClassTable(result TestResult) {
+	matchStats := extractDSCPMatchStats(result.QoSResults)
+	hasMatch := matchStats != nil
+
+	fmt.Println("\n┌─────────────────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│                                 PER-DSCP CLASS RESULTS                                     │")
+	printPerDSCPHeader(hasMatch)
+
+	switch {
+	case hasMatch:
+		for key, value := range result.QoSResults {
+			if dscpData, ok := value.(map[string]interface{}); ok {
+				if hasMatch && key == "burst" {
+					continue // aggregate container, not a per-DSCP class
+				}
+				printPerDSCPRow(key, dscpData, matchStats, hasMatch)
+			}
+		}
+
+	default:
+
+		keys := make([]string, 0, len(result.QoSResults))
+		for key := range result.QoSResults {
+			if strings.HasPrefix(key, "dscp_") {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if dscpData, ok := result.QoSResults[key].(map[string]interface{}); ok {
+				printPerDSCPRow(key, dscpData, nil, false)
+			}
+		}
+	}
+
+	printPerDSCPFooter(hasMatch, result.QoSResults)
+}
+
+// printPerDSCPHeader prints the column headers between the PER-DSCP box top
+// and the first row; hasMatch selects the variant with the MATCH column.
+func printPerDSCPHeader(hasMatch bool) {
+	if hasMatch {
+		fmt.Println("├─────────┬─────────┬─────────────┬─────────────┬─────────────┬─────────────┬─────────────┬─────────────┤")
+		fmt.Println("│  DSCP   │ Recvd   │ Throughput  │ Packet Loss │   Latency   │   Jitter    │   Status    │    Match    │")
+		fmt.Println("│         │         │    (Mbps)   │     (%)     │    (ms)     │    (ms)     │             │             │")
+		fmt.Println("├─────────┼─────────┼─────────────┼─────────────┼─────────────┼─────────────┼─────────────┼─────────────┤")
+		return
+	}
+	fmt.Println("├─────────┬─────────┬─────────────┬─────────────┬─────────────┬─────────────┬─────────────┤")
+	fmt.Println("│  DSCP   │ Recvd   │ Throughput  │ Packet Loss │   Latency   │   Jitter    │   Status    │")
+	fmt.Println("│         │         │    (Mbps)   │     (%)     │    (ms)     │    (ms)     │             │")
+	fmt.Println("├─────────┼─────────┼─────────────┼─────────────┼─────────────┼─────────────┼─────────────┤")
+}
+
+// printPerDSCPRow renders traffic fields and an optional MATCH cell.
+// A nil dscpData map uses "-" for traffic; missing fields in a non-nil map
+// use "N/A".
+func printPerDSCPRow(key string, dscpData map[string]interface{}, matchStats map[int]DSCPMatchStat, hasMatch bool) {
+	dscp := strings.TrimPrefix(key, "dscp_")
+
+	dscpReceived := "N/A"
+	if val, ok := dscpData["dscp_received"].(int); ok {
+		dscpReceived = fmt.Sprintf("%d", val)
+	}
+
+	throughput := "N/A"
+	if val, ok := dscpData["throughput"].(float64); ok {
+		throughput = fmt.Sprintf("%.2f", val)
+	}
+
+	packetLoss := "N/A"
+	if val, ok := dscpData["packet_loss"].(float64); ok {
+		packetLoss = fmt.Sprintf("%.2f", val)
+	}
+
+	latency := "N/A"
+	if val, ok := dscpData["latency"].(float64); ok {
+		latency = fmt.Sprintf("%.2f", val)
+	}
+
+	jitter := "N/A"
+	if val, ok := dscpData["jitter"].(float64); ok {
+		jitter = fmt.Sprintf("%.2f", val)
+	}
+
+	status := "OK"
+	if remarked, ok := dscpData["dscp_remarked"].(bool); ok && remarked {
+		status = "Remarked"
+	}
+
+	if hasMatch {
+		matchCell := "-"
+		if dscpVal, err := strconv.Atoi(dscp); err == nil {
+			if stat, found := matchStats[dscpVal]; found {
+				matchCell = formatDSCPMatchCell(stat, stat.Sent)
+			}
+		}
+		fmt.Printf("│ %-7s │ %-7s │ %-11s │ %-11s │ %-11s │ %-11s │ %-11s │ %-11s │\n",
+			dscp, dscpReceived, throughput, packetLoss, latency, jitter, status, matchCell)
+		return
+	}
+
+	fmt.Printf("│ %-7s │ %-7s │ %-11s │ %-11s │ %-11s │ %-11s │ %-11s │\n",
+		dscp, dscpReceived, throughput, packetLoss, latency, jitter, status)
+}
+
+// printPerDSCPFooter closes the PER-DSCP table and, when the burst payload
+// carries an all_matched flag, prints the overall match summary line.
+func printPerDSCPFooter(hasMatch bool, qosResults map[string]interface{}) {
+	if hasMatch {
+		fmt.Println("└─────────┴─────────┴─────────────┴─────────────┴─────────────┴─────────────┴─────────────┴─────────────┘")
+		if allMatched, ok := extractAllMatched(qosResults); ok {
+			switch {
+			case allMatched:
+				fmt.Println("All DSCP values matched: yes")
+
+			default:
+				fmt.Println("All DSCP values matched: no (see MATCH column)")
+			}
+		}
+		return
+	}
+	fmt.Println("└─────────┴─────────┴─────────────┴─────────────┴─────────────┴─────────────┴─────────────┘")
+}
+
+// formatDSCPMatchCell renders the MATCH cell for one per-DSCP row. sent is
+// the effective sent count (normally stat.Sent) and gates the empty cell:
+//
+//	sent == 0                                    → "-"
+//	Matched == sent, no remark, no unknown       → "matched/sent" (clean match)
+//	Remarked > 0                                 → "remarked"
+//	Unknown > 0                                  → "unknown"
+//	otherwise (silent partial loss)              → "matched/sent"
+func formatDSCPMatchCell(stat DSCPMatchStat, sent int) string {
+	if sent == 0 {
+		return "-"
+	}
+	if stat.Remarked > 0 {
+		return "remarked"
+	}
+	if stat.Unknown > 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d/%d", stat.Matched, sent)
+}
+
+// QoS burst server-report states live at
+// QoSResults["burst"]["server_report"]. ServerReportMissingMatch means the
+// server answered without per-DSCP data; ServerReportUnavailable means no
+// control reply arrived.
+const (
+	// ServerReportOK means the report arrived carrying per-DSCP match data.
+	ServerReportOK = "ok"
+	// ServerReportMissingMatch means a result arrived but carried no
+	// per-DSCP match data.
+	ServerReportMissingMatch = "missing_match"
+	// ServerReportUnavailable means no control reply was received, so the
+	// match dimension was never observed. This is a transport failure and
+	// must never be reported as a server version problem.
+	ServerReportUnavailable = "unavailable"
+)
+
+// extractServerReport reads QoSResults["burst"]["server_report"].
+// Absent, empty or non-string values return present=false; callers treat
+// these as ServerReportMissingMatch.
+func extractServerReport(qosResults map[string]interface{}) (string, bool) {
+	burst, ok := qosResults["burst"].(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	state, ok := burst["server_report"].(string)
+	if !ok || state == "" {
+		return "", false
+	}
+	return state, true
+}
+
+// extractDSCPMatchStats reads the per-DSCP wire-match payload the client
+// serves at QoSResults["burst"]["dscp_match"] and indexes it by DSCP value
+// for row lookup. It returns nil when the burst container or the dscp_match
+// slice is absent, wrong-typed, or empty, so the display can skip the MATCH
+// column instead of panicking.
+func extractDSCPMatchStats(qosResults map[string]interface{}) map[int]DSCPMatchStat {
+	burst, ok := qosResults["burst"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	stats, ok := burst["dscp_match"].([]DSCPMatchStat)
+	if !ok || len(stats) == 0 {
+		return nil
+	}
+	indexed := make(map[int]DSCPMatchStat, len(stats))
+	for _, stat := range stats {
+		indexed[stat.DSCP] = stat
+	}
+	return indexed
+}
+
+// extractAllMatched reads QoSResults["burst"]["all_matched"] defensively and
+// reports whether the flag was present at all.
+func extractAllMatched(qosResults map[string]interface{}) (bool, bool) {
+	burst, ok := qosResults["burst"].(map[string]interface{})
+	if !ok {
+		return false, false
+	}
+	allMatched, ok := burst["all_matched"].(bool)
+	return allMatched, ok
+}
+
+// computeDSCPMatchTotals sums the matched and sent packet counts across all
+// per-DSCP wire statistics in QoSResults["burst"]["dscp_match"].
+func computeDSCPMatchTotals(qosResults map[string]interface{}) (int, int) {
+	stats := extractDSCPMatchStats(qosResults)
+	var matched, sent int
+	for _, st := range stats {
+		matched += st.Matched
+		sent += st.Sent
+	}
+	return matched, sent
+}
+
+// Helper functions
+func printBasicThroughputTable(testType string, resultsBySize map[TestSize]TestResult, suffix string) {
 	fmt.Printf("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐\n")
-	fmt.Printf("│                                        %s THROUGHPUT ANALYSIS                                                   │\n", strings.ToUpper(testType))
+	enhancedBoxTitle(40, 51, strings.ToUpper(testType)+" THROUGHPUT ANALYSIS", suffix)
 	fmt.Printf("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤\n")
 	fmt.Printf("│ Metric                   │   Small          │  Medium          │  Large           │        Notes             │\n")
 	fmt.Printf("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┼──────────────────────────┤\n")
@@ -388,7 +624,7 @@ func printTimingRow(metric string, resultsBySize map[TestSize]TestResult, getter
 	fmt.Printf("│ %-24s │ %-16s │ %-16s │ %-16s │ %-24s │\n", metric, values[0], values[1], values[2], notes)
 }
 
-func printIntervalMetricsSummary(testType string, resultsBySize map[TestSize]TestResult) {
+func printIntervalMetricsSummary(testType string, resultsBySize map[TestSize]TestResult, suffix string) {
 	hasIntervalData := false
 	for _, result := range resultsBySize {
 		if len(result.IntervalMetrics) > 0 {
@@ -402,7 +638,7 @@ func printIntervalMetricsSummary(testType string, resultsBySize map[TestSize]Tes
 	}
 
 	fmt.Printf("\n┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐\n")
-	fmt.Printf("│                                    %s INTERVAL METRICS SUMMARY                                                  │\n", strings.ToUpper(testType))
+	enhancedBoxTitle(36, 50, strings.ToUpper(testType)+" INTERVAL METRICS SUMMARY", suffix)
 	fmt.Printf("├──────────────────────────┬──────────────────┬──────────────────┬──────────────────┬──────────────────────────┤\n")
 	fmt.Printf("│ Metric                   │   Small          │  Medium          │  Large           │        Notes             │\n")
 	fmt.Printf("├──────────────────────────┼──────────────────┼──────────────────┼──────────────────┼──────────────────────────┤\n")
@@ -437,6 +673,8 @@ func printTableRowWithNotes(metric, small, medium, large, notes string) {
 	fmt.Printf("│ %-24s │ %-16s │ %-16s │ %-16s │ %-24s │\n", metric, small, medium, large, notes)
 }
 
+// printEnhancedBanner prints a centred, boxed section title using the same
+// box width as the other enhanced sections.
 func printEnhancedBanner(title string) {
 	const inner = 114
 	pad := inner - len([]rune(title))

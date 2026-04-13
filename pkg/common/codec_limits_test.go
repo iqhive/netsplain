@@ -54,3 +54,11 @@ func TestSuitabilityHandlesUnknowns(t *testing.T) {
 		}
 	}
 }
+
+// MSS clamp results must survive grouping so the CLI can display them.
+func TestGroupResultsByTypeKeepsMSSClamp(t *testing.T) {
+	g := GroupResultsByType([]TestResult{{Type: MSSClampTest, MSSClampDetected: true, MSSClampHop: 3}})
+	if len(g.MSSClampResults) != 1 {
+		t.Fatalf("MSS clamp result dropped: %+v", g)
+	}
+}
