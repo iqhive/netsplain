@@ -3,6 +3,7 @@
 package client
 
 import (
+	"crypto/tls"
 	"net"
 	"syscall"
 	"unsafe"
@@ -53,8 +54,15 @@ func setupTCPFastOpenDialer(dialer *net.Dialer) *net.Dialer {
 }
 
 func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
+	var tcpConn *net.TCPConn
+	switch c := conn.(type) {
+	case *net.TCPConn:
+		tcpConn = c
+	case *tls.Conn:
+		// Measure the underlying TCP connection of TLS sessions too.
+		tcpConn, _ = c.NetConn().(*net.TCPConn)
+	}
+	if tcpConn == nil {
 		return nil
 	}
 

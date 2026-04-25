@@ -13,6 +13,10 @@ var (
 )
 
 func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
+	if err := procGetPerTcpConnectionEStats.Find(); err != nil {
+		return nil
+	}
+
 	tcpConn, ok := conn.(*net.TCPConn)
 	if !ok {
 		return nil
@@ -25,9 +29,8 @@ func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
 
 	var stats *TCPRetransmitStats
 	err = rawConn.Control(func(fd uintptr) {
-		stats = &TCPRetransmitStats{
-			Method: "windows_api_unavailable",
-		}
+		_ = fd
+		stats = nil
 	})
 
 	if err != nil {

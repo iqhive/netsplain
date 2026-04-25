@@ -1,0 +1,86 @@
+package client
+
+import (
+	"github.com/iqhive/netsplain/pkg/common"
+)
+
+func aggregateTCPUploads(streams []common.TestResult, intervals []common.IntervalMetric, size common.TestSize, parallel int, requestSize int64) common.TestResult {
+	var total common.TestResult
+	var latencies []float64
+	var ttfbs []float64
+
+	for i := range streams {
+		r := &streams[i]
+		if total.StartTime.IsZero() || r.StartTime.Before(total.StartTime) {
+			total.StartTime = r.StartTime
+		}
+		if total.EndTime.IsZero() || r.EndTime.After(total.EndTime) {
+			total.EndTime = r.EndTime
+		}
+		total.BytesSent += r.BytesSent
+		total.BytesReceived += r.BytesReceived
+
+		if r.MeanLatency > 0 {
+			latencies = append(latencies, r.MeanLatency)
+		}
+		if r.TimeToFirstByte > 0 {
+			ttfbs = append(ttfbs, r.TimeToFirstByte)
+		}
+		if total.TCPSendBufferKB == 0 && r.TCPSendBufferKB > 0 {
+			total.TCPSendBufferKB = r.TCPSendBufferKB
+			total.TCPSendBufferIsOSDefault = r.TCPSendBufferIsOSDefault
+		}
+		total.TCPRetransmissions += r.TCPRetransmissions
+		total.TCPTotalRetransmissions += r.TCPTotalRetransmissions
+		total.TCPFastRetransmissions += r.TCPFastRetransmissions
+		total.TCPTimeoutRetransmissions += r.TCPTimeoutRetransmissions
+		total.TCPRTOTimeouts += r.TCPRTOTimeouts
+		total.TCPRTORecoveries += r.TCPRTORecoveries
+		total.TCPRTORecoveryTime += r.TCPRTORecoveryTime
+		if r.TCPRetransmitMethod != "" && total.TCPRetransmitMethod == "" {
+			total.TCPRetransmitMethod = r.TCPRetransmitMethod
+		}
+		if total.RequestSize == 0 && r.RequestSize > 0 {
+			total.RequestSize = r.RequestSize
+		}
+		if total.Aborted == "" && r.Aborted != "" {
+			total.Aborted = r.Aborted
+		}
+	}
+
+	total.Type = common.TCPTest
+	total.Size = size
+	total.Parallel = parallel
+	total.Direction = common.DirectionUpload
+	if requestSize > 0 {
+		total.RequestSize = requestSize
+	}
+
+	total.Duration = total.EndTime.Sub(total.StartTime).Seconds()
+	total.IntervalMetrics = intervals
+
+	aggregate := common.BytesToMbps(total.BytesSent, total.Duration)
+	total.MeanThroughput = aggregate
+
+	switch {
+	case len(intervals) > 0:
+		minThroughput, _, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervals)
+		total.MinThroughput = minThroughput
+		total.MaxThroughput = maxThroughput
+		total.MedianThroughput = medianIntervalThroughput(intervals)
+
+	default:
+		total.MinThroughput = aggregate
+		total.MedianThroughput = aggregate
+		total.MaxThroughput = aggregate
+	}
+
+	if len(latencies) > 0 {
+		total.MinLatency, total.MeanLatency, total.MedianLatency, total.MaxLatency = common.CalculateStatistics(latencies)
+	}
+	if len(ttfbs) > 0 {
+		_, total.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
+	}
+
+	return total
+}

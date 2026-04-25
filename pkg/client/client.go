@@ -319,67 +319,15 @@ func (c *Client) runTCPTestSingleAddress(testReq *common.TestRequest, progressCa
 		return nil, <-errors
 	}
 
-	var totalResult common.TestResult
-	var throughputs []float64
-	var latencies []float64
-	var ttfbs []float64
-
+	streams := make([]common.TestResult, 0, testReq.Parallel)
 	for result := range results {
-		if totalResult.StartTime.IsZero() || result.StartTime.Before(totalResult.StartTime) {
-			totalResult.StartTime = result.StartTime
-		}
-		if totalResult.EndTime.IsZero() || result.EndTime.After(totalResult.EndTime) {
-			totalResult.EndTime = result.EndTime
-		}
-		totalResult.BytesSent += result.BytesSent
-		totalResult.BytesReceived += result.BytesReceived
-
-		throughputs = append(throughputs, result.MeanThroughput)
-		if result.MeanLatency > 0 {
-			latencies = append(latencies, result.MeanLatency)
-		}
-		if result.TimeToFirstByte > 0 {
-			ttfbs = append(ttfbs, result.TimeToFirstByte)
-		}
+		streams = append(streams, *result)
 	}
-
-	totalResult.Type = common.TCPTest
-	totalResult.Size = testReq.Size
-	totalResult.Parallel = testReq.Parallel
-	totalResult.Duration = totalResult.EndTime.Sub(totalResult.StartTime).Seconds()
-
 	intervalMutex.Lock()
-	totalResult.IntervalMetrics = intervalMetrics
+	intervals := append([]common.IntervalMetric(nil), intervalMetrics...)
 	intervalMutex.Unlock()
-
-	switch {
-	case len(intervalMetrics) > 0:
-		minThroughput, _, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
-		totalResult.MinThroughput = minThroughput
-		totalResult.MaxThroughput = maxThroughput
-		totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
-
-	case len(throughputs) > 0:
-		totalResult.MinThroughput, totalResult.MeanThroughput, totalResult.MedianThroughput, totalResult.MaxThroughput = common.CalculateStatistics(throughputs)
-	}
-
-	if len(latencies) > 0 {
-		totalResult.MinLatency, totalResult.MeanLatency, totalResult.MedianLatency, totalResult.MaxLatency = common.CalculateStatistics(latencies)
-	}
-
-	if len(ttfbs) > 0 {
-		_, totalResult.TimeToFirstByte, _, _ = common.CalculateStatistics(ttfbs)
-	}
-
-	if totalResult.Duration > 0 {
-		totalResult.MeanThroughput = common.BytesToMbps(totalResult.BytesSent, totalResult.Duration)
-		if len(totalResult.IntervalMetrics) == 0 {
-			totalResult.MinThroughput = totalResult.MeanThroughput
-			totalResult.MedianThroughput = totalResult.MeanThroughput
-			totalResult.MaxThroughput = totalResult.MeanThroughput
-		}
-	}
-	return &totalResult, nil
+	total := aggregateTCPUploads(streams, intervals, testReq.Size, testReq.Parallel, int64(dataSize))
+	return &total, nil
 }
 
 func (c *Client) runTCPFastOpenTestSingleAddress(testReq *common.TestRequest) (*common.TestResult, error) {
@@ -810,69 +758,24 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 		}
 	}
 
-	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second-200*time.Millisecond)
-	defer dataCancel()
-
-	bytesSent := int64(0)
-	dataSendingComplete := false
-	firstByteTime := time.Time{}
-
-	for {
-		select {
-		case <-ctx.Done():
-			if c.verbose {
-				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
-			}
-
-			var result common.TestResult
-			if err := json.NewDecoder(conn).Decode(&result); err != nil {
-				return nil, fmt.Errorf("failed to receive test result: %w", err)
-			}
-
-			result.BytesSent = bytesSent
-			throughput := common.BytesToMbps(bytesSent, result.Duration)
-			result.MinThroughput = throughput
-			result.MeanThroughput = throughput
-			result.MedianThroughput = throughput
-			result.MaxThroughput = throughput
-			result.FastOpenSuccessful = fastOpenSuccessful
-			result.FastOpenDataSent = bytesSent
-			result.TCPConnectTime = connectTime.Seconds()
-			result.MTUHint = testReq.MTUHint
-
-			if !firstByteTime.IsZero() {
-				result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000 // Convert to milliseconds
-			}
-
-			return &result, nil
-
-		case <-dataCtx.Done():
-			if !dataSendingComplete {
-				dataSendingComplete = true
-				if c.verbose {
-					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
-				}
-			}
-			time.Sleep(10 * time.Millisecond)
-
-		default:
-			switch {
-			case !dataSendingComplete:
-				n, err := conn.Write(sendChunk)
-				if err != nil {
-					return nil, fmt.Errorf("failed to send data: %w", err)
-				}
-				bytesSent += int64(n)
-
-				if firstByteTime.IsZero() && bytesSent > 0 {
-					firstByteTime = time.Now()
-				}
-
-			default:
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
+	out, err := uploadTCPStream(ctx, conn, sendChunk, mss, testReq.Duration, &tcpRunStats{}, nil)
+	if err != nil {
+		return nil, err
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(tcpUploadWriteTimeout))
+	var result common.TestResult
+	if err := json.NewDecoder(conn).Decode(&result); err != nil {
+		return nil, fmt.Errorf("read upload result: %w", err)
+	}
+	applyClientWindow(&result, out, int64(len(data)))
+	result.FastOpenSuccessful = fastOpenSuccessful
+	result.FastOpenDataSent = out.bytesSent
+	result.TCPConnectTime = connectTime.Seconds()
+	result.MTUHint = testReq.MTUHint
+	if !out.firstWrite.IsZero() {
+		result.TimeToFirstByte = out.firstWrite.Sub(startTime).Seconds() * 1000
+	}
+	return &result, nil
 }
 
 func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestRequest, data []byte) (*common.TestResult, error) {
@@ -1042,69 +945,24 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		}
 	}
 
-	dataCtx, dataCancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second-200*time.Millisecond)
-	defer dataCancel()
-
-	bytesSent := int64(0)
-	dataSendingComplete := false
-	firstByteTime := time.Time{}
-
-	for {
-		select {
-		case <-ctx.Done():
-			if c.verbose {
-				log.Printf("Connection %d: Test completed, sent %d bytes", connID, bytesSent)
-			}
-
-			var result common.TestResult
-			if err := json.NewDecoder(conn).Decode(&result); err != nil {
-				return nil, fmt.Errorf("failed to receive test result: %w", err)
-			}
-
-			result.BytesSent = bytesSent
-			throughput := common.BytesToMbps(bytesSent, result.Duration)
-			result.MinThroughput = throughput
-			result.MeanThroughput = throughput
-			result.MedianThroughput = throughput
-			result.MaxThroughput = throughput
-			result.FastOpenSuccessful = fastOpenSuccessful
-			result.FastOpenDataSent = bytesSent
-			result.TCPConnectTime = connectTime.Seconds()
-			result.MTUHint = testReq.MTUHint
-
-			if !firstByteTime.IsZero() {
-				result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000 // Convert to milliseconds
-			}
-
-			return &result, nil
-
-		case <-dataCtx.Done():
-			if !dataSendingComplete {
-				dataSendingComplete = true
-				if c.verbose {
-					log.Printf("Connection %d: Stopped sending data, waiting for result", connID)
-				}
-			}
-			time.Sleep(10 * time.Millisecond)
-
-		default:
-			switch {
-			case !dataSendingComplete:
-				n, err := conn.Write(sendChunk)
-				if err != nil {
-					return nil, fmt.Errorf("failed to send data: %w", err)
-				}
-				bytesSent += int64(n)
-
-				if firstByteTime.IsZero() && bytesSent > 0 {
-					firstByteTime = time.Now()
-				}
-
-			default:
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
+	out, err := uploadTCPStream(ctx, conn, sendChunk, mss, testReq.Duration, &tcpRunStats{}, nil)
+	if err != nil {
+		return nil, err
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(tcpUploadWriteTimeout))
+	var result common.TestResult
+	if err := json.NewDecoder(conn).Decode(&result); err != nil {
+		return nil, fmt.Errorf("read upload result: %w", err)
+	}
+	applyClientWindow(&result, out, int64(len(data)))
+	result.FastOpenSuccessful = fastOpenSuccessful
+	result.FastOpenDataSent = out.bytesSent
+	result.TCPConnectTime = connectTime.Seconds()
+	result.MTUHint = testReq.MTUHint
+	if !out.firstWrite.IsZero() {
+		result.TimeToFirstByte = out.firstWrite.Sub(startTime).Seconds() * 1000
+	}
+	return &result, nil
 }
 
 func (c *Client) runSingleTCPTestWithIntervals(ctx context.Context, connID int, testReq *common.TestRequest, data []byte, intervalMutex *sync.Mutex, totalBytesSent *int64, totalPacketsSent *int64, progressCallback common.ProgressCallback, plateauCallback common.PlateauCallback) (*common.TestResult, error) {
@@ -3569,6 +3427,20 @@ func (c *Client) RunSingleTestWithRequest(testReq *common.TestRequest) (*common.
 	default:
 		return nil, fmt.Errorf("unsupported test type: %s", testReq.TestType)
 	}
+}
+
+func medianIntervalThroughput(intervals []common.IntervalMetric) float64 {
+	values := make([]float64, 0, len(intervals))
+	for _, iv := range intervals {
+		if iv.Throughput > 0 {
+			values = append(values, iv.Throughput)
+		}
+	}
+	if len(values) == 0 {
+		return 0
+	}
+	_, _, median, _ := common.CalculateStatistics(values)
+	return median
 }
 
 func stampUDPDataPacket(packet []byte, seq uint32) {
