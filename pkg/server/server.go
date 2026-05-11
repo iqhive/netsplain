@@ -852,6 +852,14 @@ func (s *Server) handleUDPPackets() {
 }
 
 func (s *Server) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
+	return s.startCapture(outputFile, enabledTests, nil)
+}
+
+func (s *Server) StartPCAPRing(rot pcap.RotationConfig, enabledTests []common.TestType) error {
+	return s.startCapture(rot.Prefix+"*.pcap", enabledTests, &rot)
+}
+
+func (s *Server) startCapture(outputFile string, enabledTests []common.TestType, rotation *pcap.RotationConfig) error {
 	if s.pcapCapture != nil {
 		return fmt.Errorf("PCAP capture already active")
 	}
@@ -864,6 +872,7 @@ func (s *Server) StartPCAPCapture(outputFile string, enabledTests []common.TestT
 
 	config := pcap.CaptureConfig{
 		OutputFile:     outputFile,
+		Rotation:       rotation,
 		Filter:         filter,
 		RingBufferSize: 10000,
 		MaxFileSize:    100 * 1024 * 1024,

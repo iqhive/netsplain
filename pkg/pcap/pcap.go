@@ -16,27 +16,44 @@ type CaptureConfig struct {
 	Filter         string
 	RingBufferSize int
 	MaxFileSize    int64
-
+	// Peer is the host or IP the captured traffic flows to. When set, the
+	// live capture opens the interface the kernel routes that peer through
+	// (loopback for a local peer) instead of the first interface it finds.
 	Peer string
+	// Rotation, when set, writes a ring of segment files in Rotation.Dir
+	// instead of OutputFile, and MaxFileSize does not apply (see rotate.go).
+	Rotation *RotationConfig
 }
 
 type PacketCapture struct {
 	config CaptureConfig
+	// writer encodes records into batch, which writes them to file (the
+	// output file, or the open segment of a rotating capture; nil between
+	// segments).
 	writer *pcapgo.Writer
-
-	batch      recordBatch
-	file       *os.File
+	// batch groups complete capture records into a single file write.
+	batch recordBatch
+	file  *os.File
+	// ring is the rotating output when config.Rotation is set.
+	ring       *segmentRing
+	maintained bool
 	ringBuffer []CapturedPacket
 	bufferIdx  int
 	mutex      sync.RWMutex
 	startTime  time.Time
 	active     bool
-
+	// linkType is written into the file header; the live capture sets it
+	// from the device it opened (a raw-IP tunnel or PPP device is not
+	// Ethernet, and a wrong header makes the file undissectable).
 	linkType layers.LinkType
-
+	// writtenBytes tracks the size of the output file so the configured
+	// MaxFileSize cap is actually enforced; without it a long capture grows
+	// without bound and can exhaust the disk. A rotating capture counts
+	// every segment it wrote, evicted ones included.
 	writtenBytes int64
 	fileFull     bool
-
+	// capturedPackets counts packets written to the output file independently
+	// of ring slots, which are cleared during Stop.
 	capturedPackets int64
 }
 
@@ -55,7 +72,8 @@ const pcapWriteBufferSize = 1 << 20
 type CapturedPacket struct {
 	Timestamp time.Time
 	Data      []byte
-	Length    int
+	// Length is len(Data); 0 marks an empty ring slot.
+	Length int
 }
 
 // NewPacketCapture allocates the capture buffer. A zero buffer size or file size selects the corresponding default.
@@ -94,20 +112,38 @@ func (pc *PacketCapture) Start() error {
 		return fmt.Errorf("packet capture already active")
 	}
 
-	file, err := os.OpenFile(pc.config.OutputFile, os.O_CREATE|os.O_TRUNC|os.O_APPEND|os.O_WRONLY, 0o666)
-	if err != nil {
-		return fmt.Errorf("failed to create output file: %w", err)
+	pc.batch.reset()
+	switch {
+	case pc.config.Rotation != nil:
+
+		ring, err := openSegmentRing(*pc.config.Rotation)
+		if err != nil {
+			return err
+		}
+		pc.ring = ring
+		pc.writtenBytes = 0
+
+	default:
+
+		file, err := os.OpenFile(pc.config.OutputFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o666)
+		if err != nil {
+			return fmt.Errorf("failed to create output file: %w", err)
+		}
+		if err := pc.beginFile(file); err != nil {
+			file.Close()
+			return err
+		}
+		pc.writtenBytes = pcapFileHeaderSize
 	}
 
-	if err := pc.beginFile(file); err != nil {
-		file.Close()
-		return err
-	}
 	pc.active = true
 	pc.startTime = time.Now()
-	pc.writtenBytes = pcapFileHeaderSize
 	pc.fileFull = false
 	pc.capturedPackets = 0
+	if pc.ring != nil {
+		pc.ring.startMaintenance(pc.syncRing)
+		pc.maintained = true
+	}
 
 	return nil
 }
@@ -144,16 +180,37 @@ func (pc *PacketCapture) endFile() error {
 
 // Stop stops recording and closes the capture output.
 func (pc *PacketCapture) Stop() error {
-	pc.mutex.Lock()
-	defer pc.mutex.Unlock()
+	pc.mutex.RLock()
+	ring, active, maintained := pc.ring, pc.active, pc.maintained
+	pc.mutex.RUnlock()
+	if ring != nil && active {
+		ring.stopMaintenance(maintained)
+	}
 
+	pc.mutex.Lock()
 	if !pc.active {
+		pc.mutex.Unlock()
 		return nil
 	}
 
 	flushErr := pc.flushRingBuffer()
-	closeErr := pc.endFile()
+	var closeErr error
+	switch {
+	case pc.ring != nil:
+		closeErr = pc.closeSegment()
+
+	default:
+		closeErr = pc.endFile()
+	}
+	pc.file = nil
+	pc.writer = nil
 	pc.active = false
+	pc.maintained = false
+	pc.mutex.Unlock()
+
+	if ring != nil {
+		ring.maintain(true)
+	}
 
 	if flushErr != nil {
 		return fmt.Errorf("failed to flush ring buffer: %w", flushErr)
@@ -164,11 +221,77 @@ func (pc *PacketCapture) Stop() error {
 	return nil
 }
 
+// closeSegment closes the open segment of a rotating capture (mutex held).
+func (pc *PacketCapture) closeSegment() error {
+	if pc.ring == nil || pc.ring.cur.seg == nil {
+		return nil
+	}
+	err := pc.endFile()
+	pc.ring.publish(true)
+	return err
+}
+
+// openSegment creates the next segment of a rotating capture for a packet
+// stamped ts (mutex held). O_EXCL refuses a name that exists, a planted
+// symlink included.
+func (pc *PacketCapture) openSegment(ts time.Time) error {
+	r := pc.ring
+	r.seq++
+	path := r.segmentPath(r.seq)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create capture segment: %w", err)
+	}
+	if err := pc.beginFile(file); err != nil {
+		file.Close()
+		os.Remove(path)
+		return err
+	}
+	r.opened(&segment{path: path, seq: r.seq, first: ts, last: ts, bytes: pcapFileHeaderSize, open: true}, ts)
+	pc.writtenBytes += pcapFileHeaderSize
+	return nil
+}
+
+// syncRing is the rotating capture's periodic flush, run by the
+// maintenance goroutine: it writes the buffered packets (so a quiet capture
+// is on disk and in the index within syncInterval) and closes a segment
+// whose first packet is RotateInterval old.
+func (pc *PacketCapture) syncRing(now time.Time) {
+	pc.mutex.Lock()
+	defer pc.mutex.Unlock()
+	if !pc.active || pc.ring == nil {
+		return
+	}
+	_ = pc.flushRingBuffer()
+	if pc.file != nil {
+		_ = pc.batch.commit(pc.file)
+	}
+	if c := pc.ring.cur; c.seg != nil && c.packets > 0 && now.Sub(c.first) >= pc.ring.cfg.RotateInterval {
+		_ = pc.closeSegment()
+	}
+}
+
+// RingSummary describes a rotating capture's segments and index, also
+// after Stop; it is nil for a single-file capture.
+func (pc *PacketCapture) RingSummary() *RingSummary {
+	pc.mutex.RLock()
+	ring := pc.ring
+	pc.mutex.RUnlock()
+	if ring == nil {
+		return nil
+	}
+	return ring.summary()
+}
+
+// CapturePacket records a copy of data. Callers that hand over a slice they
+// will not touch again can use capturePacketOwned and skip the copy.
 func (pc *PacketCapture) CapturePacket(data []byte, timestamp time.Time) error {
 	owned := make([]byte, len(data))
 	copy(owned, data)
 	return pc.capturePacketOwned(owned, timestamp)
 }
+
+// capturePacketOwned records data, which becomes owned by the ring buffer.
 
 func (pc *PacketCapture) capturePacketOwned(data []byte, timestamp time.Time) error {
 	pc.mutex.Lock()
@@ -209,7 +332,12 @@ func (pc *PacketCapture) alignTimestamp(timestamp time.Time) time.Time {
 }
 
 func (pc *PacketCapture) flushRingBuffer() error {
-	if pc.writer == nil {
+	switch {
+	case pc.ring != nil:
+
+		defer pc.ring.publish(false)
+
+	case pc.writer == nil:
 		return fmt.Errorf("pcap writer not initialized")
 	}
 
@@ -222,7 +350,22 @@ func (pc *PacketCapture) flushRingBuffer() error {
 		}
 
 		recordSize := pcapRecordHeaderSize + int64(len(packet.Data))
-		if pc.writtenBytes+recordSize > pc.config.MaxFileSize {
+		switch {
+		case pc.ring != nil:
+
+			if pc.ring.needsRoll(packet.Timestamp, recordSize) {
+				if err := pc.closeSegment(); err != nil {
+					return fmt.Errorf("failed to close capture segment: %w", err)
+				}
+			}
+			if pc.ring.cur.seg == nil {
+				if err := pc.openSegment(packet.Timestamp); err != nil {
+					return err
+				}
+			}
+
+		case pc.writtenBytes+recordSize > pc.config.MaxFileSize:
+
 			pc.fileFull = true
 			return nil
 		}
@@ -238,11 +381,15 @@ func (pc *PacketCapture) flushRingBuffer() error {
 		}
 		pc.writtenBytes += recordSize
 		pc.capturedPackets++
+		if pc.ring != nil {
+			pc.ring.noteWritten(packet.Timestamp, recordSize)
+		}
 
 		pc.ringBuffer[idx] = CapturedPacket{}
+
 		if pc.batch.size() >= pcapWriteBufferSize {
 			if err := pc.batch.commit(pc.file); err != nil {
-				return err
+				return fmt.Errorf("failed to write packet: %w", err)
 			}
 		}
 	}

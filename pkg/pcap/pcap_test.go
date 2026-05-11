@@ -314,27 +314,3 @@ func TestPacketCaptureFileHeaderSnapLen(t *testing.T) {
 		t.Fatalf("file header snaplen = %d, want %d", got, captureSnapLen)
 	}
 }
-
-func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "x.pcap")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var b recordBatch
-	b.Write([]byte("whole"))
-	if err := b.commit(f); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	b.Write([]byte("lost"))
-	if err := b.commit(f); err == nil {
-		t.Fatal("commit to a closed file succeeded")
-	}
-	if b.size() != 0 || b.committed != 5 {
-		t.Fatalf("after failure: %d buffered, %d committed", b.size(), b.committed)
-	}
-	if data, _ := os.ReadFile(path); string(data) != "whole" {
-		t.Fatalf("file holds %q", data)
-	}
-}

@@ -4,6 +4,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/iqhive/netsplain/pkg/pcap"
 	"log"
 	"net/netip"
 	"os"
@@ -27,6 +28,10 @@ func main() {
 	cfg, err := config.NewConfig()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
+	}
+
+	if cfg.AnalyzePCAP() != "" {
+		os.Exit(runAnalyzePCAP(cfg))
 	}
 
 	if cfg.CLIUI() {
@@ -95,20 +100,22 @@ func runServer(cfg *config.Config) {
 	}
 
 	{
-		pcapPath := cfg.PCAPExport()
-		if pcapPath == "" && cfg.PCAPAuto() {
-			base := fmt.Sprintf("netsplain_server_%d.pcap", time.Now().Unix())
-			pcapPath = fmt.Sprintf("%s/%s", os.TempDir(), base)
+		enabledTests := []common.TestType{common.TCPTest, common.UDPTest, common.QUICTest}
+		var err error
+		var target string
+		switch {
+		case cfg.PCAPExport() != "":
+			target = cfg.PCAPExport()
+			err = s.StartPCAPCapture(target, enabledTests)
+		case cfg.PCAPAuto():
+			rot := pcap.DefaultServerRotation()
+			target = rot.Prefix + "*.pcap"
+			err = s.StartPCAPRing(rot, enabledTests)
 		}
-		if pcapPath != "" {
-			enabledTests := []common.TestType{common.TCPTest, common.UDPTest, common.QUICTest}
-			switch err := s.StartPCAPCapture(pcapPath, enabledTests); {
-			case err != nil:
-				log.Printf("Failed to start server PCAP capture: %v", err)
-
-			case cfg.Verbose():
-				fmt.Printf("Started server PCAP capture to %s\n", pcapPath)
-			}
+		if err != nil {
+			log.Printf("Failed to start server PCAP capture: %v", err)
+		} else if target != "" && cfg.Verbose() {
+			fmt.Printf("Started server PCAP capture to %s\n", target)
 		}
 	}
 

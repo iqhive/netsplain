@@ -1,0 +1,295 @@
+package analyze
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/iqhive/netsplain/pkg/pcap"
+)
+
+// File is one capture file of an Input. First and Last are its first and
+// last packet times when an index says so (zero when unknown); Bytes its
+// size when known.
+type File struct {
+	Path        string
+	First, Last time.Time
+	Bytes       int64
+}
+
+// Input is one capture to analyze: a file, or the segments of a rotating
+// capture's set, read in order as one capture.
+type Input struct {
+	Label, Source string
+	Files         []File
+	// Evicted is how many of the capture's earliest segments are gone
+	// (rotated out of the ring), read from the first segment's sequence
+	// number: its packets start later than the capture did.
+	Evicted int
+	// Notes are what resolving the input found (missing segments).
+	Notes []string
+}
+
+// FileInput is an Input of the given files, read in order.
+func FileInput(label string, paths ...string) Input {
+	in := Input{Label: label}
+	for _, p := range paths {
+		in.Files = append(in.Files, File{Path: p})
+	}
+	switch len(paths) {
+	case 0:
+	case 1:
+		in.Source = paths[0]
+	default:
+		in.Source = filepath.Dir(paths[0])
+	}
+	if len(paths) > 0 {
+		if _, seq, ok := splitSegmentName(filepath.Base(paths[0])); ok && seq > 1 {
+			in.Evicted = seq - 1
+		}
+	}
+	return in
+}
+
+const (
+	indexSuffix = ".index.json"
+	// segmentSlack widens an index segment's packet times when matching a
+	// window, to allow for clock uncertainty.
+	segmentSlack = 2 * time.Second
+)
+
+func ResolveInputs(path string, from, to time.Time) ([]Input, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		return resolveDir(path, from, to)
+	}
+	if idx := readIndex(path); idx != nil {
+		in, err := indexInput(path, idx, from, to)
+		if err != nil {
+			return nil, err
+		}
+		return []Input{in}, nil
+	}
+	if strings.HasSuffix(path, indexSuffix) {
+		return nil, fmt.Errorf("%s: not a readable capture index", path)
+	}
+	return []Input{{Label: "capture", Source: path, Files: []File{{Path: path, Bytes: st.Size()}}}}, nil
+}
+
+func readIndex(path string) *pcap.RingIndex {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	head := make([]byte, 1)
+	n, _ := f.Read(head)
+	f.Close()
+	if n == 0 || head[0] != '{' {
+		return nil
+	}
+	idx, err := pcap.ReadRingIndex(path)
+	if err != nil || idx.Set == "" {
+		return nil
+	}
+	return idx
+}
+
+// segmentSeq parses <set>_<seq>.pcap (seq at least six digits); ok is
+// false for any other name.
+func segmentSeq(name, set string) (seq int, ok bool) {
+	if !strings.HasPrefix(name, set+"_") || !strings.HasSuffix(name, ".pcap") {
+		return 0, false
+	}
+	digits := strings.TrimSuffix(strings.TrimPrefix(name, set+"_"), ".pcap")
+	if len(digits) < 6 || strings.Trim(digits, "0123456789") != "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	return n, err == nil
+}
+
+// splitSegmentName splits a rotating capture's segment name,
+// <prefix><20060102T150405Z>-<random>_<seq>.pcap; ok is false for any
+// other name, so a user's capture_20250101.pcap is not taken for one.
+func splitSegmentName(name string) (set string, seq int, ok bool) {
+	base := strings.TrimSuffix(name, ".pcap")
+	i := strings.LastIndexByte(base, '_')
+	if base == name || i <= 0 || !ringSetName(base[:i]) {
+		return "", 0, false
+	}
+	seq, ok = segmentSeq(name, base[:i])
+	return base[:i], seq, ok
+}
+
+// ringSetName reports whether set ends in a ring's start stamp and random
+// suffix (20060102T150405Z-<digits>).
+func ringSetName(set string) bool {
+	dash := strings.LastIndexByte(set, '-')
+	if dash < 16 || dash == len(set)-1 || strings.Trim(set[dash+1:], "0123456789") != "" {
+		return false
+	}
+	_, err := time.Parse("20060102T150405Z", set[dash-16:dash])
+	return err == nil
+}
+
+// overlaps reports whether a segment with packets in [first, last] may hold
+// packets in [from, to]; unknown times always may.
+func overlaps(first, last, from, to time.Time) bool {
+	if first.IsZero() && last.IsZero() {
+		return true
+	}
+	if !to.IsZero() && !first.IsZero() && first.Add(-segmentSlack).After(to) {
+		return false
+	}
+	if !from.IsZero() && !last.IsZero() && last.Add(segmentSlack).Before(from) {
+		return false
+	}
+	return true
+}
+
+func indexInput(path string, idx *pcap.RingIndex, from, to time.Time) (Input, error) {
+	dir := filepath.Dir(path)
+	in := Input{Label: "capture set " + idx.Set, Source: path}
+	type cand struct {
+		seq int
+		f   File
+	}
+	var cands []cand
+	listed := make(map[string]bool)
+	for _, s := range idx.Segments {
+		name := filepath.Base(s.File)
+		listed[name] = true
+		if !overlaps(s.FirstPacket, s.LastPacket, from, to) {
+			continue
+		}
+		p := filepath.Join(dir, name)
+		st, err := os.Stat(p)
+		if err != nil {
+			in.Notes = append(in.Notes, fmt.Sprintf("segment %s listed in the index is missing (rotated out or removed since the index was written)", name))
+			continue
+		}
+		cands = append(cands, cand{s.Seq, File{Path: p, First: s.FirstPacket, Last: s.LastPacket, Bytes: st.Size()}})
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return in, err
+	}
+	for _, e := range entries {
+		if listed[e.Name()] || !e.Type().IsRegular() {
+			continue
+		}
+		if seq, ok := segmentSeq(e.Name(), idx.Set); ok {
+			var size int64
+			if info, err := e.Info(); err == nil {
+				size = info.Size()
+			}
+			cands = append(cands, cand{seq, File{Path: filepath.Join(dir, e.Name()), Bytes: size}})
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].seq < cands[j].seq })
+
+	if len(idx.Segments) > 0 {
+		first := idx.Segments[0].Seq
+		for _, s := range idx.Segments {
+			first = min(first, s.Seq)
+		}
+		in.Evicted = max(first-1, 0)
+	}
+	for _, c := range cands {
+		in.Files = append(in.Files, c.f)
+	}
+	return in, nil
+}
+
+func resolveDir(dir string, from, to time.Time) ([]Input, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	type set struct {
+		idx  *pcap.RingIndex
+		path string
+	}
+	var sets []set
+	known := make(map[string]bool)
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), indexSuffix) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if idx := readIndex(p); idx != nil {
+			sets = append(sets, set{idx, p})
+			known[idx.Set] = true
+		}
+	}
+	sort.SliceStable(sets, func(i, j int) bool { return sets[i].idx.Started.Before(sets[j].idx.Started) })
+
+	var inputs []Input
+	for _, s := range sets {
+		in, err := indexInput(s.path, s.idx, from, to)
+		if err != nil {
+			return nil, err
+		}
+		if len(in.Files) > 0 {
+			inputs = append(inputs, in)
+		}
+	}
+
+	var loose []Input
+	orphans := make(map[string]int)
+	type orphanSeg struct {
+		seq int
+		f   File
+	}
+	orphanSegs := make(map[string][]orphanSeg)
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext != ".pcap" && ext != ".pcapng" && ext != ".cap" {
+			continue
+		}
+		var size int64
+		if info, err := e.Info(); err == nil {
+			size = info.Size()
+		}
+		f := File{Path: filepath.Join(dir, name), Bytes: size}
+		if setName, seq, ok := splitSegmentName(name); ok {
+			if known[setName] {
+				continue
+			}
+			if _, ok := orphans[setName]; !ok {
+				orphans[setName] = len(loose)
+				loose = append(loose, Input{Label: "capture set " + setName + " (no index)", Source: filepath.Join(dir, setName+"_*.pcap")})
+			}
+			orphanSegs[setName] = append(orphanSegs[setName], orphanSeg{seq, f})
+			continue
+		}
+		loose = append(loose, Input{Label: "capture " + name, Source: f.Path, Files: []File{f}})
+	}
+	for setName, segs := range orphanSegs {
+		sort.Slice(segs, func(i, j int) bool { return segs[i].seq < segs[j].seq })
+		in := &loose[orphans[setName]]
+		for _, s := range segs {
+			in.Files = append(in.Files, s.f)
+		}
+	}
+	sort.SliceStable(loose, func(i, j int) bool { return loose[i].Source < loose[j].Source })
+	inputs = append(inputs, loose...)
+	if len(inputs) == 0 {
+		if len(sets) > 0 {
+			return nil, fmt.Errorf("%s: no capture segment overlaps the window", dir)
+		}
+		return nil, fmt.Errorf("%s: no capture (.pcap, .pcapng, .cap) or capture index (%s) to analyze", dir, indexSuffix)
+	}
+	return inputs, nil
+}
