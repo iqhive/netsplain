@@ -107,7 +107,7 @@ type Config struct {
 	AutoLongTermSeconds  func() int    `cfggo:"auto-long-term-seconds" default:"4" help:"Auto mode: average over last Y seconds - long term window"`
 	AllTestSizes         func() bool   `cfggo:"all-test-sizes" default:"false" help:"Run all test sizes including small/medium for TCP/TLS tests"`
 
-	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"List capture files and indexed segments as JSON"`
+	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"Summarize capture files and their flows as JSON"`
 	PCAPExport         func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
 	PCAPFilter         func() string `cfggo:"pcap-filter" default:"" help:"Custom BPF filter for packet capture (auto-generated if empty)"`
 	PCAPBufferSize     func() int    `cfggo:"pcap-buffer-size" default:"10000" help:"PCAP ring buffer size in packets"`
