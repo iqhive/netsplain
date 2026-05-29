@@ -586,19 +586,20 @@ func (s *Server) generateSelfSignedCert() (tls.Certificate, error) {
 
 func (s *Server) handleUDPPackets() {
 	type clientSession struct {
-		addr            *net.UDPAddr
-		startTime       time.Time
-		lastPacketTime  time.Time
-		bytesReceived   int64
-		packetsReceived int64
-		expectedSeq     uint32
-		corrupted       int64
-		jitter          udpJitter
-		isQoSTest       bool
-		dscpReceived    int
-		dscpSent        int
-		burstRecvSeq    map[int]int
-		burstPackets    []common.PacketInfo
+		addr             *net.UDPAddr
+		startTime        time.Time
+		lastPacketTime   time.Time
+		bytesReceived    int64
+		packetsReceived  int64
+		expectedSeq      uint32
+		corrupted        int64
+		jitter           udpJitter
+		payloadCorrupted int64
+		isQoSTest        bool
+		dscpReceived     int
+		dscpSent         int
+		burstRecvSeq     map[int]int
+		burstPackets     []common.PacketInfo
 	}
 
 	sessions := make(map[string]*clientSession)
@@ -718,6 +719,13 @@ func (s *Server) handleUDPPackets() {
 			session.jitter.observe(time.Now().UnixNano() - sendTime)
 		}
 
+		if flags&common.FlagUDPControl == 0 && flags&common.FlagUDPChecksum != 0 && n >= common.UDPDataHeaderLen {
+			want := binary.BigEndian.Uint32(buffer[16:20])
+			if common.ChecksumUDPPayload(buffer[common.UDPDataHeaderLen:n]) != want {
+				session.payloadCorrupted++
+			}
+		}
+
 		switch {
 		case flags&1 != 0:
 			// Exclude the control datagram from the throughput and loss totals.
@@ -756,13 +764,14 @@ func (s *Server) handleUDPPackets() {
 			}
 
 			result := common.TestResult{
-				Type:            testType,
-				StartTime:       session.startTime,
-				EndTime:         time.Now(),
-				Duration:        time.Since(session.startTime).Seconds(),
-				BytesReceived:   session.bytesReceived,
-				PacketsReceived: session.packetsReceived,
-				Corrupted:       session.corrupted,
+				Type:             testType,
+				StartTime:        session.startTime,
+				EndTime:          time.Now(),
+				Duration:         time.Since(session.startTime).Seconds(),
+				BytesReceived:    session.bytesReceived,
+				PacketsReceived:  session.packetsReceived,
+				Corrupted:        session.corrupted + session.payloadCorrupted,
+				PayloadCorrupted: session.payloadCorrupted,
 			}
 			session.jitter.apply(&result)
 

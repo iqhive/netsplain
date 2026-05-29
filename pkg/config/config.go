@@ -10,6 +10,7 @@ import (
 
 	"bitbucket.org/iqhive/iqlog/v3"
 	"github.com/iqhive/cfggo"
+	"github.com/iqhive/netsplain/pkg/common"
 )
 
 // lookupIP is a package-level variable to allow mocking in tests.
@@ -33,7 +34,7 @@ type Config struct {
 	TCPTest           func() bool `cfggo:"tcp" default:"false" help:"Run TCP tests"`
 	TCPFastOpenTest   func() bool `cfggo:"tcp-fastopen" default:"false" help:"Run TCP Fast Open tests"`
 	TLSFastOpenTest   func() bool `cfggo:"tls-fastopen" default:"false" help:"Run TLS with TCP Fast Open tests"`
-	TCPBufferSize     func() int  `cfggo:"tcp-buffer" default:"128" help:"TCP buffer size in KB"`
+	TCPBufferSize     func() int  `cfggo:"tcp-buffer" default:"0" help:"TCP socket buffer size in KB (0 = kernel autotuning). A fixed size disables autotuning and caps each stream at roughly size/RTT"`
 	MTUHint           func() int  `cfggo:"mtu-hint" default:"0" help:"MTU hint for testing (0 = auto-detect from TCP MSS)"`
 	MTU               func() int  `cfggo:"mtu" default:"0" help:"Force MTU (skip MTU discovery)"`
 	FastOpenUserSpace func() bool `cfggo:"fastopen-userspace" default:"false" help:"Use userspace TCP Fast Open implementation when available"`
@@ -55,11 +56,14 @@ type Config struct {
 
 	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
 
+	OneWay func() bool `cfggo:"one-way" default:"false" help:"Run TCP/UDP/QUIC throughput tests upload-only (client to server). By default each test also measures the download direction, server to client, on the same connection right after the upload; total wall time is then about twice --duration per test."`
+
 	QoSTest        func() bool   `cfggo:"qos" default:"false" help:"Run QoS/DSCP validation tests"`
 	QoSMode        func() string `cfggo:"qos-mode" default:"default" help:"QoS test mode: disabled, default, specific, full"`
 	QoSDSCP        func() int    `cfggo:"qos-dscp" default:"0" help:"Specific DSCP value to test (0-63)"`
+	QoSAllDSCP     func() bool   `cfggo:"qos-all-dscp" default:"false" help:"QoS test: send all 64 DSCP values (0-63) instead of the standard PHB set (21 values)"`
 	QoSBandwidth   func() int    `cfggo:"qos-bandwidth" default:"100" help:"QoS test bandwidth in Mbps"`
-	QoSNumDscpPkts func() int    `cfggo:"num-dscp-packets" default:"8" help:"Number of DSCP bursts; each burst contains 8 DSCP packets"`
+	QoSNumDscpPkts func() int    `cfggo:"num-dscp-packets" default:"8" help:"Number of DSCP bursts; each burst contains one packet per tested DSCP value"`
 
 	ExportResults func() string `cfggo:"export-results" default:"" help:"Export results to the specified JSON file"`
 
@@ -96,16 +100,27 @@ type Config struct {
 	APIRateLimit func() int    `cfggo:"api-rate-limit" default:"100" help:"API requests per minute per client"`
 	APIAuditLog  func() string `cfggo:"api-audit-log" default:"" help:"Path to API audit log file"`
 	APIAdminKey  func() string `cfggo:"api-admin-key" default:"" help:"Admin API key with elevated privileges"`
+	Store        func() string `cfggo:"store" default:"" help:"Path to a CSV file for scheduled test results (enables /api/schedule/*); job definitions persist alongside it at <path>.jobs.json"`
+	AnomalyAlert func() bool   `cfggo:"anomaly-alert" default:"false" help:"Alert via webhook when a scheduled job's result deviates from its learned baseline (see --alert-webhook, --anomaly-threshold)"`
+	AlertWebhook func() string `cfggo:"alert-webhook" default:"" help:"Default webhook URL to POST a JSON alert to when a scheduled job's result is anomalous; a job may override it with its own alert_webhook"`
 
-	JSONOutput           func() bool   `cfggo:"json" default:"false" help:"Output results in JSON format"`
-	Verbose              func() bool   `cfggo:"verbose" default:"false" help:"Verbose output"`
-	CLIUI                func() bool   `cfggo:"cli-ui" default:"false" help:"Run interactive CLI user interface"`
-	EnhancedDisplay      func() bool   `cfggo:"enhanced-display" default:"false" help:"Show all collected metrics including TCP retransmission stats, interval data, and detailed timing"`
-	MonitoringInterval   func() int    `cfggo:"monitoring-interval" default:"1" help:"Performance monitoring interval in seconds"`
-	Mode                 func() string `cfggo:"mode" default:"auto" help:"Test mode: auto|timed"`
-	AutoShortTermSeconds func() int    `cfggo:"auto-short-term-seconds" default:"3" help:"Auto mode: last X seconds window - short term window"`
-	AutoLongTermSeconds  func() int    `cfggo:"auto-long-term-seconds" default:"4" help:"Auto mode: average over last Y seconds - long term window"`
-	AllTestSizes         func() bool   `cfggo:"all-test-sizes" default:"false" help:"Run all test sizes including small/medium for TCP/TLS tests"`
+	AnomalyThreshold func() string `cfggo:"anomaly-threshold" default:"3.0" help:"Standard deviations from a scheduled job's learned baseline that count as anomalous; a job may override it with its own anomaly_threshold"`
+
+	JSONOutput              func() bool   `cfggo:"json" default:"false" help:"Output results in JSON format"`
+	Verbose                 func() bool   `cfggo:"verbose" default:"false" help:"Verbose output"`
+	LogLevel                func() string `cfggo:"log-level" default:"" help:"Log level: debug|info|warn|error (empty = info, or debug when --verbose)"`
+	LogFormat               func() string `cfggo:"log-format" default:"console" help:"Log format: console|json"`
+	CLIUI                   func() bool   `cfggo:"cli-ui" default:"false" help:"Run interactive CLI user interface"`
+	EnhancedDisplay         func() bool   `cfggo:"enhanced-display" default:"false" help:"Show all collected metrics including TCP retransmission stats, interval data, and detailed timing"`
+	MonitoringInterval      func() int    `cfggo:"monitoring-interval" default:"1" help:"Performance monitoring interval in seconds"`
+	Mode                    func() string `cfggo:"mode" default:"auto" help:"Test mode: auto|timed"`
+	AutoShortTermSeconds    func() int    `cfggo:"auto-short-term-seconds" default:"3" help:"Auto mode: last X seconds window - short term window"`
+	AutoLongTermSeconds     func() int    `cfggo:"auto-long-term-seconds" default:"4" help:"Auto mode: average over last Y seconds - long term window"`
+	MinAutoRunSeconds       func() int    `cfggo:"min-auto-run-seconds" default:"0" help:"Auto mode: never converge (stop) before this many seconds have elapsed, even if throughput has already stabilised (0 = no minimum)"`
+	MaxTimeToPlateauSeconds func() int    `cfggo:"max-time-to-plateau-seconds" default:"0" help:"Auto mode: force convergence at this many seconds even if throughput has not stabilised, so a link that never settles still ends (0 = disabled, wait for real convergence)"`
+	RunAfterPlateauSeconds  func() int    `cfggo:"run-after-plateau-seconds" default:"0" help:"Auto mode: keep sending for this many extra seconds after convergence is detected, to sample the steady state a little longer before stopping (0 = stop immediately on convergence)"`
+	AllTestSizes            func() bool   `cfggo:"all-test-sizes" default:"false" help:"Run all test sizes including small/medium for TCP/TLS tests"`
+	Impair                  func() string `cfggo:"impair" default:"" help:"Emulate network impairment on client-sent UDP packets (the upload leg), without OS-specific tooling: loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1% (any subset; omit for none)"`
 
 	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"Summarize capture files and their flows as JSON"`
 	PCAPExport         func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
@@ -123,6 +138,7 @@ type Config struct {
 	UseTCPFastOpen    func() bool `cfggo:"use-tcp-fast-open" default:"true" help:"Use TCP Fast Open globally. When true, run initial detection and enable TFO for all subsequent TCP connections if working. When false, skip detection and disable TFO."`
 }
 
+// parseHostPort extracts host and port from a string. If no port is present, returns the host and defaultPort.
 func parseHostPort(s string, defaultPort int) (string, int, error) {
 	if strings.HasPrefix(s, "[") {
 		// A bracketed IPv6 literal can include a port after the closing bracket.
@@ -141,7 +157,7 @@ func parseHostPort(s string, defaultPort int) (string, int, error) {
 		}
 	}
 
-	if ip := net.ParseIP(s); ip != nil {
+	if _, err := netip.ParseAddr(s); err == nil {
 		return s, defaultPort, nil
 	}
 	if i := strings.LastIndex(s, ":"); i != -1 && !strings.Contains(s[i+1:], ":") {
@@ -161,13 +177,20 @@ func (c *Config) GetClientAddresses() (string, netip.Addr, netip.Addr, error) {
 	return c.getAddresses(c.Client())
 }
 
+// GetAddressesFor resolves an explicit server address (host or host:port)
+// using the same rules as GetClientAddresses. This lets callers (e.g. the
+// interactive UI's server configuration screen) test against an address that
+// was entered at runtime rather than only the --client flag.
+func (c *Config) GetAddressesFor(address string) (string, netip.Addr, netip.Addr, error) {
+	return c.getAddresses(address)
+}
+
 func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, error) {
 	host, _, err := parseHostPort(address, c.TCPPort())
 	if err != nil {
-		iqlog.Error("GetClientAddresses parseHostPort(%s): %v", address, err)
+		iqlog.Errorf("GetClientAddresses parseHostPort(%s): %v", address, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
-	iqlog.Warnf("host: %s", host)
 	ip, err := netip.ParseAddr(host)
 	if err == nil {
 		if ip.Is4() {
@@ -180,12 +203,12 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 	}
 
 	if net.ParseIP(host) != nil {
-		iqlog.Error("GetClientAddresses ParseAddr: %v", err)
+		iqlog.Errorf("GetClientAddresses ParseAddr: %v", err)
 	}
 
 	ips, err := lookupIP(host)
 	if err != nil {
-		iqlog.Error("GetClientAddresses lookupIP(%s): %v", host, err)
+		iqlog.Errorf("GetClientAddresses lookupIP(%s): %v", host, err)
 		return "", netip.Addr{}, netip.Addr{}, err
 	}
 	if len(ips) == 0 {
@@ -198,20 +221,14 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 		if !ok {
 			continue
 		}
+
+		addr = addr.Unmap()
 		switch {
 		case addr.Is4() && !ipv4.IsValid():
 			ipv4 = addr
 
 		case addr.Is6() && !ipv6.IsValid():
-
-			switch {
-			case addr.Is4In6() && !ipv4.IsValid():
-				// Keep IPv4-mapped answers with the other IPv4 candidates.
-				ipv4 = addr.Unmap()
-
-			default:
-				ipv6 = addr
-			}
+			ipv6 = addr
 		}
 	}
 	switch {
@@ -225,11 +242,18 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 	return "", netip.Addr{}, netip.Addr{}, fmt.Errorf("no valid IP addresses found for hostname %s", host)
 }
 
+// GetPortFor returns the explicit port in a host:port address, or the TCP
+// port default when the address carries none.
+func (c *Config) GetPortFor(address string) (int, error) {
+	_, port, err := parseHostPort(address, c.TCPPort())
+	return port, err
+}
+
 // GetClientPort returns the port in the client target, using the configured server port when the target omits it.
 func (c *Config) GetClientPort() (int, error) {
 	_, port, err := parseHostPort(c.Client(), c.TCPPort())
 	if err != nil {
-		iqlog.Error("GetClientPort parseHostPort(%s): %v", c.Client(), err)
+		iqlog.Errorf("GetClientPort parseHostPort(%s): %v", c.Client(), err)
 		return 0, err
 	}
 	return port, nil
@@ -248,27 +272,146 @@ func (c *Config) Validate() error {
 	}
 
 	switch c.BBProtoTest() {
-	case "tcp":
+	case "tcp", "tls", "quic":
 	case "udp":
-	case "quic":
 	default:
-		return fmt.Errorf("BufferBloat test protocol must be one of: tcp, udp, quic")
+		return fmt.Errorf("BufferBloat test protocol must be one of: tcp, tls, udp, quic")
 	}
 
+	if c.Duration() <= 0 {
+		return fmt.Errorf("duration must be greater than 0 seconds")
+	}
+	if c.Duration() > common.MaxTestDurationSeconds {
+		return fmt.Errorf("duration must not exceed %d seconds", common.MaxTestDurationSeconds)
+	}
+	if c.MonitoringInterval() <= 0 {
+		return fmt.Errorf("monitoring-interval must be at least 1 second")
+	}
+	if err := validateMTUValue("mtu", c.MTU()); err != nil {
+		return err
+	}
+	if err := validateMTUValue("mtu-hint", c.MTUHint()); err != nil {
+		return err
+	}
+	if v := c.UDPPacketSize(); v < MinUDPPacketSize || v > MaxUDPPacketSize {
+		return fmt.Errorf("udp-packet must be between %d and %d bytes", MinUDPPacketSize, MaxUDPPacketSize)
+	}
+	if v := c.QoSDSCP(); v < 0 || v > 63 {
+		return fmt.Errorf("qos-dscp must be between 0 and 63")
+	}
+	if c.UDPBandwidth() <= 0 {
+		return fmt.Errorf("udp-bandwidth must be greater than 0 Mbps")
+	}
+	if c.QoSBandwidth() <= 0 {
+		return fmt.Errorf("qos-bandwidth must be greater than 0 Mbps")
+	}
+	if c.APIRateLimit() <= 0 {
+		return fmt.Errorf("api-rate-limit must be at least 1 request per minute")
+	}
+	if _, err := common.ParseImpairment(c.Impair()); err != nil {
+		return fmt.Errorf("impair: %w", err)
+	}
+	if _, err := c.AnomalyThresholdValue(); err != nil {
+		return fmt.Errorf("anomaly-threshold: %w", err)
+	}
+
+	return nil
+}
+
+// AnomalyThresholdValue parses --anomaly-threshold. It is a string flag (see
+// the field's comment) so Validate can report a malformed value with a
+// clear "anomaly-threshold: ..." error instead of cfggo's generic one.
+func (c *Config) AnomalyThresholdValue() (float64, error) {
+	v := stringAccessor(c.AnomalyThreshold)
+	if v == "" {
+		v = "3.0"
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, err
+	}
+	if f <= 0 {
+		return 0, fmt.Errorf("must be greater than 0")
+	}
+	return f, nil
+}
+
+func (c *Config) RequestMonitoringInterval() int   { return intAccessor(c.MonitoringInterval) }
+func (c *Config) RequestTestMode() string          { return stringAccessor(c.Mode) }
+func (c *Config) RequestAutoShortTermSeconds() int { return intAccessor(c.AutoShortTermSeconds) }
+func (c *Config) RequestAutoLongTermSeconds() int  { return intAccessor(c.AutoLongTermSeconds) }
+func (c *Config) RequestMinAutoRunSeconds() int    { return intAccessor(c.MinAutoRunSeconds) }
+func (c *Config) RequestMaxTimeToPlateauSeconds() int {
+	return intAccessor(c.MaxTimeToPlateauSeconds)
+}
+func (c *Config) RequestRunAfterPlateauSeconds() int { return intAccessor(c.RunAfterPlateauSeconds) }
+func (c *Config) RequestPCAPFilter() string          { return stringAccessor(c.PCAPFilter) }
+func (c *Config) RequestPCAPBufferSize() int         { return intAccessor(c.PCAPBufferSize) }
+func (c *Config) RequestPCAPMaxSize() int64          { return int64Accessor(c.PCAPMaxSize) }
+func (c *Config) RequestImpair() string              { return stringAccessor(c.Impair) }
+func (c *Config) RequestOneWay() bool                { return c.OneWay != nil && c.OneWay() }
+func (c *Config) RequestUseTCPFastOpen() bool {
+	if c.UseTCPFastOpen == nil {
+		return true
+	}
+	return c.UseTCPFastOpen()
+}
+
+func intAccessor(f func() int) int {
+	if f == nil {
+		return 0
+	}
+	return f()
+}
+
+func int64Accessor(f func() int64) int64 {
+	if f == nil {
+		return 0
+	}
+	return f()
+}
+
+func stringAccessor(f func() string) string {
+	if f == nil {
+		return ""
+	}
+	return f()
+}
+
+// MTU bounds accepted for --mtu and --mtu-hint (0 means auto/unset). 68 is
+// the IPv4 minimum link MTU; below that the TCP payload alignment divides by
+// zero or goes negative.
+const (
+	MinMTU = 68
+	MaxMTU = 65535
+)
+
+// UDP payload bounds accepted for --udp-packet: room for the 20-byte test
+// header (sequence, flags, timestamp and payload checksum; see
+// common.UDPDataHeaderLen), and the largest payload that fits one IPv4
+// datagram. They are the bounds the client and server clamp to.
+const (
+	MinUDPPacketSize = common.MinUDPPacketSize
+	MaxUDPPacketSize = common.MaxUDPPacketSize
+)
+
+func validateMTUValue(flag string, v int) error {
+	if v == 0 {
+		return nil
+	}
+	if v < MinMTU || v > MaxMTU {
+		return fmt.Errorf("%s must be 0 (auto) or between %d and %d", flag, MinMTU, MaxMTU)
+	}
 	return nil
 }
 
 // NewConfig loads and initializes measurement settings.
 func NewConfig() (*Config, error) {
 	cfg := &Config{}
-	cfg.Init(cfg, cfggo.WithFileConfig("netsplain.json"), cfggo.WithAutoSave())
+
+	cfg.Init(cfg, cfggo.WithDefaultFileConfig("netsplain.json"), cfggo.WithAutoSave())
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// GetAddressesFor resolves the target entered in the interactive client.
-func (c *Config) GetAddressesFor(address string) (string, netip.Addr, netip.Addr, error) {
-	return c.getAddresses(address)
 }

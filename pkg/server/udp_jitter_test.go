@@ -113,3 +113,53 @@ func TestUDPJitterIsMeasuredFromTimestamps(t *testing.T) {
 		t.Fatalf("MeanJitter = %v for unflagged packets, want 0", r.MeanJitter)
 	}
 }
+
+func dataPacketWithChecksum(t *testing.T, seq uint32, payload []byte, corrupt bool) []byte {
+	t.Helper()
+	pkt := make([]byte, common.UDPDataHeaderLen+len(payload))
+	binary.BigEndian.PutUint32(pkt[0:4], seq)
+	binary.BigEndian.PutUint32(pkt[4:8], common.FlagUDPTimestamp|common.FlagUDPChecksum)
+	binary.BigEndian.PutUint64(pkt[8:16], uint64(time.Now().UnixNano()))
+	copy(pkt[common.UDPDataHeaderLen:], payload)
+	checksum := common.ChecksumUDPPayload(payload)
+	if corrupt {
+		checksum++
+	}
+	binary.BigEndian.PutUint32(pkt[16:20], checksum)
+	return pkt
+}
+
+func TestUDPPayloadCorruptionIsDetected(t *testing.T) {
+	s := startTestServer(t)
+	conn := dialTestUDP(t, s)
+
+	payload := []byte("the quick brown fox jumps over the lazy dog")
+	for i := uint32(0); i < 4; i++ {
+		var pkt []byte
+		switch {
+		case i == 2:
+			pkt = dataPacketWithChecksum(t, i, payload, true) // corrupted
+
+		default:
+			pkt = dataPacketWithChecksum(t, i, payload, false)
+		}
+		if _, err := conn.Write(pkt); err != nil {
+			t.Fatalf("send data packet %d: %v", i, err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := conn.Write(controlPacket(4, -1)); err != nil {
+		t.Fatal(err)
+	}
+	r := readResult(t, conn)
+
+	if r.PacketsReceived != 4 {
+		t.Fatalf("PacketsReceived = %d, want 4 (a corrupted payload is still a received, in-sequence packet)", r.PacketsReceived)
+	}
+	if r.PayloadCorrupted != 1 {
+		t.Fatalf("PayloadCorrupted = %d, want 1", r.PayloadCorrupted)
+	}
+	if r.Corrupted != 1 {
+		t.Fatalf("Corrupted = %d, want 1 (no sequence discontinuity here, only the one corrupted payload)", r.Corrupted)
+	}
+}

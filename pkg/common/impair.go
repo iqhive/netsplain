@@ -1,5 +1,12 @@
 package common
 
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
 // ImpairmentConfig describes an artificial network impairment the client
 // applies to its own outgoing UDP packets, so loss, delay, jitter and
 // reordering can be exercised without OS-specific tooling such as Linux tc
@@ -21,4 +28,88 @@ type ImpairmentConfig struct {
 // Enabled reports whether any impairment is configured.
 func (c ImpairmentConfig) Enabled() bool {
 	return c.LossPct > 0 || c.DelayMs > 0 || c.JitterMs > 0 || c.ReorderPct > 0
+}
+
+// ParseImpairment parses a comma-separated spec such as
+// "loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1%" into an ImpairmentConfig.
+// An empty spec returns the zero value (no impairment). "loss" and
+// "reorder" accept a trailing "%" or a bare number, both meaning percent;
+// "delay" and "jitter" accept anything time.ParseDuration understands, or a
+// bare number of milliseconds.
+func ParseImpairment(spec string) (ImpairmentConfig, error) {
+	var cfg ImpairmentConfig
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return cfg, nil
+	}
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			return ImpairmentConfig{}, fmt.Errorf("invalid impairment term %q: want key=value", part)
+		}
+		key := strings.ToLower(strings.TrimSpace(kv[0]))
+		val := strings.TrimSpace(kv[1])
+		switch key {
+		case "loss":
+			pct, err := parseImpairPercent(val)
+			if err != nil {
+				return ImpairmentConfig{}, fmt.Errorf("invalid loss %q: %w", val, err)
+			}
+			cfg.LossPct = pct
+		case "reorder":
+			pct, err := parseImpairPercent(val)
+			if err != nil {
+				return ImpairmentConfig{}, fmt.Errorf("invalid reorder %q: %w", val, err)
+			}
+			cfg.ReorderPct = pct
+		case "delay":
+			ms, err := parseImpairMillis(val)
+			if err != nil {
+				return ImpairmentConfig{}, fmt.Errorf("invalid delay %q: %w", val, err)
+			}
+			cfg.DelayMs = ms
+		case "jitter":
+			ms, err := parseImpairMillis(val)
+			if err != nil {
+				return ImpairmentConfig{}, fmt.Errorf("invalid jitter %q: %w", val, err)
+			}
+			cfg.JitterMs = ms
+		default:
+			return ImpairmentConfig{}, fmt.Errorf("unknown impairment term %q (want loss, delay, jitter or reorder)", key)
+		}
+	}
+	return cfg, nil
+}
+
+func parseImpairPercent(v string) (float64, error) {
+	v = strings.TrimSuffix(v, "%")
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, err
+	}
+	if f < 0 || f > 100 {
+		return 0, fmt.Errorf("must be between 0 and 100")
+	}
+	return f, nil
+}
+
+func parseImpairMillis(v string) (float64, error) {
+	if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if f < 0 {
+			return 0, fmt.Errorf("must not be negative")
+		}
+		return f, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must not be negative")
+	}
+	return float64(d) / float64(time.Millisecond), nil
 }

@@ -3445,6 +3445,10 @@ func medianIntervalThroughput(intervals []common.IntervalMetric) float64 {
 
 func stampUDPDataPacket(packet []byte, seq uint32) {
 	binary.BigEndian.PutUint32(packet[0:4], seq)
-	binary.BigEndian.PutUint32(packet[4:8], common.FlagUDPTimestamp)
+	binary.BigEndian.PutUint32(packet[4:8], common.FlagUDPTimestamp|common.FlagUDPChecksum)
 	binary.BigEndian.PutUint64(packet[8:16], uint64(time.Now().UnixNano()))
+	if len(packet) >= common.UDPDataHeaderLen {
+		checksum := common.ChecksumUDPPayload(packet[common.UDPDataHeaderLen:])
+		binary.BigEndian.PutUint32(packet[16:20], checksum)
+	}
 }

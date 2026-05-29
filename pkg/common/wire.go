@@ -152,6 +152,57 @@ const MinUnsolicitedControlLen = 400
 // exclusive with the bufferbloat "download" mode and omitted for --one-way.
 const TCPBidirMode = "bidir"
 
+// Frame layout shared by the QUIC upload and the
+// TCP download leg. The sender streams frames back to back, each a
+// FrameHeaderLen header followed by the payload (see frame.go):
+//
+//	data   [0:4] payload length  | [4:8] flags = 0      | [8:16] sender UnixNano | payload
+//	end    [0:4] 0               | [4:8] FrameFlagEnd (| FrameFlagRefused) | [8:16] UnixNano
+//	result [0:8] ResultMarker    | [8:16] JSON length (<= MaxResultFrameBytes) | json.Marshal(TestResult)
+//
+// The TCP download is length-framed so the client can find the trailer after
+// random payload; the timestamp is informational there. On QUIC the receiver
+// answers every data frame with a QUICAckLen ack ([0:8] receive time, [8:16]
+// echoed send timestamp), from which the sender derives round-trip latency
+// under load; the result frame follows the end frame.
+//
+// The QUIC receiver acknowledges each upload frame.
+// Peers must agree on the wire identifier below.
+const (
+	FrameHeaderLen = 16
+	// FrameFlagEnd marks the final, empty frame of a leg.
+	FrameFlagEnd = 1
+	// FrameFlagRefused, together with FrameFlagEnd, says the server declined
+	// the download (no slot); no result frame follows.
+	FrameFlagRefused = 2
+	ResultMarker     = ^uint64(0)
+	// MaxFrameBytes bounds one frame's payload (the largest built-in payload
+	// is about 2 MB; a forced 64 KB MTU makes it ~94 MB).
+	MaxFrameBytes = 128 << 20
+	// MaxResultFrameBytes bounds a JSON result frame.
+	MaxResultFrameBytes = 1 << 20
+	// MaxTCPWriteSlice bounds upload writes and TCP download frames, including
+	// headers. Bounded writes keep deadlines responsive on slow paths and
+	// interval samples granular while limiting syscall overhead.
+	MaxTCPWriteSlice = 256 * 1024
+	// QUICMaxFrameChunk bounds a single QUIC frame's payload, so the
+	// per-frame ack round trip that latency and jitter are measured from
+	// stays dominated by path RTT rather than by serialising a large payload.
+	QUICMaxFrameChunk = 64 * 1024
+	// QUICProtoVersion identifies the framed transfer contract on the wire.
+	QUICProtoVersion = 1
+)
+
+// QUIC-named aliases of the shared frame constants.
+const (
+	QUICFrameHeaderLen = FrameHeaderLen
+	QUICFrameFlagEnd   = FrameFlagEnd
+	QUICAckLen         = 16
+	QUICResultMarker   = ResultMarker
+	MaxQUICFrameBytes  = MaxFrameBytes
+	MaxQUICResultBytes = MaxResultFrameBytes
+)
+
 // SkipJSONLineTail discards the whitespace (the newline json.Encoder appends
 // to an object) that a json.Decoder buffered past the message it returned,
 // so binary framing can start cleanly after a JSON handshake.

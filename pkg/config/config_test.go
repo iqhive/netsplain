@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"net"
+	"os"
 	"strings"
 	"testing"
 )
@@ -178,5 +179,79 @@ func TestGetClientAddresses_LookupError(t *testing.T) {
 	_, _, _, err := cfg.GetClientAddresses()
 	if err == nil || !strings.Contains(err.Error(), "lookup failed") {
 		t.Errorf("expected lookup error, got %v", err)
+	}
+}
+
+// netsplain.json is optional. NewConfig must use WithDefaultFileConfig and
+// initialise working accessors in a directory without that file.
+func TestNewConfigWithoutConfigFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	cfg, err := NewConfig()
+	if err != nil {
+		t.Fatalf("NewConfig without netsplain.json failed: %v", err)
+	}
+	if cfg == nil {
+		t.Fatal("NewConfig returned nil config")
+	}
+
+	if got := cfg.BBProtoLoad(); got != "tcp" {
+		t.Errorf("BBProtoLoad() = %q, want default %q", got, "tcp")
+	}
+	if got := cfg.TCPPort(); got != 5201 {
+		t.Errorf("TCPPort() = %d, want default 5201", got)
+	}
+}
+
+// GetAddressesFor supports the interactive UI's server configuration screen
+// and must resolve an explicit address the same way
+// GetClientAddresses does, for both IP literals and hostnames.
+func TestGetAddressesFor(t *testing.T) {
+	cfg := makeConfig("", 5201)
+
+	host, ipv4, ipv6, err := cfg.GetAddressesFor("127.0.0.1")
+	if err != nil {
+		t.Fatalf("GetAddressesFor(127.0.0.1) failed: %v", err)
+	}
+	if host != "127.0.0.1" || !ipv4.IsValid() || ipv6.IsValid() {
+		t.Errorf("unexpected result for IPv4 literal: host=%q ipv4=%v ipv6=%v", host, ipv4, ipv6)
+	}
+
+	host, ipv4, ipv6, err = cfg.GetAddressesFor("::1")
+	if err != nil {
+		t.Fatalf("GetAddressesFor(::1) failed: %v", err)
+	}
+	if host != "::1" || ipv4.IsValid() || !ipv6.IsValid() {
+		t.Errorf("unexpected result for IPv6 literal: host=%q ipv4=%v ipv6=%v", host, ipv4, ipv6)
+	}
+
+	restore := mockLookupIP(func(host string) ([]net.IP, error) {
+		return []net.IP{net.IPv4(192, 0, 2, 7), net.ParseIP("2001:db8::7")}, nil
+	})
+	defer restore()
+
+	host, ipv4, ipv6, err = cfg.GetAddressesFor("test.example:5201")
+	if err != nil {
+		t.Fatalf("GetAddressesFor(hostname) failed: %v", err)
+	}
+	if host != "test.example" || !ipv4.IsValid() || !ipv6.IsValid() {
+		t.Errorf("unexpected result for hostname: host=%q ipv4=%v ipv6=%v", host, ipv4, ipv6)
+	}
+
+	restoreFailing := mockLookupIP(func(host string) ([]net.IP, error) {
+		return nil, errors.New("no such host")
+	})
+	defer restoreFailing()
+	_, _, _, err = cfg.GetAddressesFor("nonexistent.invalid")
+	if err == nil {
+		t.Error("expected error for unresolvable hostname")
 	}
 }
