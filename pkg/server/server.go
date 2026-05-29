@@ -16,6 +16,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -44,6 +45,12 @@ type Server struct {
 	tlsCertFile  string
 	tlsKeyFile   string
 	pcapCapture  *pcap.LiveCapture
+
+	dlMu     sync.Mutex
+	dlGlobal int
+	dlPerIP  map[netip.Addr]int
+	dlCtx    context.Context
+	dlCancel context.CancelFunc
 }
 
 // NewServer constructs the configured measurement server.
@@ -213,6 +220,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
 
+	s.dlCtx, s.dlCancel = context.WithCancel(context.Background())
 	s.running = true
 
 	go s.handleTCPConnections(s.tcpListener, false)
@@ -255,6 +263,7 @@ func (s *Server) Stop() error {
 		s.quicListener.Close()
 	}
 
+	s.dlCancel()
 	s.running = false
 	log.Println("NetSplain server stopped")
 	return nil

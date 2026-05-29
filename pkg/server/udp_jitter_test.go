@@ -9,16 +9,6 @@ import (
 	"time"
 )
 
-func startTestServer(t *testing.T) *Server {
-	t.Helper()
-	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
-	if err := s.Start(); err != nil {
-		t.Fatalf("start server: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Stop() })
-	return s
-}
-
 func dialTestUDP(t *testing.T, s *Server) *net.UDPConn {
 	t.Helper()
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.GetUDPPort()})
