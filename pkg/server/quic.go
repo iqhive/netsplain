@@ -1,23 +1,25 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/big"
 	"net"
-	"strings"
+	"net/netip"
 	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
-
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/quic-go/quic-go"
 )
@@ -28,28 +30,31 @@ func (s *Server) handleQUICConnections() error {
 		return fmt.Errorf("failed to generate TLS config: %w", err)
 	}
 
-	var quicAddrStr string
-	switch {
-	case len(s.address) > 2 && s.address[0] == '[' && s.address[len(s.address)-1] == ']':
-		ipAddress := s.address[1 : len(s.address)-1]
-		quicAddrStr = fmt.Sprintf("[%s]:%d", ipAddress, s.quicPort)
-
-	default:
-		quicAddrStr = net.JoinHostPort(strings.Trim(s.address, "[]"), fmt.Sprint(s.quicPort))
+	udpAddr, err := net.ResolveUDPAddr("udp", s.hostPort(s.quicPort))
+	if err != nil {
+		return fmt.Errorf("failed to resolve QUIC address: %w", err)
 	}
-
-	listener, err := quic.ListenAddr(quicAddrStr, tlsConfig, nil)
+	udpConn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
+	transport := &quic.Transport{Conn: udpConn}
+	listener, err := transport.Listen(tlsConfig, nil)
+	if err != nil {
+		_ = transport.Close()
+		_ = udpConn.Close()
+		return fmt.Errorf("failed to start QUIC listener: %w", err)
+	}
 
+	s.quicConn = udpConn
+	s.quicTransport = transport
 	s.quicListener = listener
 
 	if s.quicPort == 0 {
-		s.quicPort = listener.Addr().(*net.UDPAddr).Port
+		s.quicPort = udpConn.LocalAddr().(*net.UDPAddr).Port
 	}
 
-	log.Printf("QUIC server listening on %s", quicAddrStr)
+	iqlog.Infof("QUIC server listening on %s", udpConn.LocalAddr())
 
 	go func() {
 		for {
@@ -58,23 +63,57 @@ func (s *Server) handleQUICConnections() error {
 				s.mu.Lock()
 				running := s.running
 				s.mu.Unlock()
-				if running {
+				if running && !errors.Is(err, quic.ErrServerClosed) {
 					log.Printf("Error accepting QUIC connection: %v", err)
 				}
 				return
 			}
 
-			go s.handleQUICSession(session)
+			if !s.trackQUIC(session) {
+				_ = session.CloseWithError(0, "server stopped")
+				return
+			}
+			go func() {
+				defer s.untrackQUIC(session)
+				s.handleQUICSession(session)
+			}()
 		}
 	}()
 
 	return nil
 }
 
-const maxControlSessionBytes = 16 << 20
+// quicPeerCloseGrace is how long a finished session waits for the client to
+// close the connection before the server closes it. The client closes as
+// soon as it has decoded the result, so the wait normally ends immediately;
+// the bound only matters for a client that vanished.
+const quicPeerCloseGrace = 5 * time.Second
 
-func (s *Server) handleQUICSession(session quic.Connection) {
+// quicSessionGrace is the slack beyond the requested duration after which a
+// throughput session is cut off regardless of what the client keeps sending.
+const quicSessionGrace = 30 * time.Second
+
+// maxQUICLatencySamples caps the per-frame latency samples kept for the
+// final statistics, in either direction.
+const maxQUICLatencySamples = 1 << 20
+
+// errFrameTooLarge is the protocol violation for a frame header whose length
+// exceeds common.MaxFrameBytes; the session is torn down before any of the
+// claimed payload is read.
+var errFrameTooLarge = errors.New("frame exceeds the size limit")
+
+type quicInit struct {
+	Type     common.TestType `json:"type"`
+	Size     common.TestSize `json:"size"`
+	Duration int             `json:"duration"`
+	Mode     string          `json:"mode"`
+	Proto    int             `json:"proto"`
+}
+
+func (s *Server) handleQUICSession(session *quic.Conn) {
 	iqlog.Debugf("QUIC: New connection from %s", session.RemoteAddr())
+
+	defer func() { _ = session.CloseWithError(0, "session complete") }()
 
 	acceptCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -83,25 +122,13 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 		iqlog.Debugf("QUIC: no stream opened by %s: %v", session.RemoteAddr(), err)
 		return
 	}
-	defer stream.Close()
 
-	// First, read the test type to determine how to handle the session.
-	// Throughput sessions also carry size and duration.
-	var init struct {
-		Mode     string          `json:"mode"`
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Duration int             `json:"duration"`
-	}
+	var init quicInit
 
-	// Bound the time a client may take to send the test init.
 	if err := stream.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		iqlog.Errorf("Error setting read deadline: %v", err)
 	}
 
-	// The init decoder is bounded and kept for the echo path (it may hold
-	// read-ahead); the throughput path reads unbounded payloads and chains
-	// the read-ahead back in front of the stream.
 	initDecoder := json.NewDecoder(io.LimitReader(stream, maxControlSessionBytes))
 	if err := initDecoder.Decode(&init); err != nil {
 		iqlog.Errorf("Error decoding test init: %v", err)
@@ -109,17 +136,32 @@ func (s *Server) handleQUICSession(session quic.Connection) {
 	}
 
 	switch {
-	case init.Type == common.QUICTest && (init.Mode == "echo" || init.Size == ""):
+	case init.Type == common.QUICEchoTest:
 		s.handleQUICEchoTest(stream, initDecoder)
+	case init.Mode == common.QUICSinkMode:
+		s.handleQUICSink(stream, io.MultiReader(initDecoder.Buffered(), stream), init.Duration)
+	case init.Proto != common.QUICProtoVersion:
+
+		iqlog.Warnf("QUIC: rejecting %s: protocol version %d, this server speaks %d", session.RemoteAddr(), init.Proto, common.QUICProtoVersion)
+		_ = session.CloseWithError(quicErrProtocolViolation, "unsupported protocol version")
+		return
 	default:
-		s.handleQUICThroughputTest(stream, io.MultiReader(initDecoder.Buffered(), stream), init.Size, init.Duration)
+		if err := s.handleQUICThroughput(stream, io.MultiReader(initDecoder.Buffered(), stream), init, remoteIP(session)); err != nil {
+			_ = session.CloseWithError(quicErrProtocolViolation, err.Error())
+			return
+		}
+	}
+
+	_ = stream.Close()
+	select {
+	case <-session.Context().Done():
+	case <-time.After(quicPeerCloseGrace):
 	}
 }
 
-// Handle echo-based tests (like bufferbloat latency testing). decoder is
-// the session's bounded JSON decoder: one decoder for the whole session,
-// so that a probe buffered with the session header remains available.
-func (s *Server) handleQUICEchoTest(stream quic.Stream, decoder *json.Decoder) {
+const quicErrProtocolViolation quic.ApplicationErrorCode = 1
+
+func (s *Server) handleQUICEchoTest(stream *quic.Stream, decoder *json.Decoder) {
 	ack := map[string]string{"status": "ready"}
 	if err := json.NewEncoder(stream).Encode(ack); err != nil {
 		iqlog.Errorf("Error sending acknowledgment: %v", err)
@@ -133,8 +175,6 @@ func (s *Server) handleQUICEchoTest(stream quic.Stream, decoder *json.Decoder) {
 			Timestamp int64 `json:"timestamp"`
 		}
 
-		// Drop sessions that stop probing (prevents unbounded goroutine
-		// accumulation); normal probes arrive far more frequently.
 		if err := stream.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			iqlog.Errorf("Error setting read deadline: %v", err)
 		}
@@ -144,7 +184,6 @@ func (s *Server) handleQUICEchoTest(stream quic.Stream, decoder *json.Decoder) {
 			break
 		}
 
-		// Echo back the packet with receive timestamp
 		response := struct {
 			Received  int64 `json:"received"`
 			Timestamp int64 `json:"timestamp"`
@@ -160,109 +199,102 @@ func (s *Server) handleQUICEchoTest(stream quic.Stream, decoder *json.Decoder) {
 	}
 }
 
-// Handle throughput-based tests (standard QUIC tests)
-func (s *Server) handleQUICThroughputTest(stream quic.Stream, r io.Reader, size common.TestSize, duration int) {
-	testParams := common.QUICTestParams{
-		Size:     size,
-		Duration: duration,
+func (s *Server) handleQUICSink(stream *quic.Stream, r io.Reader, duration int) {
+	if duration <= 0 {
+		duration = 10
 	}
-	if testParams.Size == "" {
-		testParams.Size = common.MediumTest
+	if duration > maxTestDurationSeconds {
+		duration = maxTestDurationSeconds
 	}
-	if testParams.Duration <= 0 {
-		testParams.Duration = 10
-	}
-
-	ack := map[string]string{"status": "ready"}
-	if err := json.NewEncoder(stream).Encode(ack); err != nil {
+	if err := json.NewEncoder(stream).Encode(map[string]string{"status": "ready"}); err != nil {
 		iqlog.Errorf("Error sending acknowledgment: %v", err)
 		return
 	}
+	start := time.Now()
+	_ = stream.SetReadDeadline(start.Add(time.Duration(duration)*time.Second + quicSessionGrace))
+	n, _ := io.Copy(io.Discard, r)
+	iqlog.Debugf("QUIC sink session ended: %d bytes in %.2fs", n, time.Since(start).Seconds())
+}
 
-	startTime := time.Now()
-	result := common.TestResult{
-		Type:      common.QUICTest,
-		Size:      testParams.Size,
-		StartTime: startTime,
+func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init quicInit, remote netip.Addr) error {
+	size := init.Size
+	if size == "" {
+		size = common.MediumTest
+	}
+	duration := init.Duration
+	if duration <= 0 {
+		duration = 10
+	}
+	if duration > maxTestDurationSeconds {
+		duration = maxTestDurationSeconds
+	}
+	if err := json.NewEncoder(stream).Encode(map[string]string{"status": "ready"}); err != nil {
+		iqlog.Errorf("Error sending acknowledgment: %v", err)
+		return nil
 	}
 
-	bytesReceived := int64(0)
-	packetsReceived := int64(0)
-	latencies := make([]float64, 0)
-	firstByteTime := time.Time{}
+	startTime := time.Now()
+	deadline := startTime.Add(time.Duration(duration)*time.Second + quicSessionGrace)
+	_ = stream.SetReadDeadline(deadline)
+	_ = stream.SetWriteDeadline(deadline)
 
-	// One decoder/encoder for the session: a fresh json.Decoder per message
-	// discards whatever it had buffered beyond the message it returned.
-	decoder := json.NewDecoder(r)
-	encoder := json.NewEncoder(stream)
+	header := make([]byte, common.QUICFrameHeaderLen)
+	ack := make([]byte, common.QUICAckLen)
+	var bytesReceived, frames int64
+	var firstByteTime time.Time
 
-	// Bound each read so an abandoned session cannot pin the goroutine
-	// past the test duration.
-	readTimeout := time.Duration(testParams.Duration)*time.Second + 30*time.Second
+	br := bufio.NewReaderSize(r, 64*1024)
+	if err := common.SkipJSONLineTail(br); err != nil {
+		iqlog.Debugf("QUIC throughput session ended before the first frame: %v", err)
+		return nil
+	}
 
 	for {
-		var packet struct {
-			Timestamp int64  `json:"timestamp"`
-			Data      []byte `json:"data"`
-			End       bool   `json:"end"`
-		}
-
-		if err := stream.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
-			iqlog.Errorf("Error setting read deadline: %v", err)
-		}
-		if err := decoder.Decode(&packet); err != nil {
+		if _, err := io.ReadFull(br, header); err != nil {
 			iqlog.Debugf("QUIC throughput session ended: %v", err)
 			break
 		}
-
-		if packet.End {
+		length := binary.BigEndian.Uint32(header[0:4])
+		flags := binary.BigEndian.Uint32(header[4:8])
+		if flags&common.QUICFrameFlagEnd != 0 {
 			break
 		}
-
-		receivedTime := time.Now().UnixNano()
-		bytesReceived += int64(len(packet.Data))
-		packetsReceived++
-
-		// Track time to first byte
-		if bytesReceived == int64(len(packet.Data)) && len(packet.Data) > 0 {
-			firstByteTime = time.Now()
+		if length > common.MaxQUICFrameBytes {
+			iqlog.Warnf("QUIC throughput session on stream %d aborted: frame of %d bytes exceeds the limit", stream.StreamID(), length)
+			return errFrameTooLarge
 		}
-
-		ackPacket := struct {
-			Received  int64 `json:"received"`
-			Timestamp int64 `json:"timestamp"`
-		}{
-			Received:  receivedTime,
-			Timestamp: packet.Timestamp,
-		}
-
-		if err := encoder.Encode(ackPacket); err != nil {
-			iqlog.Errorf("Error sending ack: %v", err)
+		if _, err := io.CopyN(io.Discard, br, int64(length)); err != nil {
+			iqlog.Debugf("QUIC throughput session ended mid-frame: %v", err)
 			break
 		}
+		now := time.Now()
+		if frames == 0 {
+			firstByteTime = now
+		}
+		bytesReceived += int64(length)
+		frames++
 
-		latency := float64(receivedTime-packet.Timestamp) / float64(time.Millisecond)
-		latencies = append(latencies, latency)
+		binary.BigEndian.PutUint64(ack[0:8], uint64(now.UnixNano()))
+		copy(ack[8:16], header[8:16])
+		if _, err := stream.Write(ack); err != nil {
+			iqlog.Debugf("QUIC throughput session: ack failed: %v", err)
+			break
+		}
 	}
 
-	result.EndTime = time.Now()
-	result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
-	result.BytesReceived = bytesReceived
-	result.PacketsReceived = packetsReceived
-
-	// Calculate TTFB in milliseconds
+	endTime := time.Now()
+	result := common.TestResult{
+		Type:            common.QUICTest,
+		Size:            size,
+		StartTime:       startTime,
+		EndTime:         endTime,
+		Duration:        endTime.Sub(startTime).Seconds(),
+		BytesReceived:   bytesReceived,
+		PacketsReceived: frames,
+	}
 	if !firstByteTime.IsZero() {
-		result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000 // Convert to ms
+		result.TimeToFirstByte = firstByteTime.Sub(startTime).Seconds() * 1000
 	}
-
-	if len(latencies) > 0 {
-		result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(latencies)
-	}
-
-	if len(latencies) >= 2 {
-		result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latencies)
-	}
-
 	if result.Duration > 0 {
 		throughput := common.BytesToMbps(bytesReceived, result.Duration)
 		result.MinThroughput = throughput
@@ -271,15 +303,15 @@ func (s *Server) handleQUICThroughputTest(stream quic.Stream, r io.Reader, size 
 		result.MaxThroughput = throughput
 	}
 
-	if err := encoder.Encode(result); err != nil {
+	if err := common.WriteResultFrame(stream, &result); err != nil {
 		iqlog.Errorf("Error sending test result: %v", err)
-		return
+		return nil
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	iqlog.Debugf("QUIC test completed: %d bytes in %d frames over %.2f seconds, Throughput=%s",
+		bytesReceived, frames, result.Duration, common.FormatThroughputDual(bytesReceived, result.Duration))
 
-	iqlog.Debugf("QUIC test completed: %d bytes received in %.2f seconds, Throughput=%s",
-		bytesReceived, result.Duration, common.FormatThroughputDual(bytesReceived, result.Duration))
+	return nil
 }
 
 func generateTLSConfig() (*tls.Config, error) {

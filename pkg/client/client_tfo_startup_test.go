@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/server"
 )
 
 type cfgUseTFOTrue struct{}
@@ -144,9 +145,32 @@ func TestStartupTFO_SupportedMessageWhenLocalServer(t *testing.T) {
 	})
 	<-done
 
-	if !(strings.Contains(out, "Startup: TCP Fast Open available; will be used for TCP connections") ||
+	if !(strings.Contains(out, "Startup: TCP Fast Open not available for this server") ||
 		strings.Contains(out, "Startup: TCP Fast Open unsupported on this platform")) {
-		t.Fatalf("expected available or unsupported message, got: %q", out)
+		t.Fatalf("expected not-available or unsupported message for a non-TFO listener, got: %q", out)
+	}
+}
+
+func TestStartupTFO_MessageMatchesDetectionAgainstRealServer(t *testing.T) {
+	srv := server.NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
+	if err := srv.Start(); err != nil {
+		t.Skipf("cannot start server: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	tr := makeTestReq("127.0.0.1", srv.GetTCPPort(), cfgUseTFOTrue{})
+	cl := NewClient(tr.ServerAddr, tr.ServerTCPPort, tr.ServerTLSPort, tr.ServerUDPPort, tr.ServerQUICPort, tr.DNSServerPort, tr.DNSServerIP, false, false, false, false, true, cfgUseTFOTrue{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	available := cl.detectAndCacheTFO(ctx, tr)
+
+	out := captureStdout(func() { _, _ = cl.RunTestsWithRequest(tr) })
+	if available && !strings.Contains(out, "Startup: TCP Fast Open available") {
+		t.Fatalf("detection says available but startup printed: %q", out)
+	}
+	if !available && !strings.Contains(out, "Startup: TCP Fast Open not available") {
+		t.Fatalf("detection says unavailable but startup printed: %q", out)
 	}
 }
 func TestPreflight_DoesNotMutateRequest(t *testing.T) {

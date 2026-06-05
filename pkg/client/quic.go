@@ -1,13 +1,15 @@
 package client
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"log"
-	"strings"
+	"io"
+	"math"
 	"sync"
 	"time"
 
@@ -52,8 +54,8 @@ func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCal
 		result, err := c.runQUICTestSingleAddress(&addrTestReq, progressCallback)
 
 		if err != nil {
-			if testReq.Verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
-				log.Printf("Error testing QUIC on address %s: %v", addr, err)
+			if !isExpectedIPv6Failure(addr, err) {
+				iqlog.Errorf("Error testing QUIC on address %s: %v", addr, err)
 			}
 			continue
 		}
@@ -77,11 +79,12 @@ func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCal
 }
 
 // quicAckTimeout bounds each wait for the server's per-message ack and for
-// the final result.
+// the final result, and the download leg's grace beyond its requested length.
 const quicAckTimeout = 15 * time.Second
 
 // quicTLSConfig returns the TLS configuration for QUIC connections. Skip
-// verification for self-signed servers unless certificate verification is requested.
+// verification by default (test servers use self-signed certificates), but
+// honor the tlsVerifyCert setting instead of hardcoding the skip.
 func (c *Client) quicTLSConfig() *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: !c.tlsVerifyCert, //nolint:gosec // configurable; self-signed test servers are the default workflow
@@ -92,11 +95,9 @@ func (c *Client) quicTLSConfig() *tls.Config {
 func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	var serverAddr string
 	QUICOverhead := 44
-	// IPv4 QUIC IP packet += 44 bytes
-	// IPv6 QUIC IP packet += 64 bytes
 
 	serverAddr = joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
-	if isIPv6Host(strings.Trim(testReq.ServerAddr, "[]")) {
+	if isIPv6Host(stripBrackets(testReq.ServerAddr)) {
 		QUICOverhead = 64
 	}
 
@@ -107,17 +108,15 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 		mtu = 1500
 	}
 	if mtu <= QUICOverhead {
-		// A tiny forced MTU would make the payload size zero or negative
-		// (and make([]byte, n) panic on a negative n).
 		return nil, fmt.Errorf("MTU %d is too small for a QUIC payload (need more than %d)", mtu, QUICOverhead)
 	}
 	switch testReq.Size {
 	case common.SmallTest:
 		dataSize = mtu - QUICOverhead
 	case common.MediumTest:
-		dataSize = (mtu - QUICOverhead) * 44 // 64K
+		dataSize = (mtu - QUICOverhead) * 44
 	case common.LargeTest:
-		dataSize = (mtu - QUICOverhead) * 1440 // 2MB
+		dataSize = (mtu - QUICOverhead) * 1440
 	default:
 		return nil, fmt.Errorf("invalid test size: %s", testReq.Size)
 	}
@@ -129,7 +128,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	tlsConf := c.quicTLSConfig()
 
-	session, err := quic.DialAddr(context.Background(), serverAddr, tlsConf, nil)
+	session, err := quic.DialAddr(c.baseContext(), serverAddr, tlsConf, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to establish QUIC session: %w", err)
 	}
@@ -141,7 +140,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	iqlog.Debugf("QUIC: Connected to %s", serverAddr)
 
-	stream, err := session.OpenStreamSync(context.Background())
+	stream, err := session.OpenStreamSync(c.baseContext())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open QUIC stream: %w", err)
 	}
@@ -151,10 +150,12 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 		Type     common.TestType `json:"type"`
 		Size     common.TestSize `json:"size"`
 		Duration int             `json:"duration"`
+		Proto    int             `json:"proto"`
 	}{
 		Type:     common.QUICTest,
 		Size:     testReq.Size,
 		Duration: testReq.Duration,
+		Proto:    common.QUICProtoVersion,
 	}
 
 	if err := json.NewEncoder(stream).Encode(testParams); err != nil {
@@ -162,7 +163,9 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	}
 
 	var ack map[string]string
-	if err := json.NewDecoder(stream).Decode(&ack); err != nil {
+	_ = stream.SetReadDeadline(time.Now().Add(quicAckTimeout))
+	ackDecoder := json.NewDecoder(stream)
+	if err := ackDecoder.Decode(&ack); err != nil {
 		return nil, fmt.Errorf("failed to receive server acknowledgment: %w", err)
 	}
 
@@ -171,18 +174,14 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	}
 
 	startTime := time.Now()
-	bytesSent := int64(0)
-	latencies := make([]float64, 0)
-	lastProgressUpdate := startTime
+	sendDuration := time.Duration(testReq.Duration) * time.Second
 
+	var mu sync.Mutex
+	bytesSent := int64(0)
+	latencies := make([]float64, 0, 1024)
 	var intervalMetrics []common.IntervalMetric
-	var intervalMutex sync.Mutex
-	var lastIntervalTime time.Time = startTime
-	var lastIntervalBytes int64 = 0
-	var lastIntervalLatencies []float64
 
 	monitoringInterval := effectiveMonitoringInterval(testReq)
-
 	intervalDone := make(chan bool)
 	var intervalDoneOnce sync.Once
 	stopInterval := func() { intervalDoneOnce.Do(func() { close(intervalDone) }) }
@@ -191,56 +190,48 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	go func() {
 		intervalTicker := time.NewTicker(monitoringInterval)
 		defer intervalTicker.Stop()
+		lastIntervalTime := startTime
+		var lastIntervalBytes int64
+		lastLatencyIdx := 0
 
 		for {
 			select {
 			case <-intervalDone:
 				return
 			case <-intervalTicker.C:
-				intervalMutex.Lock()
+				mu.Lock()
 				now := time.Now()
 				intervalDuration := now.Sub(lastIntervalTime).Seconds()
-
 				if intervalDuration > 0 {
 					intervalBytes := bytesSent - lastIntervalBytes
-					intervalThroughput := common.BytesToMbps(intervalBytes, intervalDuration)
-
 					var intervalLatency, intervalJitter float64
-					if len(latencies) > len(lastIntervalLatencies) {
-						newLatencies := latencies[len(lastIntervalLatencies):]
-						if len(newLatencies) > 0 {
-							var sum float64
-							for _, lat := range newLatencies {
-								sum += lat
-							}
-							intervalLatency = sum / float64(len(newLatencies))
 
-							if len(newLatencies) >= 2 {
-								_, _, _, _, _, intervalJitter = common.CalculateJitterStatistics(newLatencies)
-							}
+					if newLatencies := latencies[lastLatencyIdx:]; len(newLatencies) > 0 {
+						var sum float64
+						for _, lat := range newLatencies {
+							sum += lat
+						}
+						intervalLatency = sum / float64(len(newLatencies))
+						if len(newLatencies) >= 2 {
+							_, intervalJitter, _, _, _, _ = common.CalculateJitterStatistics(newLatencies)
 						}
 					}
-
-					metric := common.IntervalMetric{
+					intervalMetrics = append(intervalMetrics, common.IntervalMetric{
 						Timestamp:  now,
-						Throughput: intervalThroughput,
+						Throughput: common.BytesToMbps(intervalBytes, intervalDuration),
 						Latency:    intervalLatency,
 						Jitter:     intervalJitter,
 						BytesSent:  intervalBytes,
-					}
-					intervalMetrics = append(intervalMetrics, metric)
-
+					})
 					lastIntervalTime = now
 					lastIntervalBytes = bytesSent
-					lastIntervalLatencies = make([]float64, len(latencies))
-					copy(lastIntervalLatencies, latencies)
+					lastLatencyIdx = len(latencies)
 				}
-				intervalMutex.Unlock()
+				mu.Unlock()
 			}
 		}
 	}()
 
-	// Initialize progress callback if provided
 	if progressCallback != nil {
 		progressCallback(common.TestProgress{
 			TestType:    common.QUICTest,
@@ -251,158 +242,191 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second)
-	defer cancel()
-
-	for {
-		select {
-		case <-ctx.Done():
-			// Stop interval sampling
-			stopInterval()
-
-			// Take a consistent snapshot of the counters shared with the
-			// interval goroutine.
-			intervalMutex.Lock()
-			sentBytes := bytesSent
-			latenciesSnapshot := append([]float64(nil), latencies...)
-			metricsSnapshot := append([]common.IntervalMetric(nil), intervalMetrics...)
-			intervalMutex.Unlock()
-
-			iqlog.Debugf("QUIC: Test completed, sent %d bytes", sentBytes)
-
-			// Final progress update
-			if progressCallback != nil {
-				progressCallback(common.TestProgress{
-					TestType:    common.QUICTest,
-					TestSize:    testReq.Size,
-					Progress:    100.0,
-					ElapsedTime: time.Since(startTime).Seconds(),
-					BytesSent:   sentBytes,
-					Status:      "finishing",
-				})
+	ackReader := bufio.NewReader(io.MultiReader(ackDecoder.Buffered(), stream))
+	_ = stream.SetReadDeadline(startTime.Add(sendDuration + quicAckTimeout))
+	resultCh := make(chan *common.TestResult, 1)
+	readErrCh := make(chan error, 1)
+	go func() {
+		if err := common.SkipJSONLineTail(ackReader); err != nil {
+			readErrCh <- err
+			return
+		}
+		hdr := make([]byte, common.QUICAckLen)
+		for {
+			if _, err := io.ReadFull(ackReader, hdr); err != nil {
+				readErrCh <- err
+				return
 			}
-
-			endMarker := struct {
-				End bool `json:"end"`
-			}{
-				End: true,
-			}
-			if err := json.NewEncoder(stream).Encode(endMarker); err != nil {
-				return nil, fmt.Errorf("failed to send end marker: %w", err)
-			}
-
-			_ = stream.SetReadDeadline(time.Now().Add(quicAckTimeout))
-			var result common.TestResult
-			if err := json.NewDecoder(stream).Decode(&result); err != nil {
-				return nil, fmt.Errorf("failed to receive test result: %w", err)
-			}
-
-			result.Type = common.QUICTest
-			result.Size = testReq.Size
-			result.BytesSent = sentBytes
-			result.RequestSize = int64(dataSize)
-			result.StartTime = startTime
-			result.EndTime = time.Now()
-			result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
-
-			result.IntervalMetrics = metricsSnapshot
-
-			switch {
-			case len(metricsSnapshot) > 0:
-				minThroughput, medianThroughput, maxThroughput, minLatency, avgLatency, maxLatency := common.CalculateIntervalStatistics(metricsSnapshot)
-				result.MinThroughput = minThroughput
-				result.MaxThroughput = maxThroughput
-				result.MeanThroughput = common.BytesToMbps(sentBytes, result.Duration)
-				result.MedianThroughput = medianThroughput
-				result.MinLatency = minLatency
-				result.MeanLatency = avgLatency
-				result.MaxLatency = maxLatency
-
-			default:
-				throughput := common.BytesToMbps(sentBytes, result.Duration)
-				result.MinThroughput = throughput
-				result.MeanThroughput = throughput
-				result.MedianThroughput = throughput
-				result.MaxThroughput = throughput
-			}
-
-			// Latency statistics over the raw per-message samples (the
-			// interval-based figures were means of means and never set the
-			// median, and vanished when no interval elapsed).
-			if len(latenciesSnapshot) > 0 {
-				result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(latenciesSnapshot)
-			}
-			if len(latenciesSnapshot) >= 2 {
-				result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latenciesSnapshot)
-			}
-
-			return &result, nil
-
-		default:
-			packetWithTimestamp := struct {
-				Timestamp int64  `json:"timestamp"`
-				Data      []byte `json:"data"`
-			}{
-				Timestamp: time.Now().UnixNano(),
-				Data:      data,
-			}
-
-			if err := json.NewEncoder(stream).Encode(packetWithTimestamp); err != nil {
-				return nil, fmt.Errorf("failed to send data: %w", err)
-			}
-
-			var ack struct {
-				Received  int64 `json:"received"`
-				Timestamp int64 `json:"timestamp"`
-			}
-			// Bound the ack wait so a stalled server cannot hold the test
-			// open past its duration.
-			_ = stream.SetReadDeadline(time.Now().Add(quicAckTimeout))
-			if err := json.NewDecoder(stream).Decode(&ack); err != nil {
-				return nil, fmt.Errorf("failed to receive ack: %w", err)
-			}
-
-			rtt := float64(time.Now().UnixNano()-packetWithTimestamp.Timestamp) / float64(time.Millisecond)
-
-			// The interval goroutine reads these under the same lock, so
-			// updates must be synchronized too.
-			intervalMutex.Lock()
-			bytesSent += int64(len(data))
-			latencies = append(latencies, rtt)
-			intervalMutex.Unlock()
-
-			// Update progress every 100ms
-			if progressCallback != nil && time.Since(lastProgressUpdate) > 100*time.Millisecond {
-				elapsed := time.Since(startTime).Seconds()
-				progress := (elapsed / float64(testReq.Duration)) * 100.0
-				if progress > 100.0 {
-					progress = 100.0
+			first := binary.BigEndian.Uint64(hdr[0:8])
+			second := binary.BigEndian.Uint64(hdr[8:16])
+			if first == common.QUICResultMarker {
+				if second > common.MaxQUICResultBytes {
+					readErrCh <- fmt.Errorf("result frame of %d bytes exceeds the limit", second)
+					return
 				}
-				intervalMutex.Lock()
-				sentBytes := bytesSent
-				intervalMutex.Unlock()
-				currentRate := common.BytesToMbps(sentBytes, elapsed)
-
-				progressCallback(common.TestProgress{
-					TestType:    common.QUICTest,
-					TestSize:    testReq.Size,
-					Progress:    progress,
-					ElapsedTime: elapsed,
-					CurrentRate: currentRate,
-					BytesSent:   sentBytes,
-					Status:      "running",
-				})
-				lastProgressUpdate = time.Now()
+				body := make([]byte, second)
+				if _, err := io.ReadFull(ackReader, body); err != nil {
+					readErrCh <- err
+					return
+				}
+				var result common.TestResult
+				if err := json.Unmarshal(body, &result); err != nil {
+					readErrCh <- fmt.Errorf("malformed result: %w", err)
+					return
+				}
+				resultCh <- &result
+				return
 			}
-			// No pause here: the exchange is already stop-and-wait, and a
-			// fixed 10 ms sleep per round trip capped the measured rate.
+			rtt := float64(time.Now().UnixNano()-int64(second)) / float64(time.Millisecond)
+			mu.Lock()
+			latencies = append(latencies, rtt)
+			mu.Unlock()
+		}
+	}()
+
+	chunkSize := len(data)
+	if chunkSize > common.QUICMaxFrameChunk {
+		chunkSize = common.QUICMaxFrameChunk
+	}
+	frame := make([]byte, common.QUICFrameHeaderLen+chunkSize)
+	binary.BigEndian.PutUint32(frame[4:8], 0)
+
+	ctx, cancel := context.WithDeadline(c.baseContext(), startTime.Add(sendDuration))
+	defer cancel()
+	lastProgressUpdate := startTime
+
+	offset := 0
+	for ctx.Err() == nil {
+		piece := data[offset:]
+		if len(piece) > chunkSize {
+			piece = piece[:chunkSize]
+		}
+		binary.BigEndian.PutUint32(frame[0:4], uint32(len(piece)))
+		binary.BigEndian.PutUint64(frame[8:16], uint64(time.Now().UnixNano()))
+		copy(frame[common.QUICFrameHeaderLen:], piece)
+		wireFrame := frame[:common.QUICFrameHeaderLen+len(piece)]
+
+		_ = stream.SetWriteDeadline(time.Now().Add(quicAckTimeout))
+		if _, err := stream.Write(wireFrame); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return nil, fmt.Errorf("failed to send data: %w (a server older than this client does not speak the framed QUIC protocol)", err)
+		}
+		mu.Lock()
+		bytesSent += int64(len(piece))
+		sentSoFar := bytesSent
+		mu.Unlock()
+
+		offset += len(piece)
+		if offset >= len(data) {
+			offset = 0
+		}
+
+		select {
+		case err := <-readErrCh:
+			return nil, fmt.Errorf("failed to receive ack: %w", err)
+		default:
+		}
+
+		if progressCallback != nil && time.Since(lastProgressUpdate) > 100*time.Millisecond {
+			elapsed := time.Since(startTime).Seconds()
+			progress := 0.0
+			if testReq.Duration > 0 {
+				progress = math.Min(100, elapsed/float64(testReq.Duration)*100)
+			}
+			progressCallback(common.TestProgress{
+				TestType:    common.QUICTest,
+				TestSize:    testReq.Size,
+				Progress:    progress,
+				ElapsedTime: elapsed,
+				CurrentRate: common.BytesToMbps(sentSoFar, elapsed),
+				BytesSent:   sentSoFar,
+				Status:      "running",
+			})
+			lastProgressUpdate = time.Now()
 		}
 	}
-}
 
-func effectiveMonitoringInterval(testReq *common.TestRequest) time.Duration {
-	if testReq.MonitoringInterval <= 0 {
-		return time.Second
+	sendEnd := time.Now()
+	stopInterval()
+
+	mu.Lock()
+	sentBytes := bytesSent
+	metricsSnapshot := append([]common.IntervalMetric(nil), intervalMetrics...)
+	mu.Unlock()
+
+	iqlog.Debugf("QUIC: Test completed, sent %d bytes", sentBytes)
+
+	if progressCallback != nil {
+		progressCallback(common.TestProgress{
+			TestType:    common.QUICTest,
+			TestSize:    testReq.Size,
+			Progress:    100.0,
+			ElapsedTime: sendEnd.Sub(startTime).Seconds(),
+			BytesSent:   sentBytes,
+			Status:      "finishing",
+		})
 	}
-	return time.Duration(testReq.MonitoringInterval) * time.Second
+
+	endFrame := make([]byte, common.QUICFrameHeaderLen)
+	binary.BigEndian.PutUint32(endFrame[4:8], common.QUICFrameFlagEnd)
+	binary.BigEndian.PutUint64(endFrame[8:16], uint64(time.Now().UnixNano()))
+	_ = stream.SetWriteDeadline(time.Now().Add(quicAckTimeout))
+	if _, err := stream.Write(endFrame); err != nil {
+		return nil, fmt.Errorf("failed to send end marker: %w", err)
+	}
+
+	var result *common.TestResult
+	select {
+	case result = <-resultCh:
+	case err := <-readErrCh:
+		return nil, fmt.Errorf("failed to receive test result: %w", err)
+	case <-time.After(quicAckTimeout):
+		return nil, fmt.Errorf("timed out waiting for the test result")
+	}
+
+	serverBytes, serverDuration := result.BytesReceived, result.Duration
+	mu.Lock()
+	latenciesSnapshot := append([]float64(nil), latencies...)
+	mu.Unlock()
+
+	result.Type = common.QUICTest
+	result.Size = testReq.Size
+	result.BytesSent = sentBytes
+	result.RequestSize = int64(dataSize)
+	result.StartTime = startTime
+	result.EndTime = sendEnd
+	result.Duration = sendEnd.Sub(startTime).Seconds()
+	result.IntervalMetrics = metricsSnapshot
+
+	mean := common.BytesToMbps(sentBytes, result.Duration)
+	if serverBytes > 0 && serverDuration > 0 {
+		mean = common.BytesToMbps(serverBytes, serverDuration)
+	}
+	result.MeanThroughput = mean
+	switch {
+	case len(metricsSnapshot) > 0:
+		minThroughput, _, maxThroughput, _, _, _ := common.CalculateIntervalStatistics(metricsSnapshot)
+		result.MinThroughput = minThroughput
+		result.MaxThroughput = maxThroughput
+
+		result.MedianThroughput = medianIntervalThroughput(metricsSnapshot)
+
+	default:
+		result.MinThroughput = mean
+		result.MedianThroughput = mean
+		result.MaxThroughput = mean
+	}
+
+	if len(latenciesSnapshot) > 0 {
+		result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(latenciesSnapshot)
+	}
+	if len(latenciesSnapshot) >= 2 {
+		result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(latenciesSnapshot)
+	}
+
+	result.Direction = common.DirectionUpload
+
+	return result, nil
 }

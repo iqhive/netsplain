@@ -4,10 +4,12 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
-func aggregateTCPUploads(streams []common.TestResult, intervals []common.IntervalMetric, size common.TestSize, parallel int, requestSize int64) common.TestResult {
+func aggregateTCPStreams(streams []common.TestResult, intervals []common.IntervalMetric, d common.Direction, testType common.TestType, size common.TestSize, parallel int, requestSize int64) common.TestResult {
 	var total common.TestResult
+	var throughputs []float64
 	var latencies []float64
 	var ttfbs []float64
+	receiverKnown := true
 
 	for i := range streams {
 		r := &streams[i]
@@ -19,7 +21,11 @@ func aggregateTCPUploads(streams []common.TestResult, intervals []common.Interva
 		}
 		total.BytesSent += r.BytesSent
 		total.BytesReceived += r.BytesReceived
+		if r.BytesReceived <= 0 {
+			receiverKnown = false
+		}
 
+		throughputs = append(throughputs, r.MeanThroughput)
 		if r.MeanLatency > 0 {
 			latencies = append(latencies, r.MeanLatency)
 		}
@@ -48,10 +54,10 @@ func aggregateTCPUploads(streams []common.TestResult, intervals []common.Interva
 		}
 	}
 
-	total.Type = common.TCPTest
+	total.Type = testType
 	total.Size = size
 	total.Parallel = parallel
-	total.Direction = common.DirectionUpload
+	total.Direction = d
 	if requestSize > 0 {
 		total.RequestSize = requestSize
 	}
@@ -59,7 +65,14 @@ func aggregateTCPUploads(streams []common.TestResult, intervals []common.Interva
 	total.Duration = total.EndTime.Sub(total.StartTime).Seconds()
 	total.IntervalMetrics = intervals
 
-	aggregate := common.BytesToMbps(total.BytesSent, total.Duration)
+	aggregate := sumFloat64(throughputs)
+	if !receiverKnown {
+		moved := total.BytesSent
+		if d == common.DirectionDownload {
+			moved = total.BytesReceived
+		}
+		aggregate = common.BytesToMbps(moved, total.Duration)
+	}
 	total.MeanThroughput = aggregate
 
 	switch {
@@ -83,4 +96,25 @@ func aggregateTCPUploads(streams []common.TestResult, intervals []common.Interva
 	}
 
 	return total
+}
+
+func applyFastOpenAggregate(total *common.TestResult, streams []common.TestResult) {
+	for i := range streams {
+		r := &streams[i]
+		total.FastOpenDataSent += r.FastOpenDataSent
+		if r.FastOpenSuccessful {
+			total.FastOpenSuccessful = true
+		}
+		if total.MTU == 0 && r.MTU > 0 {
+			total.MTU = r.MTU
+		}
+	}
+}
+
+func sumFloat64(values []float64) float64 {
+	var sum float64
+	for _, v := range values {
+		sum += v
+	}
+	return sum
 }

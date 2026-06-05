@@ -42,7 +42,7 @@ func startQUICServer(t *testing.T) (*quic.Listener, int) {
 			if err != nil {
 				return
 			}
-			go func(s quic.Connection) {
+			go func(s *quic.Conn) {
 				defer func() {
 					if err := s.CloseWithError(0, "closed"); err != nil {
 						t.Logf("Error closing QUIC connection: %v", err)

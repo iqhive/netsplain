@@ -1,0 +1,163 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/tls"
+	"errors"
+	"net"
+	"runtime"
+	"sync"
+	"time"
+
+	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/netsplain/pkg/common"
+)
+
+// tcpDownloadWriteTimeout bounds each server write of the download leg. It
+// mirrors the client's per-write timeout on the upload leg, so a peer that
+// stops reading is cut off in the same time whichever way the data flows.
+const tcpDownloadWriteTimeout = 10 * time.Second
+
+// tcpRetransmitMethodServer labels retransmission counts read from the
+// server's own socket, so a report can tell them from the client's.
+const tcpRetransmitMethodServer = "tcp_info (server)"
+
+func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testType common.TestType, durationSec int) {
+	_ = conn.SetReadDeadline(time.Time{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		drainUntilEOF(conn, time.Duration(durationSec)*time.Second+closeDrainTimeout)
+	}()
+	defer wg.Wait()
+
+	hdr := make([]byte, common.FrameHeaderLen)
+
+	release, ok := s.acquireDownloadSlot(remoteIP(conn))
+	if !ok {
+		common.PutFrameHeader(hdr, 0, common.FrameFlagEnd|common.FrameFlagRefused, time.Now())
+		_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+		if _, err := conn.Write(hdr); err != nil {
+			iqlog.Debugf("TCP download refused-frame write to %s failed: %v", conn.RemoteAddr(), err)
+		}
+		halfCloseConn(conn)
+		return
+	}
+	defer release()
+
+	if p.BufferSize > 0 {
+		if tc := common.TCPConnOf(conn); tc != nil {
+			if err := tc.SetWriteBuffer(p.BufferSize * 1024); err != nil {
+				iqlog.Debugf("TCP download: set write buffer to %d KB failed: %v", p.BufferSize, err)
+			}
+		}
+	}
+
+	payloadLen := common.MaxTCPWriteSlice - common.FrameHeaderLen
+	if mss := common.TCPMaxSeg(conn); mss > 0 {
+		payloadLen = common.AlignBytesToMSS(common.MaxTCPWriteSlice, mss) - common.FrameHeaderLen
+	}
+	frame := make([]byte, common.FrameHeaderLen+payloadLen)
+	_, _ = rand.Read(frame[common.FrameHeaderLen:])
+
+	_, isTLS := conn.(*tls.Conn)
+	dlCtx := s.dlCtx
+	var bytesSent, frames int64
+	stalled, partial := false, false
+
+	start := time.Now()
+	phaseEnd := start.Add(time.Duration(durationSec) * time.Second)
+	for time.Now().Before(phaseEnd) && dlCtx.Err() == nil {
+		common.PutFrameHeader(frame, uint32(payloadLen), 0, time.Now())
+		if ok, part := writeTCPFrame(conn, frame, isTLS); !ok {
+			stalled, partial = true, part
+			break
+		}
+		bytesSent += int64(payloadLen)
+		frames++
+	}
+	end := time.Now()
+
+	outcome := "completed"
+	if stalled {
+		outcome = "stalled"
+	}
+	iqlog.Debugf("TCP download to %s %s: %d frames, %d bytes in %.2fs", conn.RemoteAddr(), outcome, frames, bytesSent,
+		end.Sub(start).Seconds())
+
+	if stalled {
+		_ = conn.SetReadDeadline(time.Now())
+	}
+	if partial {
+		return
+	}
+
+	common.PutFrameHeader(hdr, 0, common.FrameFlagEnd, end)
+	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+	if _, err := conn.Write(hdr); err != nil {
+		iqlog.Debugf("TCP download end-frame write to %s failed: %v", conn.RemoteAddr(), err)
+		return
+	}
+
+	kb, _ := common.TCPSendBufferKB(conn)
+	result := common.TestResult{
+		Type:                     testType,
+		Size:                     p.Size,
+		Parallel:                 p.Parallel,
+		Direction:                common.DirectionDownload,
+		StartTime:                start,
+		EndTime:                  end,
+		Duration:                 end.Sub(start).Seconds(),
+		BytesSent:                bytesSent,
+		PacketsSent:              frames,
+		RequestSize:              int64(payloadLen),
+		MTUHint:                  p.MTUHint,
+		TCPSendBufferKB:          kb,
+		TCPSendBufferIsOSDefault: p.BufferSize <= 0,
+	}
+	if runtime.GOOS == "linux" {
+		retrans := common.TCPTotalRetrans(conn)
+		result.TCPTotalRetransmissions = retrans
+		result.TCPRetransmissions = retrans
+		result.TCPRetransmitMethod = tcpRetransmitMethodServer
+	}
+	if stalled {
+		result.Aborted = "write-stalled"
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+	if err := common.WriteResultFrame(conn, &result); err != nil {
+		iqlog.Debugf("TCP download result-frame write to %s failed: %v", conn.RemoteAddr(), err)
+	}
+	halfCloseConn(conn)
+}
+
+// writeTCPFrame writes frame completely under per-write deadlines. ok is
+// false when it could not; partial then says whether some of the frame
+// reached the socket, in which case the stream is no longer frame-aligned
+// and nothing further may be written on it.
+//
+// A plain TCP write that timed out after making progress is resumed from
+// where it stopped: the peer is slow rather than gone, and because the
+// client parses by length a frame must be finished or abandoned, never
+// followed by a fresh header. crypto/tls makes a write timeout permanent
+// (every later Write fails at once), so there the first timeout ends the
+// leg, as does a timeout with no progress at all.
+func writeTCPFrame(conn net.Conn, frame []byte, isTLS bool) (ok, partial bool) {
+	written := 0
+	for written < len(frame) {
+		_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+		n, err := conn.Write(frame[written:])
+		written += n
+		if err == nil {
+			continue
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() && !isTLS && n > 0 {
+			continue
+		}
+		return false, written > 0 && written < len(frame)
+	}
+	return true, false
+}

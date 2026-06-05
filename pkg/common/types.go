@@ -99,7 +99,6 @@ type TestResult struct {
 	PacketsReordered int64   `json:"packets-reordered,omitempty"`
 	PacketLoss       float64 `json:"packet-loss-percent,omitempty"`
 
-	Corrupted        int64 `json:"corrupted-packets,omitempty"`
 	PayloadCorrupted int64 `json:"payload-corrupted-packets,omitempty"`
 
 	TCPSendBufferKB          int  `json:"tcp-send-buffer-kb,omitempty"`

@@ -1,32 +1,28 @@
-//go:build unix
+//go:build darwin || freebsd
 
 package server
 
 import (
 	"net"
-	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-const (
-	TCP_FASTOPEN = 23
-)
-
+// enableTCPFastOpenListener sets the platform's TCP_FASTOPEN option.
+// Darwin and FreeBSD use a boolean value rather than a queue length.
 func enableTCPFastOpenListener(listener net.Listener) error {
 	tcpListener, ok := listener.(*net.TCPListener)
 	if !ok {
-		return nil
+		return errNotTCPListener
 	}
-
 	rawConn, err := tcpListener.SyscallConn()
 	if err != nil {
 		return err
 	}
-
 	var syscallErr error
 	err = rawConn.Control(func(fd uintptr) {
-		syscallErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, TCP_FASTOPEN, 128)
+		syscallErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_FASTOPEN, 1)
 	})
-
 	if err != nil {
 		return err
 	}
@@ -35,4 +31,10 @@ func enableTCPFastOpenListener(listener net.Listener) error {
 
 func isTCPFastOpenSupported() bool {
 	return true
+}
+
+// tcpFastOpenAccepted has no portable kernel query on these platforms; the
+// caller falls back to its timing heuristic.
+func tcpFastOpenAccepted(conn net.Conn) (used bool, known bool) {
+	return false, false
 }

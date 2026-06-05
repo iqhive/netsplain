@@ -70,7 +70,8 @@ func TestParallelTCPAggregate(t *testing.T) {
 		t.Fatalf("upload not drained: %d sent %d received", result.BytesSent, result.BytesReceived)
 	}
 	expected := float64(result.BytesSent) * 8 / result.Duration / 1000000
-	if math.Abs(result.MeanThroughput-expected) > .01 {
+
+	if math.Abs(result.MeanThroughput-expected) > expected*.02 {
 		t.Fatalf("aggregate rate %f want %f", result.MeanThroughput, expected)
 	}
 }

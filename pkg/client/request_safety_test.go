@@ -91,11 +91,27 @@ func TestHTTPResponseSizeCapped(t *testing.T) {
 
 	c := NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", false, false, false, false, true, nil)
 
-	got := c.performHTTPRequest(http.MethodGet, srv.URL, nil)
+	got := c.performHTTPRequest(newHTTPTestClient(), http.MethodGet, srv.URL, nil)
 	if got.Error != nil {
 		t.Fatalf("performHTTPRequest failed: %v", got.Error)
 	}
 	if got.ResponseSize != maxHTTPResponseBodyBytes {
 		t.Errorf("expected response size capped at %d, got %d", maxHTTPResponseBodyBytes, got.ResponseSize)
+	}
+}
+
+// QUIC certificate verification must honor the configured verification policy.
+func TestQUICTLSConfigHonorsVerifyCert(t *testing.T) {
+	strict := NewClient("127.0.0.1", 0, 0, 0, 5202, 53, "8.8.8.8", false, false, false, true, true, nil)
+	if cfg := strict.quicTLSConfig(); !cfg.InsecureSkipVerify == false {
+		t.Errorf("tlsVerifyCert=true: expected InsecureSkipVerify=false, got %v", cfg.InsecureSkipVerify)
+	}
+
+	lax := NewClient("127.0.0.1", 0, 0, 0, 5202, 53, "8.8.8.8", false, false, false, false, true, nil)
+	if cfg := lax.quicTLSConfig(); cfg.InsecureSkipVerify != true {
+		t.Errorf("tlsVerifyCert=false: expected InsecureSkipVerify=true (self-signed test servers), got %v", cfg.InsecureSkipVerify)
+	}
+	if cfg := lax.quicTLSConfig(); len(cfg.NextProtos) != 1 || cfg.NextProtos[0] != "netsplain-quic" {
+		t.Errorf("expected netsplain-quic ALPN, got %v", cfg.NextProtos)
 	}
 }

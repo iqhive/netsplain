@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -11,65 +12,88 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
-// maxTCPWriteSlice bounds each write while a timed upload is active.
-const maxTCPWriteSlice = 256 * 1024
-
 // sendStopGrace is how long before the requested duration a stream stops
 // writing, so its half-close reaches the server before the server's own
 // timer fires.
-const tcpUploadWriteTimeout = 10 * time.Second
-
 const sendStopGrace = 200 * time.Millisecond
 
+// errSiblingStreamFailed is the cancellation cause used to abort the other
+// streams of a parallel run once one of them has failed.
+var errSiblingStreamFailed = errors.New("aborted: another parallel stream failed")
+
+// tcpPhaseCounters is the shared accounting of one leg (upload or download)
+// of a parallel TCP run. start is when the first stream began moving data
+// and end when the last one stopped; active counts streams currently in the
+// leg. The sampler uses them to skip connection setup and to close its last
+// interval at the moment the leg actually stopped.
+type tcpPhaseCounters struct {
+	bytes  int64
+	units  int64 // whole chunks sent (upload) or frames received (download)
+	start  time.Time
+	end    time.Time
+	active int
+}
+
 // tcpRunStats is the state one parallel TCP run shares between its streams
-// and the interval sampler. All fields are guarded by mu.
+// and the interval sampler, kept per direction so the two legs of a
+// bidirectional run never mix into one series. All fields are guarded by mu.
 type tcpRunStats struct {
-	mu          sync.Mutex
-	bytesSent   int64
-	packetsSent int64
-	// sendStart is when the first stream began writing and sendEnd when the
-	// last one stopped; activeSenders counts streams currently writing. The
-	// sampler uses them to skip connection setup and to close its last
-	// interval at the moment sending actually stopped.
-	sendStart     time.Time
-	sendEnd       time.Time
-	activeSenders int
+	mu   sync.Mutex
+	up   tcpPhaseCounters
+	down tcpPhaseCounters
 }
 
-func (s *tcpRunStats) senderStarted(now time.Time) {
-	s.mu.Lock()
-	if s.sendStart.IsZero() || now.Before(s.sendStart) {
-		s.sendStart = now
+// phase returns the counters for d; mu must be held.
+func (s *tcpRunStats) phase(d common.Direction) *tcpPhaseCounters {
+	if d == common.DirectionDownload {
+		return &s.down
 	}
-	s.activeSenders++
+	return &s.up
+}
+
+func (s *tcpRunStats) started(d common.Direction, now time.Time) {
+	s.mu.Lock()
+	p := s.phase(d)
+	if p.start.IsZero() || now.Before(p.start) {
+		p.start = now
+	}
+	p.active++
 	s.mu.Unlock()
 }
 
-func (s *tcpRunStats) senderStopped(now time.Time) {
+func (s *tcpRunStats) stopped(d common.Direction, now time.Time) {
 	s.mu.Lock()
-	s.activeSenders--
-	if now.After(s.sendEnd) {
-		s.sendEnd = now
+	p := s.phase(d)
+	p.active--
+	if now.After(p.end) {
+		p.end = now
 	}
 	s.mu.Unlock()
 }
 
-func (s *tcpRunStats) add(n int64, chunkDone bool) {
+func (s *tcpRunStats) add(d common.Direction, n int64, unitDone bool) {
 	s.mu.Lock()
-	s.bytesSent += n
-	if chunkDone {
-		s.packetsSent++
+	p := s.phase(d)
+	p.bytes += n
+	if unitDone {
+		p.units++
 	}
 	s.mu.Unlock()
+}
+
+// snapshot returns a consistent copy of d's counters for the sampler.
+func (s *tcpRunStats) snapshot(d common.Direction) tcpPhaseCounters {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return *s.phase(d)
 }
 
 // tcpUploadOutcome is what uploadTCPStream reports for one stream.
 type tcpUploadOutcome struct {
-	firstWrite time.Time
-	bytesSent  int64
-	sendStart  time.Time
-	sendEnd    time.Time
-	// stalled is set when a write made no progress for tcpUploadWriteTimeout and
+	bytesSent int64
+	sendStart time.Time
+	sendEnd   time.Time
+	// stalled is set when a write made no progress for writeTimeout and
 	// sending was therefore stopped early.
 	stalled bool
 }
@@ -86,18 +110,10 @@ func halfClose(conn net.Conn) {
 	}
 }
 
-// uploadTCPStream streams sendChunk over conn until sendStopGrace before
-// durationSec has elapsed (or ctx is cancelled: an auto-mode plateau or a
-// sibling stream's failure), then half-closes the connection so the server
-// reports its result immediately. It writes bounded, MSS-aligned slices,
-// caps every write deadline at the end of the send window, and accounts
-// partial writes, so a slow link is neither declared stalled nor left with a
-// write in flight when the server closes. A zero durationSec sends until
-// ctx is done.
 func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss int, durationSec int, stats *tcpRunStats, onProgress func(bytesSent int64)) (tcpUploadOutcome, error) {
 	var out tcpUploadOutcome
 
-	slice := maxTCPWriteSlice
+	slice := common.MaxTCPWriteSlice
 	if mss > 0 {
 		if aligned := (slice / mss) * mss; aligned > 0 {
 			slice = aligned
@@ -113,14 +129,10 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 		defer cancel()
 	}
 
-	// crypto/tls leaves the connection unusable after a timed-out write (a
-	// partial record cannot be resumed and the peer sees a bad record MAC),
-	// so a TLS write is never clipped to the send window: the bounded slice
-	// keeps the overshoot small, and a real stall ends the stream.
 	_, isTLS := conn.(*tls.Conn)
 
 	out.sendStart = time.Now()
-	stats.senderStarted(out.sendStart)
+	stats.started(common.DirectionUpload, out.sendStart)
 	lastProgress := out.sendStart
 	offset := 0
 
@@ -130,37 +142,32 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 		if len(piece) > slice {
 			piece = piece[:slice]
 		}
-		deadline := time.Now().Add(tcpUploadWriteTimeout)
+		deadline := time.Now().Add(writeTimeout)
 		if !isTLS && !dataDeadline.IsZero() && dataDeadline.Before(deadline) {
 			deadline = dataDeadline
 		}
 		_ = conn.SetWriteDeadline(deadline)
 
 		n, err := conn.Write(piece)
-		if n > 0 && out.firstWrite.IsZero() {
-			out.firstWrite = time.Now()
-		}
 		out.bytesSent += int64(n)
 		offset += n
 		chunkDone := offset >= len(sendChunk)
 		if chunkDone {
 			offset = 0
 		}
-		stats.add(int64(n), chunkDone)
+		stats.add(common.DirectionUpload, int64(n), chunkDone)
 
 		if err != nil {
 			if dataCtx.Err() != nil || (!dataDeadline.IsZero() && !time.Now().Before(dataDeadline)) {
-				// The send window closed while this write was in flight:
-				// that is the normal end of sending, not a failure.
 				break
 			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				if isTLS {
-					sendErr = fmt.Errorf("write stalled for %v: %w", tcpUploadWriteTimeout, err)
+					sendErr = fmt.Errorf("write stalled for %v: %w", writeTimeout, err)
 					break
 				}
 				if n > 0 {
-					continue // slow but alive: progress was made within the deadline
+					continue
 				}
 				out.stalled = true
 				break
@@ -176,22 +183,19 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 	}
 
 	out.sendEnd = time.Now()
-	stats.senderStopped(out.sendEnd)
+	stats.stopped(common.DirectionUpload, out.sendEnd)
 	_ = conn.SetWriteDeadline(time.Time{})
 	if sendErr != nil {
 		return out, sendErr
 	}
-	// Signal completion to the receiver.
+
 	halfClose(conn)
 	return out, nil
 }
 
-// applyClientWindow records the local send interval and uses the delivered byte count when available.
 func applyClientWindow(result *common.TestResult, out tcpUploadOutcome, requestSize int64) {
 	serverBytes, serverDuration := result.BytesReceived, result.Duration
 
-	// Client-clock timestamps: the server's are on another clock and mixing
-	// the two skewed the aggregate duration.
 	result.StartTime = out.sendStart
 	result.EndTime = out.sendEnd
 	result.Duration = out.sendEnd.Sub(out.sendStart).Seconds()
@@ -210,4 +214,43 @@ func applyClientWindow(result *common.TestResult, out tcpUploadOutcome, requestS
 	result.MeanThroughput = throughput
 	result.MedianThroughput = throughput
 	result.MaxThroughput = throughput
+}
+
+func applyClientReceiveWindow(srv *common.TestResult, out tcpDownloadOutcome, phaseStart time.Time, testReq *common.TestRequest) common.TestResult {
+	down := common.TestResult{
+		Type:          testReq.TestType,
+		Size:          testReq.Size,
+		Parallel:      testReq.Parallel,
+		Direction:     common.DirectionDownload,
+		StartTime:     out.recvStart,
+		EndTime:       out.recvEnd,
+		Duration:      out.recvEnd.Sub(out.recvStart).Seconds(),
+		BytesReceived: out.bytesReceived,
+	}
+	if srv != nil {
+		down.BytesSent = srv.BytesSent
+		down.PacketsSent = srv.PacketsSent
+		down.RequestSize = srv.RequestSize
+		down.TCPSendBufferKB = srv.TCPSendBufferKB
+		down.TCPSendBufferIsOSDefault = srv.TCPSendBufferIsOSDefault
+		down.TCPRetransmissions = srv.TCPRetransmissions
+		down.TCPTotalRetransmissions = srv.TCPTotalRetransmissions
+		down.TCPFastRetransmissions = srv.TCPFastRetransmissions
+		down.TCPTimeoutRetransmissions = srv.TCPTimeoutRetransmissions
+		down.TCPRTOTimeouts = srv.TCPRTOTimeouts
+		down.TCPRTORecoveries = srv.TCPRTORecoveries
+		down.TCPRTORecoveryTime = srv.TCPRTORecoveryTime
+		down.TCPRetransmitMethod = srv.TCPRetransmitMethod
+		down.Aborted = srv.Aborted
+	}
+	if !out.firstByte.IsZero() {
+		down.TimeToFirstByte = out.firstByte.Sub(phaseStart).Seconds() * 1000
+	}
+
+	throughput := common.BytesToMbps(out.bytesReceived, down.Duration)
+	down.MinThroughput = throughput
+	down.MeanThroughput = throughput
+	down.MedianThroughput = throughput
+	down.MaxThroughput = throughput
+	return down
 }

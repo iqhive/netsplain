@@ -197,7 +197,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		init := struct {
 			Type common.TestType `json:"type"`
 		}{
-			Type: common.QUICTest,
+			Type: common.QUICEchoTest,
 		}
 		if err := probes.handshake(init); err != nil {
 			return nil, fmt.Errorf("failed to init quic echo: %w", err)
@@ -951,6 +951,7 @@ func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestReque
 
 	_ = json.NewEncoder(stream).Encode(map[string]any{
 		"type":     common.QUICTest,
+		"mode":     common.QUICSinkMode,
 		"size":     common.LargeTest,
 		"parallel": 1,
 		"duration": 3600,
