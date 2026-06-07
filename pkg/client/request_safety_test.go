@@ -100,6 +100,24 @@ func TestHTTPResponseSizeCapped(t *testing.T) {
 	}
 }
 
+// Only six-bit DSCP values may reach the socket options.
+func TestRunSingleQoSTestRejectsInvalidDSCP(t *testing.T) {
+	c := NewClient("127.0.0.1", 0, 0, 5201, 0, 53, "8.8.8.8", false, false, false, false, true, nil)
+
+	testReq := common.ConfigToTestRequest("127.0.0.1", 0, 0, 5201, 0, 53, "8.8.8.8", false, false, false, false, true, nil)
+	testReq.Duration = 1
+	testReq.Bandwidth = 10
+	for _, dscp := range []int{-1, 64, 100, 1000} {
+		result, err := c.runSingleQoSTest(testReq, dscp)
+		if err == nil {
+			t.Errorf("DSCP %d: expected error, got result %+v", dscp, result)
+		}
+		if result != nil {
+			t.Errorf("DSCP %d: expected nil result on validation failure", dscp)
+		}
+	}
+}
+
 // QUIC certificate verification must honor the configured verification policy.
 func TestQUICTLSConfigHonorsVerifyCert(t *testing.T) {
 	strict := NewClient("127.0.0.1", 0, 0, 0, 5202, 53, "8.8.8.8", false, false, false, true, true, nil)

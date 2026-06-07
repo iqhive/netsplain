@@ -229,6 +229,35 @@ func TestEnhancedQoSDSCPMatchColumn(t *testing.T) {
 			wantAbsent: []string{"│ burst", "All DSCP values matched: yes"},
 		},
 		{
+			name: "burst-only stats render per-DSCP rows with dash traffic",
+			qosResults: map[string]interface{}{
+				"burst": burstPayload([]DSCPMatchStat{
+					{DSCP: 8, Sent: 21, Received: 20, Matched: 20},
+					{DSCP: 46, Sent: 21, Received: 21, Matched: 21},
+				}, true),
+			},
+			wantSubs: []string{
+				"│ 8       │ -       │ -           │ -           │ -           │ -           │ OK          │ 20/21       │",
+				"│ 46      │ -       │ -           │ -           │ -           │ -           │ OK          │ 21/21       │",
+				"All DSCP values matched: yes",
+			},
+			wantAbsent: []string{"N/A", "│ burst"},
+		},
+		{
+			name: "traffic and stats merge into one row; traffic without stat shows dash match",
+			qosResults: map[string]interface{}{
+				"burst":   burstPayload([]DSCPMatchStat{{DSCP: 46, Sent: 21, Received: 21, Matched: 21}}, true),
+				"dscp_46": dscpRow(21, 94.5, 0.0, 1.25, 0.1, false),
+				"dscp_8":  dscpRow(20, 88.2, 1.0, 2.5, 0.2, false),
+			},
+			wantSubs: []string{
+				"│ 46      │ 21      │ 94.50       │ 0.00        │ 1.25        │ 0.10        │ OK          │ 21/21       │",
+
+				"│ 8       │ 20      │ 88.20       │ 1.00        │ 2.50        │ 0.20        │ OK          │ -           │",
+			},
+			wantAbsent: []string{"│ burst"},
+		},
+		{
 			name: "wrong-typed dscp_match skips MATCH column entirely",
 			qosResults: map[string]interface{}{
 				"burst":   burstPayload("garbage", true),

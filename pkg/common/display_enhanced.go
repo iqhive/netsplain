@@ -292,14 +292,7 @@ func printPerDSCPClassTable(result TestResult) {
 
 	switch {
 	case hasMatch:
-		for key, value := range result.QoSResults {
-			if dscpData, ok := value.(map[string]interface{}); ok {
-				if hasMatch && key == "burst" {
-					continue // aggregate container, not a per-DSCP class
-				}
-				printPerDSCPRow(key, dscpData, matchStats, hasMatch)
-			}
-		}
+		printPerDSCPMatchRows(result.QoSResults, matchStats)
 
 	default:
 
@@ -318,6 +311,40 @@ func printPerDSCPClassTable(result TestResult) {
 	}
 
 	printPerDSCPFooter(hasMatch, result.QoSResults)
+}
+
+// printPerDSCPMatchRows renders the per-DSCP rows when wire-match statistics
+// are present: one row per DSCP value known to the payload, ascending for
+// deterministic output. A DSCP with dscp_N traffic data merges it into the
+// traffic columns; a stats-only DSCP (burst mode carries no dscp_N entries)
+// renders "-" for traffic and keeps its DSCP/MATCH cells. The burst
+// container itself is suppressed — it is an aggregate, not a per-DSCP class.
+func printPerDSCPMatchRows(qosResults map[string]interface{}, matchStats map[int]DSCPMatchStat) {
+	traffic := make(map[int]map[string]interface{})
+	for key, value := range qosResults {
+		if key == "burst" {
+			continue
+		}
+		dscpData, ok := value.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if dscpVal, err := strconv.Atoi(strings.TrimPrefix(key, "dscp_")); err == nil {
+			traffic[dscpVal] = dscpData
+		}
+	}
+
+	for dscpVal := 0; dscpVal <= 63; dscpVal++ {
+		_, hasStat := matchStats[dscpVal]
+		data, hasData := traffic[dscpVal]
+		if !hasStat && !hasData {
+			continue
+		}
+		if !hasData {
+			data = nil
+		}
+		printPerDSCPRow(fmt.Sprintf("dscp_%d", dscpVal), data, matchStats, true)
+	}
 }
 
 // printPerDSCPHeader prints the column headers between the PER-DSCP box top
@@ -342,27 +369,32 @@ func printPerDSCPHeader(hasMatch bool) {
 func printPerDSCPRow(key string, dscpData map[string]interface{}, matchStats map[int]DSCPMatchStat, hasMatch bool) {
 	dscp := strings.TrimPrefix(key, "dscp_")
 
-	dscpReceived := "N/A"
+	noTraffic := "-"
+	if dscpData != nil {
+		noTraffic = "N/A"
+	}
+
+	dscpReceived := noTraffic
 	if val, ok := dscpData["dscp_received"].(int); ok {
 		dscpReceived = fmt.Sprintf("%d", val)
 	}
 
-	throughput := "N/A"
+	throughput := noTraffic
 	if val, ok := dscpData["throughput"].(float64); ok {
 		throughput = fmt.Sprintf("%.2f", val)
 	}
 
-	packetLoss := "N/A"
+	packetLoss := noTraffic
 	if val, ok := dscpData["packet_loss"].(float64); ok {
 		packetLoss = fmt.Sprintf("%.2f", val)
 	}
 
-	latency := "N/A"
+	latency := noTraffic
 	if val, ok := dscpData["latency"].(float64); ok {
 		latency = fmt.Sprintf("%.2f", val)
 	}
 
-	jitter := "N/A"
+	jitter := noTraffic
 	if val, ok := dscpData["jitter"].(float64); ok {
 		jitter = fmt.Sprintf("%.2f", val)
 	}

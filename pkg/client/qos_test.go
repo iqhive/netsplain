@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -193,5 +194,158 @@ func TestDSCPRemarking(t *testing.T) {
 					tt.sent, tt.received, tt.shouldRemark, remarked)
 			}
 		})
+	}
+}
+
+func TestQoSDSCPValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		allDSCP bool
+		want    []int
+	}{
+		{
+			name:    "default uses standard PHB values",
+			allDSCP: false,
+			want:    common.StandardPHBDSCPValues,
+		},
+		{
+			name:    "all_dscp uses all 64 values",
+			allDSCP: true,
+			want:    common.AllDSCPValues,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := qoSDSCPValues(tt.allDSCP)
+			if len(got) != len(tt.want) {
+				t.Fatalf("qoSDSCPValues(%v) returned %d values, want %d", tt.allDSCP, len(got), len(tt.want))
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("qoSDSCPValues(%v)[%d] = %d, want %d", tt.allDSCP, i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestComputeAllMatched(t *testing.T) {
+	standard := common.StandardPHBDSCPValues
+	buildSent := func(n int) map[int]int {
+		m := make(map[int]int, len(standard))
+		for _, dv := range standard {
+			m[dv] = n
+		}
+		return m
+	}
+	buildStats := func(sent, matched, remarked, unknown int) []common.DSCPMatchStat {
+		stats := make([]common.DSCPMatchStat, 0, len(standard))
+		for _, dv := range standard {
+			stats = append(stats, common.DSCPMatchStat{
+				DSCP:     dv,
+				Sent:     sent,
+				Matched:  matched,
+				Remarked: remarked,
+				Unknown:  unknown,
+			})
+		}
+		return stats
+	}
+
+	tests := []struct {
+		name        string
+		dscpValues  []int
+		sentPerDSCP map[int]int
+		match       []common.DSCPMatchStat
+		want        bool
+	}{
+		{
+			name:        "all matched with full send counts",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match:       buildStats(8, 8, 0, 0),
+			want:        true,
+		},
+		{
+			name:        "one dscp remarked",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match: func() []common.DSCPMatchStat {
+				stats := buildStats(8, 8, 0, 0)
+				stats[3].Remarked = 1
+				return stats
+			}(),
+			want: false,
+		},
+		{
+			name:        "one dscp unknown",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match: func() []common.DSCPMatchStat {
+				stats := buildStats(8, 8, 0, 0)
+				stats[5].Unknown = 1
+				return stats
+			}(),
+			want: false,
+		},
+		{
+			name:        "one dscp missing from stats",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match:       buildStats(8, 8, 0, 0)[1:],
+			want:        false,
+		},
+		{
+			name:        "matched less than sent due to loss",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match:       buildStats(8, 7, 0, 0),
+			want:        false,
+		},
+		{
+			name:        "empty dscp values",
+			dscpValues:  []int{},
+			sentPerDSCP: buildSent(8),
+			match:       buildStats(8, 8, 0, 0),
+			want:        false,
+		},
+		{
+			name:        "empty match slice",
+			dscpValues:  standard,
+			sentPerDSCP: buildSent(8),
+			match:       []common.DSCPMatchStat{},
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := computeAllMatched(tt.dscpValues, tt.sentPerDSCP, tt.match)
+			if got != tt.want {
+				t.Errorf("computeAllMatched() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTestRequestAllDSCPPlumb(t *testing.T) {
+	req := common.TestRequest{Mode: "default", AllDSCP: true}
+
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("failed to marshal TestRequest: %v", err)
+	}
+	var decoded common.TestRequest
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("failed to unmarshal TestRequest: %v", err)
+	}
+	if !decoded.AllDSCP {
+		t.Error("AllDSCP did not survive JSON round-trip")
+	}
+
+	got := qoSDSCPValues(decoded.AllDSCP)
+	if len(got) != len(common.AllDSCPValues) {
+		t.Errorf("qoSDSCPValues(true) returned %d values, want %d", len(got), len(common.AllDSCPValues))
 	}
 }

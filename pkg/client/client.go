@@ -2919,6 +2919,9 @@ func (c *Client) runQoSTestWithRequest(testReq *common.TestRequest, progressCall
 	var combinedResult *common.TestResult
 	var lastErr error
 
+	perAddress := make(map[string]interface{})
+	headlineAddr := ""
+
 	for i, addr := range addresses {
 		if progressCallback != nil {
 			progress := (float64(i) / float64(len(addresses))) * 90.0
@@ -2938,17 +2941,25 @@ func (c *Client) runQoSTestWithRequest(testReq *common.TestRequest, progressCall
 
 		if err != nil {
 			lastErr = err
-			if testReq.Verbose && !(isIPv4Address(addr) && isIPv6ConnectionError(err)) {
-				log.Printf("Error running QoS test on address %s: %v", addr, err)
+			if !isExpectedIPv6Failure(addr, err) {
+				iqlog.Errorf("Error running QoS test on address %s: %v", addr, err)
 			}
 			continue
 		}
 
+		result.Address = addr
+		perAddress[addr] = result.QoSResults
 		switch {
 		case combinedResult == nil:
 			combinedResult = result
+			headlineAddr = addr
 
 		default:
+			if qosAllMatched(combinedResult) && !qosAllMatched(result) {
+				combinedResult.QoSResults = result.QoSResults
+				combinedResult.MeanThroughput = result.MeanThroughput
+				headlineAddr = addr
+			}
 			combinedResult.BytesSent += result.BytesSent
 			combinedResult.BytesReceived += result.BytesReceived
 			combinedResult.PacketsSent += result.PacketsSent
@@ -2958,6 +2969,17 @@ func (c *Client) runQoSTestWithRequest(testReq *common.TestRequest, progressCall
 				combinedResult.Duration = result.Duration
 			}
 		}
+	}
+
+	if combinedResult != nil && len(perAddress) > 1 {
+		merged := make(map[string]interface{}, len(combinedResult.QoSResults)+2)
+		for k, v := range combinedResult.QoSResults {
+			merged[k] = v
+		}
+		merged["per_address"] = perAddress
+		merged["headline_address"] = headlineAddr
+		combinedResult.QoSResults = merged
+		combinedResult.Address = headlineAddr
 	}
 
 	if combinedResult == nil {
@@ -3009,27 +3031,28 @@ func (c *Client) runQoSDefaultMode(testReq *common.TestRequest) (*common.TestRes
 
 	switch {
 	case testReq.NumDSCPPackets > 0:
-		switch burstRes, err := c.runQoSBurst(testReq); {
-		case err == nil && burstRes != nil:
-			result.QoSResults["burst"] = burstRes
-
-		case testReq.Verbose && err != nil:
-			log.Printf("QoS burst run failed: %v", err)
+		burstRes, err := c.runQoSBurst(testReq, qoSDSCPValues(testReq.AllDSCP))
+		if err != nil {
+			return nil, fmt.Errorf("QoS burst run failed: %w", err)
 		}
+		result.QoSResults["burst"] = burstRes
+		applyBurstAggregates(result, burstRes)
 
 	default:
 
 		dscpValues := common.MajorDSCPValues
 		qosResults := make(map[string]interface{})
+		succeeded := 0
+		var lastErr error
 
 		for _, dscp := range dscpValues {
-			testResult, err := c.runSingleQoSTest(dscp, testReq.Duration, testReq.Bandwidth)
+			testResult, err := c.runSingleQoSTest(testReq, dscp)
 			if err != nil {
-				if testReq.Verbose {
-					log.Printf("QoS test failed for DSCP %d: %v", dscp, err)
-				}
+				lastErr = err
+				iqlog.Debugf("QoS test failed for DSCP %d: %v", dscp, err)
 				continue
 			}
+			succeeded++
 
 			qosResults[fmt.Sprintf("dscp_%d", dscp)] = map[string]interface{}{
 				"dscp_sent":     testResult.DSCPSent,
@@ -3045,7 +3068,14 @@ func (c *Client) runQoSDefaultMode(testReq *common.TestRequest) (*common.TestRes
 			result.PacketsReceived += testResult.PacketsReceived
 		}
 
+		if succeeded == 0 {
+			return nil, fmt.Errorf("QoS test failed for every DSCP value: %w", lastErr)
+		}
+
 		result.QoSResults = qosResults
+
+		result.DSCPSent = -1
+		result.DSCPReceived = -1
 	}
 
 	result.EndTime = time.Now()
@@ -3059,6 +3089,10 @@ func (c *Client) runQoSDefaultMode(testReq *common.TestRequest) (*common.TestRes
 }
 
 func (c *Client) runQoSSpecificMode(testReq *common.TestRequest) (*common.TestResult, error) {
+	if testReq.DSCP < 0 || testReq.DSCP > 63 {
+		return nil, fmt.Errorf("invalid DSCP value %d: must be between 0 and 63", testReq.DSCP)
+	}
+
 	result := &common.TestResult{
 		Type:       common.QoSTest,
 		StartTime:  time.Now(),
@@ -3067,17 +3101,16 @@ func (c *Client) runQoSSpecificMode(testReq *common.TestRequest) (*common.TestRe
 
 	switch {
 	case testReq.NumDSCPPackets > 0:
-		switch burstRes, err := c.runQoSBurst(testReq); {
-		case err == nil && burstRes != nil:
-			result.QoSResults["burst"] = burstRes
-
-		case testReq.Verbose && err != nil:
-			log.Printf("QoS burst run failed: %v", err)
+		burstRes, err := c.runQoSBurst(testReq, []int{testReq.DSCP})
+		if err != nil {
+			return nil, fmt.Errorf("QoS burst run failed: %w", err)
 		}
+		result.QoSResults["burst"] = burstRes
+		applyBurstAggregates(result, burstRes)
 
 	default:
 
-		testResult, err := c.runSingleQoSTest(testReq.DSCP, testReq.Duration, testReq.Bandwidth)
+		testResult, err := c.runSingleQoSTest(testReq, testReq.DSCP)
 		if err != nil {
 			return nil, err
 		}
@@ -3090,23 +3123,107 @@ func (c *Client) runQoSSpecificMode(testReq *common.TestRequest) (*common.TestRe
 	return result, nil
 }
 
-func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{}, error) {
-	dscpValues := common.MajorDSCPValues
+// qosAllMatched reports whether a QoS result's burst report found every
+// DSCP value delivered unchanged; results without a burst report count as
+// matched so they never displace one that found remarking.
+func qosAllMatched(result *common.TestResult) bool {
+	burst, ok := result.QoSResults["burst"].(map[string]interface{})
+	if !ok {
+		return true
+	}
+	matched, ok := burst["all_matched"].(bool)
+	return !ok || matched
+}
+
+// qoSDSCPValues selects the DSCP value set for QoS burst testing: all 64
+// values when allDSCP is set, otherwise the 21 standard PHB values.
+func qoSDSCPValues(allDSCP bool) []int {
+	if allDSCP {
+		return common.AllDSCPValues
+	}
+	return common.StandardPHBDSCPValues
+}
+
+// computeAllMatched reports whether every DSCP value in dscpValues has a
+// matching stat whose Matched count equals the true send count, with no
+// remarked or unknown packets. A missing stat for any sent value, an empty
+// dscpValues, or an absent match slice yields false.
+func computeAllMatched(dscpValues []int, sentPerDSCP map[int]int, match []common.DSCPMatchStat) bool {
+	if len(dscpValues) == 0 {
+		return false
+	}
+	stats := make(map[int]common.DSCPMatchStat, len(match))
+	for _, m := range match {
+		stats[m.DSCP] = m
+	}
+	for _, dv := range dscpValues {
+		st, ok := stats[dv]
+		if !ok {
+			return false
+		}
+		if st.Matched != sentPerDSCP[dv] || st.Remarked != 0 || st.Unknown != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// applyBurstAggregates surfaces the burst test's packet and byte counters
+// onto the top-level result so the display can render real totals instead of
+// zeros. QoSResults values may arrive as float64 after a JSON round trip, so
+// each key is coerced defensively via the encode/decode idiom used for
+// dscp_match; a missing key leaves the counter at zero. Because one burst run
+// covers many DSCP values, no single DSCP value is claimed: DSCPSent and
+// DSCPReceived are set to -1 (the renderers skip negative DSCP rows) and
+// DSCPRemarked is cleared. MeanThroughput is computed by the caller.
+func applyBurstAggregates(result *common.TestResult, burstRes map[string]interface{}) {
+	if result == nil || burstRes == nil {
+		return
+	}
+	result.PacketsSent = int64(burstInt(burstRes["packets_sent"]))
+	result.PacketsReceived = int64(burstInt(burstRes["packets_received"]))
+	result.BytesSent = int64(burstInt(burstRes["bytes_sent"]))
+	result.BytesReceived = int64(burstInt(burstRes["bytes_received"]))
+	result.DSCPSent = -1
+	result.DSCPReceived = -1
+	result.DSCPRemarked = false
+}
+
+// burstInt coerces a QoSResults entry to int. Burst counters are ints
+// in-process but may surface as float64 (or another JSON number form) after a
+// decode; a typed int is taken directly, anything else goes through the
+// encode/decode round trip, and a nil or non-numeric entry yields 0.
+func burstInt(v interface{}) int {
+	if n, ok := v.(int); ok {
+		return n
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	var n int
+	if err := json.Unmarshal(encoded, &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func (c *Client) runQoSBurst(testReq *common.TestRequest, dscpValues []int) (map[string]interface{}, error) {
+	if len(dscpValues) == 0 {
+		return nil, fmt.Errorf("no DSCP values to test")
+	}
 	N := testReq.NumDSCPPackets
 	if N <= 0 {
 		N = 8
 	}
 
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
-	var network string
-	ip := net.ParseIP(c.serverAddr)
-	switch {
-	case ip != nil && ip.To4() == nil:
-		network = "udp6"
-
-	default:
-		network = "udp4"
+	if maxBursts := common.MaxQoSBurstPackets / len(dscpValues); N > maxBursts {
+		iqlog.Warnf("QoS burst: num-dscp-packets %d exceeds the %d-packet session limit for %d DSCP values; using %d bursts", N, common.MaxQoSBurstPackets, len(dscpValues), maxBursts)
+		N = maxBursts
 	}
+
+	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerUDPPort)
+	network := udpNetworkFor(testReq.ServerAddr)
 	udpAddr, err := net.ResolveUDPAddr(network, serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve server address: %w", err)
@@ -3116,35 +3233,52 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{
 		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
 	defer conn.Close()
+	_ = conn.SetReadBuffer(1024 * 1024)
+	_ = conn.SetWriteBuffer(1024 * 1024)
 
-	type key struct {
-		Burst int
-		Seq   int
-	}
 	var sentCount int
+	sentPerDSCP := make(map[int]int, len(dscpValues))
+
+	markFailed := 0
 	var totalToSend int = N * len(dscpValues)
 	uniq := uint64(time.Now().UnixNano())
-	sentMap := make(map[key]common.PacketInfo)
+	var echoedMu sync.Mutex
 	var echoed []common.PacketInfo
+	var recvBytes int
 
 	_ = conn.SetReadDeadline(time.Now().Add(0))
+	senderDone := make(chan struct{})
 	doneRecv := make(chan struct{})
 	go func() {
 		defer close(doneRecv)
 		buf := make([]byte, 2048)
 		recvSeqPerBurst := make(map[int]int)
+		lastArrival := time.Now()
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 			n, _, err := conn.ReadFromUDP(buf)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					if len(echoed) >= totalToSend {
+					echoedMu.Lock()
+					done := len(echoed) >= totalToSend
+					echoedMu.Unlock()
+					if done {
 						return
 					}
-					continue
+					select {
+					case <-senderDone:
+
+						if time.Since(lastArrival) >= burstEchoIdle {
+							return
+						}
+						continue
+					default:
+						continue
+					}
 				}
 				return
 			}
+			lastArrival = time.Now()
 			if n >= 24 {
 				seq := int(binary.BigEndian.Uint32(buf[0:4]))
 				flags := binary.BigEndian.Uint32(buf[4:8])
@@ -3154,8 +3288,10 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{
 				burstIdx := int(binary.BigEndian.Uint32(buf[8:12]))
 				dscpVal := int(binary.BigEndian.Uint32(buf[12:16]))
 				id := binary.BigEndian.Uint64(buf[16:24])
+				echoedMu.Lock()
 				recvSeq := recvSeqPerBurst[burstIdx]
 				recvSeqPerBurst[burstIdx] = recvSeq + 1
+				recvBytes += n
 				echoed = append(echoed, common.PacketInfo{
 					ID:         id,
 					DSCP:       dscpVal,
@@ -3163,6 +3299,11 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{
 					SendSeq:    seq,
 					RecvSeq:    recvSeq,
 				})
+				done := len(echoed) >= totalToSend
+				echoedMu.Unlock()
+				if done {
+					return
+				}
 			}
 		}
 	}()
@@ -3170,54 +3311,71 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{
 	header := make([]byte, 24)
 	for b := 0; b < N; b++ {
 		for i, dv := range dscpValues {
-			seq := b*len(dscpValues) + i
+			seq := i
 			uniq++
 			binary.BigEndian.PutUint32(header[0:4], uint32(seq))
 			binary.BigEndian.PutUint32(header[4:8], common.FlagQoSBurst)
 			binary.BigEndian.PutUint32(header[8:12], uint32(b))
 			binary.BigEndian.PutUint32(header[12:16], uint32(dv))
 			binary.BigEndian.PutUint64(header[16:24], uniq)
-			_ = c.setDSCP(conn, dv, network)
+			if markErr := c.setDSCP(conn, dv, network); markErr != nil {
+				if markFailed == 0 {
+					iqlog.Warnf("QoS burst: could not mark packets with DSCP %d locally (%v); the server will count them as remarked although the path is not at fault", dv, markErr)
+				}
+				markFailed++
+			}
 			_, err := conn.Write(header)
 			if err != nil {
+				close(senderDone)
 				return nil, fmt.Errorf("failed to send burst packet: %w", err)
 			}
-			sentMap[key{Burst: b, Seq: seq}] = common.PacketInfo{
-				ID:         uniq,
-				DSCP:       dv,
-				BurstIndex: b,
-				SendSeq:    seq % len(dscpValues),
-				RecvSeq:    -1,
-			}
+			sentPerDSCP[dv]++
 			sentCount++
 		}
-	}
 
-	timeout := time.After(2 * time.Second)
+		if b < N-1 {
+			time.Sleep(burstInterGap)
+		}
+	}
+	close(senderDone)
+
+	timeout := time.After(burstEchoWait)
 	select {
 	case <-doneRecv:
 	case <-timeout:
+		_ = conn.SetReadDeadline(time.Now())
+		<-doneRecv
 	}
 
-	control := make([]byte, 16)
-	binary.BigEndian.PutUint32(control[0:4], uint32(sentCount))
-	binary.BigEndian.PutUint32(control[4:8], 1)
-	binary.BigEndian.PutUint32(control[8:12], uint32(sentCount))
-	binary.BigEndian.PutUint32(control[12:16], 0)
-	_, _ = conn.Write(control)
+	echoedMu.Lock()
+	echoedSnapshot := append([]common.PacketInfo(nil), echoed...)
+	echoCount := len(echoed)
+	recvBytesTotal := recvBytes
+	echoedMu.Unlock()
 
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	resp := make([]byte, 4096)
-	n, _, err := conn.ReadFromUDP(resp)
+	control := common.NewUDPControlPacket(uint32(sentCount), 0)
+
+	if err := c.setDSCP(conn, 0, network); err != nil {
+		iqlog.Warnf("QoS burst: could not reset DSCP before the control packet: %v", err)
+	}
+
 	var serverQoS map[string]interface{}
-	if err == nil && n > 0 {
-		var serverResult common.TestResult
-		if json.Unmarshal(resp[:n], &serverResult) == nil && serverResult.QoSResults != nil {
-			serverQoS = serverResult.QoSResults
-		}
+	var serverResult common.TestResult
+	serverReport := common.ServerReportUnavailable
+	switch err := exchangeUDPControl(conn, control, &serverResult); {
+	case err != nil:
+		iqlog.Debugf("QoS burst: no server result: %v", err)
+
+	case serverResult.QoSResults != nil:
+		serverQoS = serverResult.QoSResults
+		serverReport = common.ServerReportMissingMatch
+
+	default:
+
+		serverReport = common.ServerReportMissingMatch
 	}
 
-	sum := common.AnalyzeOrdering(echoed)
+	sum := common.AnalyzeOrdering(echoedSnapshot)
 	clientOrder := map[string]int{
 		"total":              sum.Total,
 		"out_of_order":       sum.OutOfOrder,
@@ -3232,6 +3390,54 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest) (map[string]interface{
 			out["ordering_server"] = v
 		}
 	}
+
+	allMatched := false
+	if serverQoS != nil {
+		if raw, ok := serverQoS["dscp_match"]; ok {
+			var stats []common.DSCPMatchStat
+			switch typed, ok := raw.([]common.DSCPMatchStat); {
+			case ok:
+				stats = typed
+
+			default:
+				encoded, encErr := json.Marshal(raw)
+				switch {
+				case encErr != nil:
+					iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", encErr)
+
+				default:
+					if err := json.Unmarshal(encoded, &stats); err != nil {
+						stats = nil
+						iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", err)
+					}
+				}
+			}
+			if len(stats) > 0 {
+				for i := range stats {
+					stats[i].Sent = sentPerDSCP[stats[i].DSCP]
+				}
+				out["dscp_match"] = stats
+				allMatched = computeAllMatched(dscpValues, sentPerDSCP, stats)
+				serverReport = common.ServerReportOK
+			}
+		}
+	}
+
+	out["server_report"] = serverReport
+	out["all_matched"] = allMatched
+
+	if echoCount == 0 {
+		return nil, fmt.Errorf("no burst packets were echoed by the server (%d sent)", sentCount)
+	}
+
+	if markFailed > 0 {
+		out["marking_failed"] = markFailed
+	}
+
+	out["packets_sent"] = sentCount
+	out["packets_received"] = echoCount
+	out["bytes_sent"] = sentCount * 24
+	out["bytes_received"] = recvBytesTotal
 	return out, nil
 }
 
@@ -3244,27 +3450,28 @@ func (c *Client) runQoSFullMode(testReq *common.TestRequest) (*common.TestResult
 
 	switch {
 	case testReq.NumDSCPPackets > 0:
-		switch burstRes, err := c.runQoSBurst(testReq); {
-		case err == nil && burstRes != nil:
-			result.QoSResults["burst"] = burstRes
-
-		case testReq.Verbose && err != nil:
-			log.Printf("QoS burst run failed: %v", err)
+		burstRes, err := c.runQoSBurst(testReq, qoSDSCPValues(testReq.AllDSCP))
+		if err != nil {
+			return nil, fmt.Errorf("QoS burst run failed: %w", err)
 		}
+		result.QoSResults["burst"] = burstRes
+		applyBurstAggregates(result, burstRes)
 
 	default:
 
 		dscpValues := common.MajorDSCPValues
 		qosResults := make(map[string]interface{})
+		succeeded := 0
+		var lastErr error
 
 		for _, dscp := range dscpValues {
-			testResult, err := c.runSingleQoSTest(dscp, testReq.Duration, testReq.Bandwidth)
+			testResult, err := c.runSingleQoSTest(testReq, dscp)
 			if err != nil {
-				if testReq.Verbose {
-					log.Printf("QoS test failed for DSCP %d: %v", dscp, err)
-				}
+				lastErr = err
+				iqlog.Debugf("QoS test failed for DSCP %d: %v", dscp, err)
 				continue
 			}
+			succeeded++
 
 			qosResults[fmt.Sprintf("dscp_%d", dscp)] = map[string]interface{}{
 				"dscp_sent":     testResult.DSCPSent,
@@ -3282,7 +3489,14 @@ func (c *Client) runQoSFullMode(testReq *common.TestRequest) (*common.TestResult
 			result.PacketsReceived += testResult.PacketsReceived
 		}
 
+		if succeeded == 0 {
+			return nil, fmt.Errorf("QoS test failed for every DSCP value: %w", lastErr)
+		}
+
 		result.QoSResults = qosResults
+
+		result.DSCPSent = -1
+		result.DSCPReceived = -1
 	}
 
 	result.EndTime = time.Now()
@@ -3295,19 +3509,19 @@ func (c *Client) runQoSFullMode(testReq *common.TestRequest) (*common.TestResult
 	return result, nil
 }
 
-func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*common.TestResult, error) {
-	packetSize := 1000
-	serverAddr := net.JoinHostPort(strings.Trim(c.serverAddr, "[]"), fmt.Sprint(c.serverUDPPort))
-
-	var network string
-	ip := net.ParseIP(c.serverAddr)
-	switch {
-	case ip != nil && ip.To4() == nil:
-		network = "udp6"
-
-	default:
-		network = "udp4"
+func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*common.TestResult, error) {
+	if dscp < 0 || dscp > 63 {
+		return nil, fmt.Errorf("invalid DSCP value %d: must be between 0 and 63", dscp)
 	}
+	duration := testReq.Duration
+	bandwidth := testReq.Bandwidth
+	if bandwidth <= 0 {
+		return nil, fmt.Errorf("QoS bandwidth must be greater than 0 Mbps (got %d)", bandwidth)
+	}
+
+	packetSize := 1000
+	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerUDPPort)
+	network := udpNetworkFor(testReq.ServerAddr)
 
 	udpAddr, err := net.ResolveUDPAddr(network, serverAddr)
 	if err != nil {
@@ -3340,23 +3554,15 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 
 	packet := make([]byte, packetSize)
 	if _, err := rand.Read(packet[8:]); err != nil {
-		log.Printf("Error generating random data: %v", err)
+		iqlog.Errorf("Error generating random data: %v", err)
 	}
 
-	bitsPerSecond := bandwidth * 1000000 // Convert Mbps to bps
-	bitsPerPacket := packetSize * 8
-	packetsPerSecond := bitsPerSecond / bitsPerPacket
-
-	if packetsPerSecond < 10 {
-		packetsPerSecond = 10
-	}
-
-	packetDelay := time.Second / time.Duration(packetsPerSecond)
+	packetDelay := common.UDPPacketDelay(bandwidth, packetSize)
 
 	bytesSent := int64(0)
 	packetsSent := uint32(0)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(duration)*time.Second)
+	ctx, cancel := context.WithTimeout(c.baseContext(), time.Duration(duration)*time.Second)
 	defer cancel()
 
 	ticker := time.NewTicker(packetDelay)
@@ -3369,40 +3575,23 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 				log.Printf("QoS: Test completed, sent %d packets (%d bytes) with DSCP %d", packetsSent, bytesSent, dscp)
 			}
 
-			controlPacket := make([]byte, 16)
-			binary.BigEndian.PutUint32(controlPacket[0:4], packetsSent)  // Sequence number
-			binary.BigEndian.PutUint32(controlPacket[4:8], 1)            // Flag bit 0 set (control packet)
-			binary.BigEndian.PutUint32(controlPacket[8:12], packetsSent) // Total packets sent
-			binary.BigEndian.PutUint32(controlPacket[12:16], uint32(dscp))
-
-			_, err := conn.Write(controlPacket)
-			if err != nil {
-				return nil, fmt.Errorf("failed to send control packet: %w", err)
-			}
-
-			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-				log.Printf("Error setting read deadline: %v", err)
-			}
-
-			resultBuffer := make([]byte, 4096)
-			n, _, err := conn.ReadFromUDP(resultBuffer)
-			if err != nil {
-				return nil, fmt.Errorf("failed to receive test result: %w", err)
-			}
-
-			var serverResult common.TestResult
-			if err := json.Unmarshal(resultBuffer[:n], &serverResult); err != nil {
-				return nil, fmt.Errorf("failed to parse test result: %w", err)
-			}
-
 			result.EndTime = time.Now()
 			result.Duration = result.EndTime.Sub(result.StartTime).Seconds()
+
+			controlPacket := common.NewUDPControlPacket(packetsSent, uint32(dscp))
+
+			var serverResult common.TestResult
+			if err := exchangeUDPControl(conn, controlPacket, &serverResult); err != nil {
+				return nil, err
+			}
+
 			result.BytesSent = bytesSent
 			result.PacketsSent = int64(packetsSent)
 			result.BytesReceived = serverResult.BytesReceived
 			result.PacketsReceived = serverResult.PacketsReceived
 			result.DSCPReceived = serverResult.DSCPReceived
-			result.DSCPRemarked = (result.DSCPSent != result.DSCPReceived)
+
+			result.DSCPRemarked = result.DSCPReceived >= 0 && result.DSCPSent != result.DSCPReceived
 
 			if result.PacketsSent > 0 {
 				result.PacketLoss = float64(result.PacketsSent-result.PacketsReceived) / float64(result.PacketsSent) * 100
@@ -3417,16 +3606,19 @@ func (c *Client) runSingleQoSTest(dscp int, duration int, bandwidth int) (*commo
 			return result, nil
 
 		case <-ticker.C:
-			binary.BigEndian.PutUint32(packet[0:4], packetsSent)
-			binary.BigEndian.PutUint32(packet[4:8], 0) // Regular data packet
 
-			n, err := conn.Write(packet)
-			if err != nil {
-				return nil, fmt.Errorf("failed to send packet: %w", err)
+			due := common.UDPPacketsDue(time.Since(result.StartTime), packetDelay, packetsSent)
+			for i := 0; i < due; i++ {
+				common.StampUDPDataPacket(packet, packetsSent)
+
+				n, err := conn.Write(packet)
+				if err != nil {
+					return nil, fmt.Errorf("failed to send packet: %w", err)
+				}
+
+				bytesSent += int64(n)
+				packetsSent++
 			}
-
-			bytesSent += int64(n)
-			packetsSent++
 		}
 	}
 }

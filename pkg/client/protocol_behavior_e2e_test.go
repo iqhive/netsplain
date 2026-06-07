@@ -1,6 +1,8 @@
 package client
 
 import (
+	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -137,6 +139,95 @@ func TestUDPTestAccountingAndPayloadSize(t *testing.T) {
 	}
 	if result.Duration < 0.9 || result.Duration > 3 {
 		t.Fatalf("Duration = %.2fs, want about 1s (auto-mode plateau must not fire at the first tick)", result.Duration)
+	}
+}
+
+func TestUDPAndQoSOverIPv6Loopback(t *testing.T) {
+	probe, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	probe.Close()
+	_, c := startLocalServer(t, "::1", false)
+
+	runWithTimeout(t, 20*time.Second, func() {
+		result, err := c.RunUDPTest(common.UDPTestParams{Size: common.SmallTest, Duration: 1, Bandwidth: 1})
+		if err != nil {
+			t.Errorf("UDP over ::1: %v", err)
+			return
+		}
+		if result.PacketsSent == 0 || result.PacketsReceived == 0 {
+			t.Errorf("UDP over ::1 moved no packets: %+v", result)
+		}
+	})
+	runWithTimeout(t, 20*time.Second, func() {
+		result, err := c.RunQoSTest(common.QoSTestParams{Mode: "default", Duration: 1, NumDSCPPackets: 2})
+		if err != nil {
+			t.Errorf("QoS over ::1: %v", err)
+			return
+		}
+		if result.PacketsReceived == 0 {
+			t.Errorf("QoS burst over ::1 echoed nothing: %+v", result.QoSResults)
+		}
+	})
+}
+
+// Specific QoS mode must test only the requested --qos-dscp value.
+func TestQoSSpecificModeTestsOnlyRequestedDSCP(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("per-packet wire DSCP verification is exercised on Linux")
+	}
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	var result *common.TestResult
+	var err error
+	runWithTimeout(t, 20*time.Second, func() {
+		result, err = c.RunQoSTest(common.QoSTestParams{Mode: "specific", DSCP: 46, Duration: 1, NumDSCPPackets: 4})
+	})
+	if err != nil {
+		t.Fatalf("RunQoSTest: %v", err)
+	}
+	burst, ok := result.QoSResults["burst"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("no burst results: %v", result.QoSResults)
+	}
+	if got := burstInt(burst["packets_sent"]); got != 4 {
+		t.Fatalf("packets_sent = %d, want 4 (one DSCP × 4 bursts)", got)
+	}
+	stats, ok := burst["dscp_match"].([]common.DSCPMatchStat)
+	if !ok {
+		t.Fatalf("dscp_match missing or wrong type: %T", burst["dscp_match"])
+	}
+	if len(stats) != 1 || stats[0].DSCP != 46 || stats[0].Matched != 4 {
+		t.Fatalf("dscp_match = %+v, want a single DSCP 46 entry with 4 matches", stats)
+	}
+	if allMatched, _ := burst["all_matched"].(bool); !allMatched {
+		t.Fatalf("all_matched = %v", burst["all_matched"])
+	}
+	if _, rejected := c.runQoSSpecificMode(&common.TestRequest{Mode: "specific", DSCP: 64, NumDSCPPackets: 1}); rejected == nil {
+		t.Fatal("DSCP 64 must be rejected in specific mode")
+	}
+}
+
+// Per-DSCP mode (NumDSCPPackets = 0) must report the wire DSCP the
+// server observed rather than the server socket's own marking.
+func TestQoSLegacyModeReportsWireDSCP(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("per-packet wire DSCP verification is exercised on Linux")
+	}
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	var result *common.TestResult
+	var err error
+	runWithTimeout(t, 20*time.Second, func() {
+		result, err = c.RunQoSTest(common.QoSTestParams{Mode: "specific", DSCP: 46, Duration: 1, Bandwidth: 1, NumDSCPPackets: 0})
+	})
+	if err != nil {
+		t.Fatalf("RunQoSTest: %v", err)
+	}
+	if result.DSCPSent != 46 || result.DSCPReceived != 46 || result.DSCPRemarked {
+		t.Fatalf("sent/received/remarked = %d/%d/%v, want 46/46/false", result.DSCPSent, result.DSCPReceived, result.DSCPRemarked)
+	}
+	if result.PacketLoss < 0 || result.PacketsReceived > result.PacketsSent {
+		t.Fatalf("loss %v (received %d, sent %d)", result.PacketLoss, result.PacketsReceived, result.PacketsSent)
 	}
 }
 
