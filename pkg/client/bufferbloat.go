@@ -1,30 +1,33 @@
-// Package client runs network measurements against a configured server.
 package client
 
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math"
 	"net"
-	"strings"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"bitbucket.org/iqhive/iqlog/v3"
 
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/pcap"
 	"github.com/quic-go/quic-go"
 )
 
-// RunBufferbloatTest compares latency at baseline and under load.
 func (c *Client) RunBufferbloatTest(params common.BufferbloatTestParams) (*common.TestResult, error) {
 	return c.RunBufferbloatTestWithProgress(params, nil)
 }
 
-// RunBufferbloatTestWithProgress compares baseline and loaded latency with optional progress updates.
 func (c *Client) RunBufferbloatTestWithProgress(params common.BufferbloatTestParams, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	// Create TestRequest from client config and bufferbloat params
 	testReq := common.ConfigToTestRequest(
 		c.serverAddr, c.serverTCPPort, c.serverTLSPort, c.serverUDPPort, c.serverQUICPort, c.dnsServerPort,
 		c.dnsServerIP, c.verbose, c.useTLS, c.useIPv6, c.tlsVerifyCert, c.tlsSessionResume, c.config,
@@ -34,8 +37,10 @@ func (c *Client) RunBufferbloatTestWithProgress(params common.BufferbloatTestPar
 }
 
 func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	// Create a copy of TestRequest to avoid modifying the original
 	workingTestReq := *testReq
 
+	// Set default values in the working copy
 	if workingTestReq.Duration <= 0 {
 		workingTestReq.Duration = 10
 	}
@@ -48,6 +53,24 @@ func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, prog
 	if workingTestReq.LoadBandwidth < 0 {
 		workingTestReq.LoadBandwidth = 0
 	}
+	// Validate both transports before starting the load.
+	switch workingTestReq.ProtoLoad {
+	case "tcp", "udp", "quic":
+	case "":
+		workingTestReq.ProtoLoad = "tcp"
+	default:
+		return nil, fmt.Errorf("invalid bufferbloat load protocol %q: must be tcp, udp or quic", workingTestReq.ProtoLoad)
+	}
+	switch workingTestReq.ProtoTest {
+	case "tcp", "tls", "udp", "quic":
+	case "":
+		workingTestReq.ProtoTest = "tcp"
+	default:
+		return nil, fmt.Errorf("invalid bufferbloat probe protocol %q: must be tcp, tls, udp or quic", workingTestReq.ProtoTest)
+	}
+	if workingTestReq.ProtoLoad == "udp" && workingTestReq.LoadBandwidth <= 0 {
+		return nil, fmt.Errorf("bufferbloat UDP load requires a positive load bandwidth")
+	}
 
 	addresses, err := c.resolveAddresses(testReq.ServerAddr)
 	if err != nil {
@@ -56,6 +79,7 @@ func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, prog
 
 	var combinedResult *common.TestResult
 	for _, addr := range addresses {
+		// Create a copy for this address
 		addrTestReq := workingTestReq
 		addrTestReq.ServerAddr = addr
 
@@ -85,41 +109,42 @@ func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, prog
 }
 
 func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	if !c.IsPCAPActive() {
-		_ = c.StartPCAPCapture("netsplain_bufferbloat.pcap", []common.TestType{common.BufferbloatTest})
+	// Stop the capture when the owning test ends.
+	if testReq.EnablePCAP && !c.IsPCAPActive() {
+		capturePath := filepath.Join(os.TempDir(), fmt.Sprintf("netsplain_bufferbloat_%d.pcap", time.Now().UnixNano()))
+		switch err := c.StartPCAPCapture(capturePath, []common.TestType{common.BufferbloatTest}); {
+		case err == nil:
+			defer func() { _ = c.StopPCAPCapture() }()
+
+		default:
+			iqlog.Debugf("bufferbloat: packet capture unavailable: %v", err)
+		}
 	}
 
+	// Setup control connection for latency testing based on ProtoTest
 	var probes *probeChannel
 	var clientIP net.IP
 
 	switch {
 	case testReq.ProtoTest == "tcp" || testReq.ProtoTest == "tls":
-
+		// Use TCP for latency testing
 		var serverAddrTest string
 		portTest := testReq.ServerTCPPort
 		if testReq.ProtoTest == "tls" {
 			portTest = testReq.ServerTLSPort
 		}
-		switch {
-		case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-			serverAddrTest = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portTest))
-
-		case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-			serverAddrTest = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, portTest)
-
-		default:
-			serverAddrTest = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portTest))
-		}
+		serverAddrTest = joinHostPort(testReq.ServerAddr, portTest)
 
 		var tcpConn net.Conn
 		var err error
+		dialer := &net.Dialer{Timeout: dialTimeout}
 		switch {
 		case testReq.ProtoTest == "tls":
-			tlsConf := &tls.Config{InsecureSkipVerify: true}
-			tcpConn, err = tls.Dial("tcp", serverAddrTest, tlsConf)
+			tlsConf := &tls.Config{InsecureSkipVerify: !c.tlsVerifyCert, ServerName: stripBrackets(testReq.ServerAddr)} //nolint:gosec // configurable; self-signed test servers are the default workflow
+			tcpConn, err = tls.DialWithDialer(dialer, "tcp", serverAddrTest, tlsConf)
 
 		default:
-			tcpConn, err = net.Dial("tcp", serverAddrTest)
+			tcpConn, err = dialer.Dial("tcp", serverAddrTest)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to establish TCP connection for latency testing (%s): %w", serverAddrTest, err)
@@ -131,6 +156,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 
 		probes = newProbeChannel(tcpConn, tcpConn)
 
+		// Initialize TCP connection for echo testing
 		init := struct {
 			Type        common.TestType `json:"type"`
 			Size        common.TestSize `json:"size"`
@@ -155,26 +181,14 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		}
 
 	default:
+		// Use QUIC for latency testing (default)
+		serverAddrTest := joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
 
-		var serverAddrTest string
-		portTest := testReq.ServerQUICPort
-		switch {
-		case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-			serverAddrTest = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portTest))
+		tlsConf := c.quicTLSConfig()
 
-		case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-			serverAddrTest = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, portTest)
-
-		default:
-			serverAddrTest = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portTest))
-		}
-
-		tlsConf := &tls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         []string{"netsplain-quic"},
-		}
-
-		session, err := quic.DialAddr(context.Background(), serverAddrTest, tlsConf, nil)
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), dialTimeout)
+		session, err := quic.DialAddr(dialCtx, serverAddrTest, tlsConf, nil)
+		dialCancel()
 		if err != nil {
 			return nil, fmt.Errorf("failed to establish QUIC session for latency testing (%s): %w", serverAddrTest, err)
 		}
@@ -191,9 +205,18 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		if la, ok := session.LocalAddr().(*net.UDPAddr); ok {
 			clientIP = la.IP
 		}
+		if clientIP == nil || clientIP.IsUnspecified() {
+			// The QUIC socket is bound to the wildcard; learn the source
+			// address the kernel picks for this server so the capture
+			// analyzer can match the flow.
+			clientIP = localIPToward(serverAddrTest)
+		}
 
 		probes = newProbeChannel(stream, stream)
 
+		// Initialize QUIC connection for echo testing. The dedicated echo
+		// type keeps throughput sessions (type "quic") on the server's
+		// throughput handler.
 		init := struct {
 			Type common.TestType `json:"type"`
 		}{
@@ -233,7 +256,13 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			}
 		}
 		if serverIP != nil {
-			an := pcap.NewBufferbloatLossAnalyzer(clientIP, serverIP, c.serverTCPPort, c.serverUDPPort, c.serverQUICPort, testReq.ProtoLoad, testReq.ProtoTest)
+			// TLS probes travel on the TLS port; the analyzer matches on
+			// the one port it is given.
+			probePort := c.serverTCPPort
+			if testReq.ProtoTest == "tls" && c.serverTLSPort > 0 {
+				probePort = c.serverTLSPort
+			}
+			an := pcap.NewBufferbloatLossAnalyzer(clientIP, serverIP, probePort, c.serverUDPPort, c.serverQUICPort, testReq.ProtoLoad, testReq.ProtoTest)
 			c.pcapCapture.AddObserver(an)
 			lossAnalyzer = an
 		}
@@ -244,15 +273,21 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 	loadedLatUplink := make([]float64, 0)
 	loadedLatDown := make([]float64, 0)
 
-	var bytesSent int64
+	// bytesSent is written by load-generation workers and read by the
+	// interval sampler, so it must be accessed atomically.
+	var bytesSent atomic.Int64
 	var intervalMetrics []common.IntervalMetric
 	var intervalMutex sync.Mutex
 	lastIntervalTime := startTime
 	lastIntervalBytes := int64(0)
 
-	monitoringInterval := time.Duration(testReq.MonitoringInterval) * time.Second
+	monitoringInterval := effectiveMonitoringInterval(testReq)
 
 	intervalDone := make(chan bool)
+	var intervalDoneOnce sync.Once
+	stopIntervals := func() { intervalDoneOnce.Do(func() { close(intervalDone) }) }
+	// Stop the sampler on every return path (it leaked on probe errors).
+	defer stopIntervals()
 	go func() {
 		t := time.NewTicker(monitoringInterval)
 		defer t.Stop()
@@ -264,7 +299,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 				intervalMutex.Lock()
 				intervalDuration := now.Sub(lastIntervalTime).Seconds()
 				if intervalDuration > 0 {
-					intervalBytes := bytesSent - lastIntervalBytes
+					intervalBytes := bytesSent.Load() - lastIntervalBytes
 					throughput := common.BytesToMbps(intervalBytes, intervalDuration)
 					intervalMetrics = append(intervalMetrics, common.IntervalMetric{
 						Timestamp:  now,
@@ -272,7 +307,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 						BytesSent:  intervalBytes,
 					})
 					lastIntervalTime = now
-					lastIntervalBytes = bytesSent
+					lastIntervalBytes = bytesSent.Load()
 				}
 				intervalMutex.Unlock()
 			}
@@ -335,41 +370,44 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 	}
 
 loadPhase:
+	loadStart := time.Now()
 	loadCtx, loadCancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second)
 	defer loadCancel()
 
 	var wg sync.WaitGroup
-	threads := 0
+	// Spawners may add workers concurrently with the main goroutine entering
+	// wg.Wait(); they are tracked separately and joined before waiting so no
+	// Add can race with a Wait on an empty group.
+	var spawners sync.WaitGroup
+	// threads counts live workers (for the ramp cap); threadsStarted is the
+	// figure reported, since every worker has exited by the time the result
+	// is assembled.
+	var threads, threadsStarted atomic.Int32
+	// udpLoadLoss is the uplink loss measured by the server for UDP load,
+	// negative when unknown.
+	udpLoadLoss := -1.0
 
+	// Load generation based on ProtoLoad parameter
 	switch {
 	case testReq.ProtoLoad == "quic":
-
-		var serverAddrLoad string
-		portLoad := testReq.ServerQUICPort
-		switch {
-		case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-			serverAddrLoad = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portLoad))
-
-		case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-			serverAddrLoad = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, portLoad)
-
-		default:
-			serverAddrLoad = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(portLoad))
-		}
+		// QUIC load generation
+		serverAddrLoad := joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
 
 		baseBuf := make([]byte, 64*1024)
 		addBytes := func(n int64) {
-			bytesSent += n
+			bytesSent.Add(n)
 		}
 		maxThreads := 32
 		startWorker := func() {
-			if threads >= maxThreads {
+			if threads.Load() >= int32(maxThreads) {
 				return
 			}
-			threads++
+			threads.Add(1)
+			threadsStarted.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer threads.Add(-1)
 				_ = c.quicUploadWorker(loadCtx, testReq, serverAddrLoad, baseBuf, addBytes)
 			}()
 		}
@@ -379,7 +417,9 @@ loadPhase:
 		if lossAnalyzer != nil {
 			lossAnalyzer.StartUplink()
 		}
+		spawners.Add(1)
 		go func() {
+			defer spawners.Done()
 			t := time.NewTicker(1 * time.Second)
 			defer t.Stop()
 			for {
@@ -387,15 +427,19 @@ loadPhase:
 				case <-loadCtx.Done():
 					return
 				case <-t.C:
-					if threads >= maxThreads {
+					if threads.Load() >= int32(maxThreads) {
 						continue
 					}
-					if len(intervalMetrics) >= 3 {
-						last := intervalMetrics[len(intervalMetrics)-3:]
-						s := []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
-						if common.Plateau3(s, 10.0) {
-							continue
-						}
+					intervalMutex.Lock()
+					nMetrics := len(intervalMetrics)
+					var s []float64
+					if nMetrics >= 3 {
+						last := intervalMetrics[nMetrics-3:]
+						s = []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
+					}
+					intervalMutex.Unlock()
+					if nMetrics >= 3 && common.Plateau3(s, 10.0) {
+						continue
 					}
 					startWorker()
 				}
@@ -404,21 +448,8 @@ loadPhase:
 
 	case testReq.ProtoLoad == "udp" && testReq.LoadBandwidth > 0:
 		var udpConn *net.UDPConn
-		var udpNetwork string
-		var udpAddrStr string
-		switch {
-		case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-			udpNetwork = "udp6"
-			udpAddrStr = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(testReq.ServerUDPPort))
-
-		case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-			udpNetwork = "udp6"
-			udpAddrStr = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, testReq.ServerUDPPort)
-
-		default:
-			udpNetwork = "udp"
-			udpAddrStr = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(testReq.ServerUDPPort))
-		}
+		udpNetwork := udpNetworkFor(testReq.ServerAddr)
+		udpAddrStr := joinHostPort(testReq.ServerAddr, testReq.ServerUDPPort)
 		raddr, err := net.ResolveUDPAddr(udpNetwork, udpAddrStr)
 		if err == nil {
 			udpConn, err = net.DialUDP(udpNetwork, nil, raddr)
@@ -443,24 +474,41 @@ loadPhase:
 				packetsPerSec := targetBitsPerSec / packetBits
 				interval := time.Duration(float64(time.Second) / math.Max(packetsPerSec, 1))
 
-				payload := make([]byte, testReq.LoadPacketSize)
+				// A sequence number and zero flags identify a load datagram.
+				payloadSize := testReq.LoadPacketSize
+				if payloadSize < common.MinUDPPacketSize {
+					payloadSize = common.MinUDPPacketSize
+				}
+				payload := make([]byte, payloadSize)
+				var seq uint32
+				loadStart := time.Now()
 				for {
 					select {
 					case <-loadCtx.Done():
+						loss, ok := udpLoadLossFromServer(udpConn, seq)
+						if ok {
+							udpLoadLoss = loss
+						}
 						return
 					default:
-						now := time.Now().UnixNano()
-						if len(payload) >= 8 {
-							for i := 0; i < 8; i++ {
-								payload[i] = byte(now >> (8 * i))
+						// Send every datagram the schedule has fallen behind
+						// by (sleeping per packet delivered a small fraction
+						// of the requested rate), then wait for the next slot.
+						due := common.UDPPacketsDue(time.Since(loadStart), interval, seq)
+						for i := 0; i < due; i++ {
+							binary.BigEndian.PutUint32(payload[0:4], seq)
+							binary.BigEndian.PutUint32(payload[4:8], 0)
+							binary.BigEndian.PutUint64(payload[8:16], uint64(time.Now().UnixNano()))
+							n, _ := udpConn.Write(payload)
+							if n > 0 {
+								bytesSent.Add(int64(n))
+								seq++
 							}
 						}
-						n, _ := udpConn.Write(payload)
-						if n > 0 {
-							bytesSent += int64(n)
-						}
-						if interval > 0 {
-							time.Sleep(interval)
+						if next := loadStart.Add(time.Duration(seq) * interval); interval > 0 {
+							if wait := time.Until(next); wait > 0 {
+								time.Sleep(wait)
+							}
 						}
 					}
 				}
@@ -470,17 +518,19 @@ loadPhase:
 	case testReq.ProtoLoad == "tcp":
 		baseBuf := make([]byte, 1024*1024)
 		addBytes := func(n int64) {
-			bytesSent += n
+			bytesSent.Add(n)
 		}
 		maxThreads := 32
 		startWorker := func() {
-			if threads >= maxThreads {
+			if threads.Load() >= int32(maxThreads) {
 				return
 			}
-			threads++
+			threads.Add(1)
+			threadsStarted.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer threads.Add(-1)
 				_ = c.tcpUploadWorker(loadCtx, testReq, baseBuf, addBytes)
 			}()
 		}
@@ -490,7 +540,9 @@ loadPhase:
 		if lossAnalyzer != nil {
 			lossAnalyzer.StartUplink()
 		}
+		spawners.Add(1)
 		go func() {
+			defer spawners.Done()
 			t := time.NewTicker(1 * time.Second)
 			defer t.Stop()
 			for {
@@ -498,15 +550,19 @@ loadPhase:
 				case <-loadCtx.Done():
 					return
 				case <-t.C:
-					if threads >= maxThreads {
+					if threads.Load() >= int32(maxThreads) {
 						continue
 					}
-					if len(intervalMetrics) >= 3 {
-						last := intervalMetrics[len(intervalMetrics)-3:]
-						s := []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
-						if common.Plateau3(s, 10.0) {
-							continue
-						}
+					intervalMutex.Lock()
+					nMetrics := len(intervalMetrics)
+					var s []float64
+					if nMetrics >= 3 {
+						last := intervalMetrics[nMetrics-3:]
+						s = []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
+					}
+					intervalMutex.Unlock()
+					if nMetrics >= 3 && common.Plateau3(s, 10.0) {
+						continue
 					}
 					startWorker()
 				}
@@ -514,18 +570,29 @@ loadPhase:
 		}()
 	}
 
-	var dlBytes int64
-	var dlThreads int
+	var dlBytes atomic.Int64
+	var dlThreads, dlThreadsStarted atomic.Int32
+	var loadEnd time.Time
+	var dlDuration, dlMaxThroughput float64
 
 	lastProgressUpdate := time.Now()
 	for {
 		select {
 		case <-loadCtx.Done():
-			close(intervalDone)
+			loadEnd = time.Now()
+			stopIntervals()
+			// Join spawners first so no wg.Add can race with wg.Wait.
+			spawners.Wait()
 			wg.Wait()
+			if bytesSent.Load() == 0 {
+				// No load reached the wire (load connections failed or the
+				// protocol was misconfigured): the loaded latency would be
+				// an unloaded measurement in disguise.
+				return nil, fmt.Errorf("bufferbloat load generation (%s) sent no data", testReq.ProtoLoad)
+			}
 			if testReq.ProtoLoad == "tcp" && testReq.Downlink {
-				dlBytes = 0
-				dlThreads = 0
+				dlBytes.Store(0)
+				dlThreads.Store(0)
 				dlCtx, dlCancel := context.WithTimeout(context.Background(), time.Duration(testReq.Duration)*time.Second)
 				dlStart := time.Now()
 				defer dlCancel()
@@ -551,7 +618,7 @@ loadPhase:
 							dlIntervalMutex.Lock()
 							intervalDuration := now.Sub(dlLastIntervalTime).Seconds()
 							if intervalDuration > 0 {
-								intervalBytes := dlBytes - dlLastIntervalBytes
+								intervalBytes := dlBytes.Load() - dlLastIntervalBytes
 								throughput := common.BytesToMbps(intervalBytes, intervalDuration)
 								dlIntervalMetrics = append(dlIntervalMetrics, common.IntervalMetric{
 									Timestamp:  now,
@@ -559,7 +626,7 @@ loadPhase:
 									BytesSent:  intervalBytes,
 								})
 								dlLastIntervalTime = now
-								dlLastIntervalBytes = dlBytes
+								dlLastIntervalBytes = dlBytes.Load()
 							}
 							dlIntervalMutex.Unlock()
 						}
@@ -590,13 +657,13 @@ loadPhase:
 								if progress > 100 {
 									progress = 100
 								}
-								currentRate := common.BytesToMbps(dlBytes, elapsed)
+								currentRate := common.BytesToMbps(dlBytes.Load(), elapsed)
 								progressCallback(common.TestProgress{
 									TestType:    common.BufferbloatTest,
 									Progress:    progress,
 									ElapsedTime: elapsed,
 									CurrentRate: currentRate,
-									BytesSent:   bytesSent,
+									BytesSent:   bytesSent.Load(),
 									LossPct: func() float64 {
 										if lossAnalyzer != nil {
 											return lossAnalyzer.DownlinkLossPct()
@@ -613,22 +680,27 @@ loadPhase:
 				}()
 
 				dlWg := sync.WaitGroup{}
-				addRecv := func(n int64) { dlBytes += n }
+				var dlSpawners sync.WaitGroup
+				addRecv := func(n int64) { dlBytes.Add(n) }
 				startDL := func() {
-					if dlThreads >= 32 {
+					if dlThreads.Load() >= 32 {
 						return
 					}
-					dlThreads++
+					dlThreads.Add(1)
+					dlThreadsStarted.Add(1)
 					dlWg.Add(1)
 					go func() {
 						defer dlWg.Done()
+						defer dlThreads.Add(-1)
 						_ = c.tcpDownloadWorker(dlCtx, testReq, addRecv)
 					}()
 				}
 				for i := 0; i < 4; i++ {
 					startDL()
 				}
+				dlSpawners.Add(1)
 				go func() {
+					defer dlSpawners.Done()
 					t := time.NewTicker(1 * time.Second)
 					defer t.Stop()
 					for {
@@ -636,33 +708,37 @@ loadPhase:
 						case <-dlCtx.Done():
 							return
 						case <-t.C:
-							if dlThreads >= 32 {
+							if dlThreads.Load() >= 32 {
 								continue
 							}
-							if len(intervalMetrics) >= 3 {
-								last := intervalMetrics[len(intervalMetrics)-3:]
-								s := []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
-								if common.Plateau3(s, 10.0) {
-									continue
-								}
+							// Ramp on the downlink's own samples; the uplink
+							// metrics are frozen by now.
+							dlIntervalMutex.Lock()
+							nMetrics := len(dlIntervalMetrics)
+							var s []float64
+							if nMetrics >= 3 {
+								last := dlIntervalMetrics[nMetrics-3:]
+								s = []float64{last[0].Throughput, last[1].Throughput, last[2].Throughput}
+							}
+							dlIntervalMutex.Unlock()
+							if nMetrics >= 3 && common.Plateau3(s, 10.0) {
+								continue
 							}
 							startDL()
 						}
 					}
 				}()
+				dlSpawners.Wait()
 				dlWg.Wait()
 				close(dlIntervalDone)
 				<-probeDone
 
-				if dlBytes > 0 {
-					var dlMaxThr float64
-					dlIntervalMutex.Lock()
-					if len(dlIntervalMetrics) > 0 {
-						_, _, dlMaxThr, _, _, _ = common.CalculateIntervalStatistics(dlIntervalMetrics)
-					}
-					dlIntervalMutex.Unlock()
-					_ = dlMaxThr
+				dlIntervalMutex.Lock()
+				if len(dlIntervalMetrics) > 0 {
+					_, _, dlMaxThroughput, _, _, _ = common.CalculateIntervalStatistics(dlIntervalMetrics)
 				}
+				dlIntervalMutex.Unlock()
+				dlDuration = time.Since(dlStart).Seconds()
 			}
 			if lossAnalyzer != nil {
 				lossAnalyzer.EndPhase()
@@ -677,46 +753,53 @@ loadPhase:
 				BBProtocolTest: testReq.ProtoTest,
 			}
 			if testReq.ProtoLoad == "tcp" {
-				result.BBThreadsDownlink = dlThreads
+				result.BBThreadsDownlink = int(dlThreadsStarted.Load())
 			}
-			if dlBytes > 0 {
-				result.BytesReceived += dlBytes
+			if dlBytes.Load() > 0 {
+				result.BytesReceived += dlBytes.Load()
 			}
 			result.Duration = end.Sub(startTime).Seconds()
-			result.BytesSent = bytesSent
+			result.BytesSent = bytesSent.Load()
 			if testReq.ProtoLoad == "tcp" {
-				result.BBThreadsUplink = threads
+				result.BBThreadsUplink = int(threadsStarted.Load())
 			}
 
 			intervalMutex.Lock()
 			result.IntervalMetrics = intervalMetrics
 			intervalMutex.Unlock()
 
+			// Uplink rate over the uplink load window only; dividing by the
+			// whole test (baseline + uplink + downlink) understated it.
+			uplinkDuration := loadEnd.Sub(loadStart).Seconds()
+			uplinkMean := common.BytesToMbps(bytesSent.Load(), uplinkDuration)
 			switch {
 			case len(intervalMetrics) > 0:
-				minThr, medianThr, maxThr, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
+				minThr, _, maxThr, _, _, _ := common.CalculateIntervalStatistics(intervalMetrics)
 				result.MinThroughput = minThr
-				result.MedianThroughput = medianThr
+				result.MedianThroughput = medianIntervalThroughput(intervalMetrics)
 				result.MaxThroughput = maxThr
-				result.MeanThroughput = common.BytesToMbps(bytesSent, result.Duration)
+				result.MeanThroughput = uplinkMean
 
 			default:
-				thr := common.BytesToMbps(bytesSent, result.Duration)
-				result.MinThroughput = thr
-				result.MeanThroughput = thr
-				result.MedianThroughput = thr
-				result.MaxThroughput = thr
+				result.MinThroughput = uplinkMean
+				result.MeanThroughput = uplinkMean
+				result.MedianThroughput = uplinkMean
+				result.MaxThroughput = uplinkMean
 			}
 			result.LoadedThroughputUplinkMbps = result.MeanThroughput
 			result.AvgThroughputUplinkMbps = result.MeanThroughput
 			result.MaxThroughputUplinkMbps = result.MaxThroughput
 
-			if dlBytes > 0 {
-				dlAvg := common.BytesToMbps(dlBytes, float64(testReq.Duration))
+			if dlBytes.Load() > 0 {
+				if dlDuration <= 0 {
+					dlDuration = float64(testReq.Duration)
+				}
+				dlAvg := common.BytesToMbps(dlBytes.Load(), dlDuration)
 				result.LoadedThroughputDownlinkMbps = dlAvg
 				result.AvgThroughputDownlinkMbps = dlAvg
-				if result.MaxThroughputDownlinkMbps < dlAvg {
-					result.MaxThroughputDownlinkMbps = dlAvg
+				result.MaxThroughputDownlinkMbps = dlAvg
+				if dlMaxThroughput > dlAvg {
+					result.MaxThroughputDownlinkMbps = dlMaxThroughput
 				}
 			}
 
@@ -738,11 +821,19 @@ loadPhase:
 				result.MinLatency, result.MeanLatency, result.MedianLatency, result.MaxLatency = common.CalculateStatistics(loadedLatUplink)
 				result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(loadedLatUplink)
 			}
+			if len(baselineLat) >= 2 {
+				_, result.BaselineJitterMs, _, _, _, _ = common.CalculateJitterStatistics(baselineLat)
+			}
 
 			if lossAnalyzer != nil {
 				result.BaselineLossPct = lossAnalyzer.BaselineLossPct()
 				result.PacketLoss = lossAnalyzer.UplinkLossPct()
 				result.DownlinkLoadedLossPct = lossAnalyzer.DownlinkLossPct()
+			}
+			// For UDP load the server's own count of delivered datagrams is
+			// the authoritative uplink loss figure.
+			if udpLoadLoss >= 0 {
+				result.PacketLoss = udpLoadLoss
 			}
 
 			result.SuitabilityUnloaded = common.SuitabilityFromMetrics(common.SuitabilityInput{
@@ -777,13 +868,13 @@ loadPhase:
 				if progress > 100 {
 					progress = 100
 				}
-				currentRate := common.BytesToMbps(bytesSent, elapsed)
+				currentRate := common.BytesToMbps(bytesSent.Load(), elapsed)
 				progressCallback(common.TestProgress{
 					TestType:    common.BufferbloatTest,
 					Progress:    progress,
 					ElapsedTime: elapsed,
 					CurrentRate: currentRate,
-					BytesSent:   bytesSent,
+					BytesSent:   bytesSent.Load(),
 					LossPct: func() float64 {
 						if lossAnalyzer != nil {
 							return lossAnalyzer.UplinkLossPct()
@@ -806,25 +897,17 @@ func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestReques
 	if useTLS && testReq.ServerTLSPort > 0 {
 		port = testReq.ServerTLSPort
 	}
-	switch {
-	case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-		target = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(port))
-
-	case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-		target = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, port)
-
-	default:
-		target = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(port))
-	}
+	target = joinHostPort(testReq.ServerAddr, port)
 	var conn net.Conn
 	var err error
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	switch {
 	case useTLS:
-		tlsConf := &tls.Config{InsecureSkipVerify: true}
-		conn, err = tls.Dial("tcp", target, tlsConf)
+		tlsConf := &tls.Config{InsecureSkipVerify: !c.tlsVerifyCert, ServerName: stripBrackets(testReq.ServerAddr)} //nolint:gosec // configurable; self-signed test servers are the default workflow
+		conn, err = tls.DialWithDialer(dialer, "tcp", target, tlsConf)
 
 	default:
-		conn, err = net.Dial("tcp", target)
+		conn, err = dialer.Dial("tcp", target)
 	}
 	if err != nil {
 		return err
@@ -839,7 +922,9 @@ func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestReques
 	})
 
 	var ack map[string]string
+	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
 	_ = json.NewDecoder(conn).Decode(&ack)
+	_ = conn.SetReadDeadline(time.Time{})
 
 	mss := tcpEffectiveMSS(c, conn)
 	send := buf
@@ -853,17 +938,55 @@ func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestReques
 	for {
 		select {
 		case <-ctx.Done():
+			// Abandon the unsent buffer instead of draining it: with a
+			// bloated queue Close() otherwise kept pushing uplink load into
+			// the following phase.
+			abandonSendBuffer(conn)
 			return nil
 		default:
+			// A write blocked on a stalled peer must observe the phase end.
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			n, err := conn.Write(send)
 			if n > 0 {
 				add(int64(n))
 			}
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
 				return err
 			}
 		}
 	}
+}
+
+// abandonSendBuffer makes Close() discard queued data (RST) rather than
+// linger delivering it.
+func abandonSendBuffer(conn net.Conn) {
+	var tcp *net.TCPConn
+	switch v := conn.(type) {
+	case *net.TCPConn:
+		tcp = v
+	case *tls.Conn:
+		tcp, _ = v.NetConn().(*net.TCPConn)
+	}
+	if tcp != nil {
+		_ = tcp.SetLinger(0)
+	}
+}
+
+// localIPToward returns the local address the kernel would use to reach
+// serverAddr (host:port), or nil.
+func localIPToward(serverAddr string) net.IP {
+	conn, err := net.Dial("udp", serverAddr)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+		return la.IP
+	}
+	return nil
 }
 func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequest, add func(int64)) error {
 	var target string
@@ -872,25 +995,17 @@ func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequ
 	if useTLS && testReq.ServerTLSPort > 0 {
 		port = testReq.ServerTLSPort
 	}
-	switch {
-	case len(testReq.ServerAddr) > 2 && testReq.ServerAddr[0] == '[' && testReq.ServerAddr[len(testReq.ServerAddr)-1] == ']':
-		target = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(port))
-
-	case testReq.UseIPv6 && testReq.ServerAddr != "localhost" && testReq.ServerAddr != "127.0.0.1":
-		target = fmt.Sprintf("[%s]:%d", testReq.ServerAddr, port)
-
-	default:
-		target = net.JoinHostPort(strings.Trim(testReq.ServerAddr, "[]"), fmt.Sprint(port))
-	}
+	target = joinHostPort(testReq.ServerAddr, port)
 	var conn net.Conn
 	var err error
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	switch {
 	case useTLS:
-		tlsConf := &tls.Config{InsecureSkipVerify: true}
-		conn, err = tls.Dial("tcp", target, tlsConf)
+		tlsConf := &tls.Config{InsecureSkipVerify: !c.tlsVerifyCert, ServerName: stripBrackets(testReq.ServerAddr)} //nolint:gosec // configurable; self-signed test servers are the default workflow
+		conn, err = tls.DialWithDialer(dialer, "tcp", target, tlsConf)
 
 	default:
-		conn, err = net.Dial("tcp", target)
+		conn, err = dialer.Dial("tcp", target)
 	}
 	if err != nil {
 		return err
@@ -930,12 +1045,11 @@ func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequ
 }
 
 func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestRequest, serverAddr string, buf []byte, add func(int64)) error {
-	tlsConf := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"netsplain-quic"},
-	}
+	tlsConf := c.quicTLSConfig()
 
-	session, err := quic.DialAddr(context.Background(), serverAddr, tlsConf, nil)
+	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+	session, err := quic.DialAddr(dialCtx, serverAddr, tlsConf, nil)
+	dialCancel()
 	if err != nil {
 		return fmt.Errorf("failed to establish QUIC session for load generation (%s): %w", serverAddr, err)
 	}
@@ -949,9 +1063,9 @@ func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestReque
 	}
 	defer stream.Close()
 
+	// Initialize QUIC connection for load generation
 	_ = json.NewEncoder(stream).Encode(map[string]any{
 		"type":     common.QUICTest,
-		"mode":     common.QUICSinkMode,
 		"size":     common.LargeTest,
 		"parallel": 1,
 		"duration": 3600,
@@ -961,9 +1075,21 @@ func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestReque
 	_ = json.NewDecoder(stream).Decode(&ack)
 
 	send := buf
-	if len(send) > 1200 {
+	if len(send) > 1200 { // Respect typical QUIC packet size limits
 		send = buf[:1200]
 	}
+
+	// A Write blocked on flow control does not observe ctx; unblock it when
+	// the load phase ends so the worker (and the whole test) cannot hang.
+	stopWrite := make(chan struct{})
+	defer close(stopWrite)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = stream.SetWriteDeadline(time.Now())
+		case <-stopWrite:
+		}
+	}()
 
 	for {
 		select {
@@ -979,4 +1105,32 @@ func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestReque
 			}
 		}
 	}
+}
+
+// udpLoadLossFromServer ends a UDP load session the same way the UDP
+// throughput test does: it sends the control packet carrying the number of
+// datagrams sent and reads the server's result, returning the loss
+// percentage the server computed from its received count. ok is false when
+// no datagrams were sent or the exchange failed.
+func udpLoadLossFromServer(conn *net.UDPConn, sent uint32) (float64, bool) {
+	if sent == 0 {
+		return 0, false
+	}
+	control := make([]byte, 12)
+	binary.BigEndian.PutUint32(control[0:4], sent)
+	binary.BigEndian.PutUint32(control[4:8], 1) // control packet
+	binary.BigEndian.PutUint32(control[8:12], sent)
+	var result common.TestResult
+	if err := exchangeUDPControl(conn, control, &result); err != nil {
+		iqlog.Debugf("bufferbloat: UDP load loss unavailable: %v", err)
+		return 0, false
+	}
+	if result.PacketsReceived < 0 {
+		return 0, false
+	}
+	loss := 100.0 * (1.0 - float64(result.PacketsReceived)/float64(sent))
+	if loss < 0 {
+		loss = 0
+	}
+	return loss, true
 }

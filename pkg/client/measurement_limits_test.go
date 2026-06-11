@@ -133,3 +133,24 @@ func TestQUICUploadLatency(t *testing.T) {
 		t.Fatalf("no throughput measured: %+v", result)
 	}
 }
+
+// The bufferbloat UDP load generator slept per packet and delivered a small
+// fraction of the requested rate; it must keep up with the schedule.
+func TestBufferbloatUDPLoadKeepsUp(t *testing.T) {
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	var result *common.TestResult
+	var err error
+	const mbps = 20
+	runWithTimeout(t, 40*time.Second, func() {
+		result, err = c.RunBufferbloatTest(common.BufferbloatTestParams{Duration: 2, BaselineProbeHz: 10, LoadBandwidth: mbps, LoadPacketSize: 1200, ProtoTest: "tcp", ProtoLoad: "udp", Downlink: false})
+	})
+	if err != nil {
+		t.Fatalf("RunBufferbloatTest: %v", err)
+	}
+	if result.LoadedThroughputUplinkMbps < mbps*0.6 {
+		t.Fatalf("uplink load %.1f Mbps, want at least 60%% of the requested %d", result.LoadedThroughputUplinkMbps, mbps)
+	}
+	if result.LoadedThroughputUplinkMbps > mbps*1.5 {
+		t.Fatalf("uplink load %.1f Mbps overshoots the requested %d", result.LoadedThroughputUplinkMbps, mbps)
+	}
+}
