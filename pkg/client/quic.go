@@ -147,15 +147,21 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	defer stream.Close()
 
 	testParams := struct {
-		Type     common.TestType `json:"type"`
-		Size     common.TestSize `json:"size"`
-		Duration int             `json:"duration"`
-		Proto    int             `json:"proto"`
+		Type             common.TestType `json:"type"`
+		Size             common.TestSize `json:"size"`
+		Duration         int             `json:"duration"`
+		Proto            int             `json:"proto"`
+		Mode             string          `json:"mode,omitempty"`
+		DownloadDuration int             `json:"download-duration,omitempty"`
 	}{
 		Type:     common.QUICTest,
 		Size:     testReq.Size,
 		Duration: testReq.Duration,
 		Proto:    common.QUICProtoVersion,
+	}
+	if !testReq.OneWay {
+		testParams.Mode = common.TCPBidirMode
+		testParams.DownloadDuration = testReq.DownloadDurationSeconds()
 	}
 
 	if err := json.NewEncoder(stream).Encode(testParams); err != nil {
@@ -427,6 +433,18 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	}
 
 	result.Direction = common.DirectionUpload
+	if !testReq.OneWay {
+		downloadCtx, downloadCancel := context.WithCancel(c.baseContext())
+		down, derr := runQUICDownloadLeg(downloadCtx, stream, ackReader, testReq, progressCallback)
+		downloadCancel()
+		switch {
+		case derr != nil:
+			result.DownloadError = derr.Error()
+
+		default:
+			result.Download = down
+		}
+	}
 
 	return result, nil
 }

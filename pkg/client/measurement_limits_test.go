@@ -115,7 +115,7 @@ func TestParallelIsBounded(t *testing.T) {
 	}
 }
 
-func TestQUICUploadLatency(t *testing.T) {
+func TestQUICBidirectionalLatencyBothDirections(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	const duration = 1
 	var result *common.TestResult
@@ -131,6 +131,19 @@ func TestQUICUploadLatency(t *testing.T) {
 	}
 	if result.BytesSent == 0 || result.MeanThroughput <= 0 {
 		t.Fatalf("no throughput measured: %+v", result)
+	}
+	if result.Download == nil {
+		t.Fatalf("no download leg: DownloadError=%q", result.DownloadError)
+	}
+	down := result.Download
+	if down.BytesReceived <= 0 || down.MeanThroughput <= 0 {
+		t.Fatalf("download leg not measured: %+v", down)
+	}
+	if down.MeanLatency <= 0 || down.MedianLatency <= 0 || down.MinLatency <= 0 {
+		t.Fatalf("download latency statistics missing: %+v", down)
+	}
+	if down.Duration < duration-0.2 || down.Duration > duration+0.6 {
+		t.Fatalf("Download.Duration = %.2fs, want about %ds", down.Duration, duration)
 	}
 }
 

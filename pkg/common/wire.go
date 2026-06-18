@@ -152,7 +152,7 @@ const MinUnsolicitedControlLen = 400
 // exclusive with the bufferbloat "download" mode and omitted for --one-way.
 const TCPBidirMode = "bidir"
 
-// Frame layout shared by the QUIC upload and the
+// Frame layout shared by the QUIC throughput test (both directions) and the
 // TCP download leg. The sender streams frames back to back, each a
 // FrameHeaderLen header followed by the payload (see frame.go):
 //
@@ -166,7 +166,7 @@ const TCPBidirMode = "bidir"
 // echoed send timestamp), from which the sender derives round-trip latency
 // under load; the result frame follows the end frame.
 //
-// The QUIC receiver acknowledges each upload frame.
+// QUIC framing uses mode and download-duration to select the transfer leg.
 // Peers must agree on the wire identifier below.
 const (
 	FrameHeaderLen = 16
