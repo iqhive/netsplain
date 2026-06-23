@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -281,9 +282,7 @@ func (m model) updateServerConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.currentScreen = mainMenuScreen
 		m.cursor = 0
 	case "backspace":
-		if len(m.serverAddr) > 0 {
-			m.serverAddr = m.serverAddr[:len(m.serverAddr)-1]
-		}
+		m.serverAddr = trimLastRune(m.serverAddr)
 	default:
 		m.serverAddr += typedText(msg)
 	}
@@ -370,9 +369,7 @@ func (m model) updateRemoteConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.inputMode = ""
 		}
 	case "backspace":
-		if len(m.inputBuffer) > 0 {
-			m.inputBuffer = m.inputBuffer[:len(m.inputBuffer)-1]
-		}
+		m.inputBuffer = trimLastRune(m.inputBuffer)
 	default:
 		m.inputBuffer += typedText(msg)
 	}
@@ -431,15 +428,24 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 	var results []common.TestResult
 	var errs []string
 
-	// The Server Configuration screen edits m.serverAddr; use it when the
-	// --client flag was not set, so the configured address is not ignored.
-	target := m.cfg.Client()
-	if target == "" {
-		target = m.serverAddr
-	}
+	// m.serverAddr starts as the --client value and is what the Server
+	// Configuration screen edits; preferring the flag here ignored those
+	// edits whenever --client had been given.
+	target := m.serverAddr
 	_, ipv4, ipv6, err := m.cfg.GetAddressesFor(target)
 	if err != nil {
 		return testCompleteMsg{err: fmt.Errorf("failed to resolve server address: %v", err)}
+	}
+	// An explicit host:port selects the target port.
+	tcpPort, udpPort := m.cfg.TCPPort(), m.cfg.UDPPort()
+	if port, err := m.cfg.GetPortFor(target); err == nil && port > 0 && port != tcpPort {
+		const defaultPort = 5201
+		if tcpPort == defaultPort {
+			tcpPort = port
+		}
+		if udpPort == defaultPort {
+			udpPort = port
+		}
 	}
 
 	addresses := []struct {
@@ -456,7 +462,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		}{"IPv4", ipv4.String()})
 	}
 
-	if ipv6.IsValid() && m.cfg.UseIPv6() {
+	if ipv6.IsValid() && (m.cfg.UseIPv6() || !ipv4.IsValid()) {
 		addresses = append(addresses, struct {
 			label string
 			addr  string
@@ -470,7 +476,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 			continue
 		}
 
-		c := client.NewClient(a.addr, m.cfg.TCPPort(), m.cfg.TLSPort(), m.cfg.UDPPort(), m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
+		c := client.NewClient(a.addr, tcpPort, m.cfg.TLSPort(), udpPort, m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
 		if _, ok := m.selected[5]; ok {
 			result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
 				Duration:        m.cfg.BBDuration(),
@@ -488,7 +494,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 				errs = append(errs, fmt.Sprintf("Bufferbloat (%s): %v", a.label, err))
 
 			default:
-				results = append(results, *result)
+				results = append(results, withAddress(*result, a.addr))
 			}
 			completedTests++
 		}
@@ -507,7 +513,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					errs = append(errs, fmt.Sprintf("TCP %s (%s): %v", size, a.label, err))
 
 				default:
-					results = append(results, *result)
+					results = append(results, withAddress(*result, a.addr))
 				}
 			}
 			completedTests++
@@ -526,7 +532,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					errs = append(errs, fmt.Sprintf("UDP %s (%s): %v", size, a.label, err))
 
 				default:
-					results = append(results, *result)
+					results = append(results, withAddress(*result, a.addr))
 				}
 			}
 			completedTests++
@@ -544,7 +550,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 					errs = append(errs, fmt.Sprintf("QUIC %s (%s): %v", size, a.label, err))
 
 				default:
-					results = append(results, *result)
+					results = append(results, withAddress(*result, a.addr))
 				}
 			}
 			completedTests++
@@ -579,7 +585,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 				errs = append(errs, fmt.Sprintf("DNS (%s): %v", a.label, err))
 
 			default:
-				results = append(results, *result)
+				results = append(results, withAddress(*result, a.addr))
 			}
 			completedTests++
 		}
@@ -613,6 +619,7 @@ func (m model) runRemoteTests() tea.Msg {
 		result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
 			"server-addr":     serverHost(m.serverAddr),
 			"server-tcp-port": m.cfg.TCPPort(),
+			"server-tls-port": m.cfg.TLSPort(),
 			"size":            common.SmallTest,
 			"parallel":        m.cfg.Parallel(),
 			"duration":        m.cfg.Duration(),
@@ -1002,7 +1009,7 @@ func (m model) viewRemoteConfig() string {
 
 	case m.inputMode == "key":
 		s += fmt.Sprintf("API Endpoint: %s\n", m.apiEndpoint)
-		s += fmt.Sprintf("API Key: %s\n\n", strings.Repeat("*", len(m.inputBuffer)))
+		s += fmt.Sprintf("API Key: %s\n\n", strings.Repeat("*", utf8.RuneCountInString(m.inputBuffer)))
 		s += helpStyle.Render("Enter the API key, then press Enter")
 	}
 
@@ -1188,7 +1195,45 @@ func orderedSizes(results []common.TestResult) []common.TestSize {
 	return append(ordered, extra...)
 }
 
+// trimLastRune removes the last character of s. Trimming a byte, as
+// before, left a partial UTF-8 sequence behind after a multi-byte character.
+func trimLastRune(s string) string {
+	if s == "" {
+		return s
+	}
+	_, size := utf8.DecodeLastRuneInString(s)
+	return s[:len(s)-size]
+}
+
+// withAddress stamps a result with the server address it was measured
+// against so dual-stack runs are shown per family rather than merged.
+func withAddress(result common.TestResult, addr string) common.TestResult {
+	result.Address = addr
+	return result
+}
+
+// perAddress renders results once per server address, labelling each block
+// when the measurement covers multiple addresses.
+func perAddress(results []common.TestResult, render func([]common.TestResult) string) string {
+	groups := common.GroupResultsByAddress(results)
+	var s strings.Builder
+	for _, g := range groups {
+		if len(groups) > 1 && g.Address != "" {
+			s.WriteString(fmt.Sprintf("Server address: %s\n", g.Address))
+		}
+		s.WriteString(render(g.Results))
+		if len(groups) > 1 {
+			s.WriteString("\n")
+		}
+	}
+	return s.String()
+}
+
 func (m model) formatThroughputTable(testType common.TestType, results []common.TestResult) string {
+	return perAddress(results, func(r []common.TestResult) string { return m.formatThroughputTableFor(testType, r) })
+}
+
+func (m model) formatThroughputTableFor(testType common.TestType, results []common.TestResult) string {
 	var s strings.Builder
 
 	sizeGroups := make(map[common.TestSize][]common.TestResult)
@@ -1245,6 +1290,10 @@ func (m model) formatThroughputTable(testType common.TestType, results []common.
 }
 
 func (m model) formatLatencyTable(testType common.TestType, results []common.TestResult) string {
+	return perAddress(results, func(r []common.TestResult) string { return m.formatLatencyTableFor(testType, r) })
+}
+
+func (m model) formatLatencyTableFor(testType common.TestType, results []common.TestResult) string {
 	var s strings.Builder
 
 	sizeGroups := make(map[common.TestSize][]common.TestResult)
@@ -1312,11 +1361,15 @@ func (m model) formatMTUTable(results []common.TestResult) string {
 }
 
 func (m model) formatBufferbloatTable(results []common.TestResult) string {
+	return perAddress(results, m.formatBufferbloatTableFor)
+}
+
+func (m model) formatBufferbloatTableFor(results []common.TestResult) string {
 	if len(results) == 0 {
 		return ""
 	}
 
-	result := results[0] // Bufferbloat tests typically return one result
+	result := results[0] // one result per address
 	var s strings.Builder
 
 	s.WriteString(fmt.Sprintf("%-20s %-12s %-12s %-12s\n", "Metric", "Low Load", "Delta", "High Load"))

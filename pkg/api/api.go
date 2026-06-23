@@ -24,21 +24,92 @@ type API struct {
 	server      *server.Server
 	client      *client.Client
 	authManager *auth.AuthManager
+	// testSlot admits one measurement at a time: two tests sharing the NIC,
+	// CPU and bottleneck queue silently corrupt each other's results.
+	testSlot chan struct{}
 }
 
 func NewAPI(authManager *auth.AuthManager) *API {
-	return &API{authManager: authManager}
+	return &API{authManager: authManager, testSlot: make(chan struct{}, 1)}
+}
+
+// AdoptServer hands the API the measurement server the process is already
+// running, so /api/server/stop and /api/server/start act on it instead of
+// reporting "no server running" while it serves (or fighting it for ports).
+func (a *API) AdoptServer(s *server.Server) {
+	a.mu.Lock()
+	a.server = s
+	a.mu.Unlock()
 }
 
 // maxRequestBodyBytes bounds every JSON request body: test parameters are a
 // few hundred bytes, so anything larger is a mistake or an attack.
 const maxRequestBodyBytes = 1 << 20
 
+// maxAPIPayloadSize bounds caller-supplied payload sizes; the built-in
+// large payload is 10 MiB.
+const maxAPIPayloadSize = 64 << 20
+
 // decodeJSONBody decodes the request body into dst, refusing bodies larger
-// than maxRequestBodyBytes.
+// than maxRequestBodyBytes. It accepts hyphens and underscores in object keys.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	return json.NewDecoder(r.Body).Decode(dst)
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		return err
+	}
+	normalized := make(map[string]json.RawMessage, len(raw))
+	for k, v := range raw {
+		normalized[strings.ReplaceAll(k, "-", "_")] = v
+	}
+	buf, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(buf, dst)
+}
+
+// writeJSON sends v as a JSON response with the given status. Marshalling
+// first means an encoding failure becomes a 500 instead of a committed 200
+// with a truncated body, and the content type is set (net/http sniffed the
+// unlabelled bodies as text/plain).
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		iqlog.Errorf("Error encoding response: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if _, err := w.Write(body); err != nil {
+		iqlog.Errorf("Error writing response: %v", err)
+	}
+}
+
+// validateTestLimits rejects durations and payload sizes the server or the
+// client would refuse (or that would exhaust memory) before a test starts.
+func validateTestLimits(duration, payloadSize int) error {
+	if duration < 0 || duration > common.MaxTestDurationSeconds {
+		return fmt.Errorf("duration must be between 0 and %d seconds", common.MaxTestDurationSeconds)
+	}
+	if payloadSize < 0 || payloadSize > maxAPIPayloadSize {
+		return fmt.Errorf("payload size must be between 0 and %d bytes", maxAPIPayloadSize)
+	}
+	return nil
+}
+
+// acquireTestSlot admits the request to run a test, or answers 409 when
+// another test is in progress. The returned release must be called when the
+// test has finished.
+func (a *API) acquireTestSlot(w http.ResponseWriter) (release func(), ok bool) {
+	select {
+	case a.testSlot <- struct{}{}:
+		return func() { <-a.testSlot }, true
+	default:
+		http.Error(w, "another test is already running; retry when it has finished", http.StatusConflict)
+		return nil, false
+	}
 }
 
 func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
@@ -57,6 +128,21 @@ func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsP
 	}
 	a.server = srv
 	return nil
+}
+
+// serverPorts reports the ports the managed server is bound to, or nil.
+func (a *API) serverPorts() map[string]interface{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.server == nil {
+		return nil
+	}
+	return map[string]interface{}{
+		"tcp_port":  a.server.GetTCPPort(),
+		"tls_port":  a.server.GetTLSPort(),
+		"udp_port":  a.server.GetUDPPort(),
+		"quic_port": a.server.GetQUICPort(),
+	}
 }
 
 func (a *API) StopServer() error {
@@ -84,6 +170,7 @@ func (a *API) setClient(c *client.Client) *client.Client {
 func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	// The TLS port was dropped here, so use-tls requests dialed port 0.
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunTCPTestWithProgress(common.TCPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
@@ -96,6 +183,7 @@ func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort i
 
 func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunUDPTestWithProgress(common.UDPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
@@ -106,11 +194,13 @@ func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort i
 
 func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.DiscoverMTUWithProgress(nil)
 }
 
 func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, 0, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunTCPFastOpenMTUTest(common.TCPTestParams{
 		Size:        size,
 		PayloadSize: payloadSize,
@@ -124,6 +214,7 @@ func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serv
 
 func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, queries int, serial int, parallel int, recordType string, recordName string, verbose bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient("", 0, 0, 0, 0, dnsPort, dnsServer, verbose, false, false, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunDNSTestWithProgress(common.DNSTestParams{
 		Queries:    queries,
 		Serial:     serial,
@@ -135,6 +226,7 @@ func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, que
 
 func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payload string, payloadFile string, queries int, serial int, parallel int, verbose bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", verbose, false, false, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunHTTPTestWithProgress(common.HTTPTestParams{
 		Method:      method,
 		URL:         url,
@@ -146,19 +238,22 @@ func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payloa
 	}, nil)
 }
 
-func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, numDSCPPackets int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, numDSCPPackets int, allDSCP bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunQoSTestWithProgress(common.QoSTestParams{
 		Mode:           mode,
 		DSCP:           dscp,
 		Duration:       duration,
 		Bandwidth:      bandwidth,
 		NumDSCPPackets: numDSCPPackets,
+		AllDSCP:        allDSCP,
 	}, nil)
 }
 
 func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, duration int, probeHz int, bandwidth int, packetSize int, protoLoad string, protoTest string, enablePCAP bool, uplink bool, downlink bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 	return c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
 		Duration:        duration,
 		BaselineProbeHz: probeHz,
@@ -181,6 +276,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 	}
 
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
+	c.SetContext(ctx)
 
 	summary := &common.TestSummary{
 		ServerAddress:  serverAddr,
@@ -274,10 +370,18 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 	}
 
 	if runUDP {
+		// Small and medium use the built-in 64/256-byte datagrams; only the
+		// large run uses a full-size datagram (mirroring the CLI). A fixed
+		// 1400 bytes for all three ran the same measurement three times
+		// under different labels.
 		for _, size := range sizes {
+			payload := 0
+			if size == common.LargeTest {
+				payload = 1400
+			}
 			result, err := c.RunUDPTest(common.UDPTestParams{
 				Size:        size,
-				PayloadSize: 1400,
+				PayloadSize: payload,
 				Duration:    duration,
 				Bandwidth:   udpBandwidth,
 			})
@@ -296,10 +400,7 @@ func (a *API) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(map[string]string{"status": "ok"}); err != nil {
-			iqlog.Errorf("Error encoding health response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
 	mux.HandleFunc("/api/server/start", func(w http.ResponseWriter, r *http.Request) {
@@ -310,14 +411,14 @@ func (a *API) HTTPHandler() http.Handler {
 
 		var params struct {
 			Address     string `json:"address"`
-			TCPPort     int    `json:"tcp-port"`
-			TLSPort     int    `json:"tls-port"`
-			UDPPort     int    `json:"udp-port"`
-			QUICPort    int    `json:"quic-port"`
+			TCPPort     int    `json:"tcp_port"`
+			TLSPort     int    `json:"tls_port"`
+			UDPPort     int    `json:"udp_port"`
+			QUICPort    int    `json:"quic_port"`
 			Verbose     bool   `json:"verbose"`
-			UseTLS      bool   `json:"use-tls"`
-			TLSCertFile string `json:"tls-cert-file"`
-			TLSKeyFile  string `json:"tls-key-file"`
+			UseTLS      bool   `json:"use_tls"`
+			TLSCertFile string `json:"tls_cert_file"`
+			TLSKeyFile  string `json:"tls_key_file"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -330,10 +431,11 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(map[string]string{"status": "server started"}); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
+		response := map[string]interface{}{"status": "server started"}
+		for k, v := range a.serverPorts() {
+			response[k] = v
 		}
+		writeJSON(w, http.StatusOK, response)
 	})
 
 	mux.HandleFunc("/api/server/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -347,10 +449,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(map[string]string{"status": "server stopped"}); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "server stopped"})
 	})
 
 	mux.HandleFunc("/api/test/tcp", func(w http.ResponseWriter, r *http.Request) {
@@ -360,25 +459,34 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr     string          `json:"server-addr"`
-			ServerTCPPort  int             `json:"server-tcp-port"`
-			ServerTLSPort  int             `json:"server-tls-port"`
-			ServerUDPPort  int             `json:"server-udp-port"`
-			ServerQUICPort int             `json:"server-quic-port"`
+			ServerAddr     string          `json:"server_addr"`
+			ServerTCPPort  int             `json:"server_tcp_port"`
+			ServerTLSPort  int             `json:"server_tls_port"`
+			ServerUDPPort  int             `json:"server_udp_port"`
+			ServerQUICPort int             `json:"server_quic_port"`
 			Size           common.TestSize `json:"size"`
-			PayloadSize    int             `json:"payload-size"`
+			PayloadSize    int             `json:"payload_size"`
 			Parallel       int             `json:"parallel"`
 			Duration       int             `json:"duration"`
-			BufferSize     int             `json:"buffer-size"`
+			BufferSize     int             `json:"buffer_size"`
 			Verbose        bool            `json:"verbose"`
-			UseTLS         bool            `json:"use-tls"`
-			UseIPv6        bool            `json:"use-ipv6"`
+			UseTLS         bool            `json:"use_tls"`
+			UseIPv6        bool            `json:"use_ipv6"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, params.PayloadSize); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		result, err := a.RunTCPTest(
 			r.Context(),
@@ -400,10 +508,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/udp", func(w http.ResponseWriter, r *http.Request) {
@@ -413,24 +518,33 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			ServerAddr     string          `json:"server-addr"`
-			ServerTCPPort  int             `json:"server-tcp-port"`
-			ServerTLSPort  int             `json:"server-tls-port"`
-			ServerUDPPort  int             `json:"server-udp-port"`
-			ServerQUICPort int             `json:"server-quic-port"`
+			ServerAddr     string          `json:"server_addr"`
+			ServerTCPPort  int             `json:"server_tcp_port"`
+			ServerTLSPort  int             `json:"server_tls_port"`
+			ServerUDPPort  int             `json:"server_udp_port"`
+			ServerQUICPort int             `json:"server_quic_port"`
 			Size           common.TestSize `json:"size"`
-			PayloadSize    int             `json:"payload-size"`
+			PayloadSize    int             `json:"payload_size"`
 			Duration       int             `json:"duration"`
 			Bandwidth      int             `json:"bandwidth"`
 			Verbose        bool            `json:"verbose"`
-			UseTLS         bool            `json:"use-tls"`
-			UseIPv6        bool            `json:"use-ipv6"`
+			UseTLS         bool            `json:"use_tls"`
+			UseIPv6        bool            `json:"use_ipv6"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, params.PayloadSize); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		result, err := a.RunUDPTest(
 			r.Context(),
@@ -450,10 +564,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/quic", func(w http.ResponseWriter, r *http.Request) {
@@ -476,8 +587,18 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		c := a.setClient(client.NewClient(params.ServerAddr, 0, 0, 0, params.ServerQUICPort, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil))
+		c.SetContext(r.Context())
 		result, err := c.RunQUICTest(common.QUICTestParams{
 			Size:     params.Size,
 			Duration: params.Duration,
@@ -488,10 +609,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/mtu", func(w http.ResponseWriter, r *http.Request) {
@@ -513,6 +631,11 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		mtu, err := a.DiscoverMTU(
 			r.Context(),
@@ -528,10 +651,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(map[string]int{"mtu": mtu, "mtu-hint": params.MTUHint}); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, map[string]int{"mtu": mtu, "mtu-hint": params.MTUHint})
 	})
 
 	mux.HandleFunc("/api/test/tcp_fastopen", func(w http.ResponseWriter, r *http.Request) {
@@ -558,8 +678,18 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		c := a.setClient(client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, params.UseTLS, params.UseIPv6, false, true, nil))
+		c.SetContext(r.Context())
 		result, err := c.RunTCPTest(common.TCPTestParams{
 			Size:        params.Size,
 			Parallel:    params.Parallel,
@@ -575,10 +705,7 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		result.Type = common.TCPFastOpenTest
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/tls_fastopen", func(w http.ResponseWriter, r *http.Request) {
@@ -606,10 +733,20 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		// TLS is what distinguishes this endpoint: the client is created with
 		// useTLS and the TLS port, and the params say so too.
 		c := a.setClient(client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, true, params.UseIPv6, params.TLSVerifyCert, params.SessionResume, nil))
+		c.SetContext(r.Context())
 		result, err := c.RunTCPTest(common.TCPTestParams{
 			Size:        params.Size,
 			Parallel:    params.Parallel,
@@ -626,10 +763,7 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		result.Type = common.TLSFastOpenTest
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/tcp_fastopen_mtu", func(w http.ResponseWriter, r *http.Request) {
@@ -655,6 +789,15 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, params.PayloadSize); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		result, err := a.RunTCPFastOpenMTUTest(
 			r.Context(),
@@ -675,10 +818,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/mss_clamp", func(w http.ResponseWriter, r *http.Request) {
@@ -701,6 +841,11 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		// Zero means "default"; anything outside the TCP MSS option (uint16)
 		// or IP TTL (uint8) range is a client error.
@@ -720,6 +865,7 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		c := a.setClient(client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil))
+		c.SetContext(r.Context())
 		result, err := c.RunMSSClampTest(common.MSSClampTestParams{
 			OriginalMSS: params.OriginalMSS,
 			MaxTTL:      params.MaxTTL,
@@ -730,10 +876,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/dns", func(w http.ResponseWriter, r *http.Request) {
@@ -757,6 +900,11 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		result, err := a.RunDNSTest(
 			r.Context(),
@@ -775,10 +923,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/http", func(w http.ResponseWriter, r *http.Request) {
@@ -802,6 +947,11 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		// payload_file names a file on the API server's own filesystem; an
 		// API-key holder could read any local file and have it sent to an
@@ -828,10 +978,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/qos", func(w http.ResponseWriter, r *http.Request) {
@@ -848,16 +995,25 @@ func (a *API) HTTPHandler() http.Handler {
 			Duration       int    `json:"duration"`
 			Bandwidth      int    `json:"bandwidth"`
 			NumDSCPPackets int    `json:"num_dscp_packets"`
-
-			Verbose bool `json:"verbose"`
-			UseTLS  bool `json:"use_tls"`
-			UseIPv6 bool `json:"use_ipv6"`
+			AllDSCP        bool   `json:"all_dscp"` // absent -> false (Go zero value): use the standard PHB set
+			Verbose        bool   `json:"verbose"`
+			UseTLS         bool   `json:"use_tls"`
+			UseIPv6        bool   `json:"use_ipv6"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		if params.Mode == "" {
 			// "disabled" is rejected by the client, so every mode-less
@@ -887,6 +1043,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Duration,
 			params.Bandwidth,
 			params.NumDSCPPackets,
+			params.AllDSCP,
 			params.Verbose,
 			params.UseTLS,
 			params.UseIPv6,
@@ -897,10 +1054,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/bufferbloat", func(w http.ResponseWriter, r *http.Request) {
@@ -932,6 +1086,15 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 		result, err := a.RunBufferbloatTest(
 			r.Context(),
 			params.ServerAddr,
@@ -956,10 +1119,7 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(result); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, result)
 	})
 
 	mux.HandleFunc("/api/test/full", func(w http.ResponseWriter, r *http.Request) {
@@ -991,6 +1151,15 @@ func (a *API) HTTPHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := validateTestLimits(params.Duration, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		release, ok := a.acquireTestSlot(w)
+		if !ok {
+			return
+		}
+		defer release()
 
 		summary, err := a.RunFullTest(
 			r.Context(),
@@ -1017,10 +1186,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		if err := json.NewEncoder(w).Encode(summary); err != nil {
-			iqlog.Errorf("Error encoding response: %v", err)
-		}
+		writeJSON(w, http.StatusOK, summary)
 	})
 
 	mux.HandleFunc("/api/config", a.handleConfigManagement)
@@ -1081,8 +1247,22 @@ func (a *API) authMiddleware(next http.Handler) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), apiKeyContextKey, keyInfo))
 		r = r.WithContext(context.WithValue(r.Context(), startTimeContextKey, startTime))
 
-		next.ServeHTTP(w, r)
+		// Record the response status for every authenticated request.
+		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(recorder, r)
+		a.logAuditEvent(r, recorder.status, time.Since(startTime), keyInfo.Key, string(keyInfo.Role), "")
 	})
+}
+
+// statusRecorder captures the status code a handler wrote.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
 }
 
 func (a *API) adminMiddleware(next http.Handler) http.Handler {
@@ -1093,13 +1273,8 @@ func (a *API) adminMiddleware(next http.Handler) http.Handler {
 			startTime = startVal
 		}
 		if keyInfo == nil || keyInfo.Role != auth.RoleAdmin {
-			keyDesc := "<none>"
-			role := ""
-			if keyInfo != nil {
-				keyDesc = keyInfo.Key
-				role = string(keyInfo.Role)
-			}
-			a.logAuditEvent(r, http.StatusForbidden, time.Since(startTime), keyDesc, role, "Admin access required")
+			// The auth middleware audits the 403 with the request's key.
+			_ = startTime
 			http.Error(w, "Admin access required", http.StatusForbidden)
 			return
 		}
@@ -1108,19 +1283,12 @@ func (a *API) adminMiddleware(next http.Handler) http.Handler {
 }
 
 func (a *API) logAuditEvent(r *http.Request, statusCode int, duration time.Duration, apiKey string, role string, errorMsg string) {
-	keyPrefix := ""
-	switch {
-	case len(apiKey) > 8:
-		keyPrefix = apiKey[:8] + "..."
-
-	case apiKey != "":
-		keyPrefix = apiKey + "..."
-	}
-
+	// A fingerprint, never key material: the old prefix was the whole key
+	// for short keys and most of it for the README's example.
 	event := auth.AuditEvent{
 		Timestamp:  time.Now(),
 		ClientIP:   auth.GetClientIP(r),
-		APIKey:     keyPrefix,
+		APIKey:     auth.KeyFingerprint(apiKey),
 		Role:       role,
 		Method:     r.Method,
 		Path:       r.URL.Path,
@@ -1201,14 +1369,14 @@ func (a *API) handleGenerateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+	// "api-key" is kept for existing callers; "api_key" matches the revoke
+	// endpoint's request field.
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"api_key":     key,
 		"api-key":     key,
 		"role":        req.Role,
 		"description": req.Description,
-	}); err != nil {
-		iqlog.Errorf("Error encoding generate key response: %v", err)
-	}
+	})
 }
 
 func (a *API) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
@@ -1280,7 +1448,7 @@ func (a *API) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"quic-port":         5202,
 		"duration":          10,
 		"parallel":          1,
-		"tcp-buffer":        128,
+		"tcp-buffer":        0,
 		"udp-packet":        1400,
 		"udp-bandwidth":     1000,
 		"use-tls":           false,
@@ -1328,11 +1496,11 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sensitiveFields := map[string]bool{
-		"api-key":        true,
-		"api-admin-key":  true,
-		"api-address":    true,
-		"api-rate-limit": true,
-		"api-audit-log":  true,
+		"api_key":        true,
+		"api_admin_key":  true,
+		"api_address":    true,
+		"api_rate_limit": true,
+		"api_audit_log":  true,
 	}
 
 	for field := range configUpdate {
@@ -1420,36 +1588,33 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	response := map[string]interface{}{
-		"message":        "Configuration updated successfully",
-		"updated_fields": len(configUpdate),
-	}
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		iqlog.Errorf("Error encoding config update response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-	}
+	// The values were validated but nothing applies them: the API has no
+	// per-process defaults store. Say so instead of claiming success.
+	http.Error(w, "runtime configuration updates are not supported; pass test parameters with each request", http.StatusNotImplemented)
 }
 
-// clientForRequest builds a client from the request's own server settings.
-// Reusing a client left behind by an earlier call would silently run the
-// test against that call's server address and ports.
-func (a *API) clientForRequest(testReq *common.TestRequest) *client.Client {
-	return a.setClient(client.NewClient(
+// clientForRequest builds a client from the request's own server settings
+// and attaches ctx so the test stops when the caller does (an HTTP
+// disconnect, timeout, or cancellation) instead of running to completion
+// against nobody. Reusing a client left behind by an earlier call would
+// also silently run the test against that call's server address and ports.
+func (a *API) clientForRequest(ctx context.Context, testReq *common.TestRequest) *client.Client {
+	c := a.setClient(client.NewClient(
 		testReq.ServerAddr, testReq.ServerTCPPort, testReq.ServerTLSPort,
 		testReq.ServerUDPPort, testReq.ServerQUICPort, testReq.DNSServerPort,
 		testReq.DNSServerIP, testReq.Verbose, testReq.UseTLS, testReq.UseIPv6,
 		testReq.TLSVerifyCert, testReq.TLSSessionResume, nil,
 	))
+	c.SetContext(ctx)
+	return c
 }
 
 // RunTestsWithRequest executes multiple tests based on a TestRequest
 func (a *API) RunTestsWithRequest(ctx context.Context, testReq *common.TestRequest) (*common.MultiTestResults, error) {
-	return a.clientForRequest(testReq).RunTestsWithRequest(testReq)
+	return a.clientForRequest(ctx, testReq).RunTestsWithRequest(testReq)
 }
 
 // RunSingleTestWithRequest executes a single test based on a TestRequest
 func (a *API) RunSingleTestWithRequest(ctx context.Context, testReq *common.TestRequest) (*common.TestResult, error) {
-	return a.clientForRequest(testReq).RunSingleTestWithRequest(testReq)
+	return a.clientForRequest(ctx, testReq).RunSingleTestWithRequest(testReq)
 }
