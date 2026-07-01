@@ -1,10 +1,12 @@
 package client
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,6 +168,120 @@ func TestMedianIntervalThroughput(t *testing.T) {
 	}
 	if got := medianIntervalThroughput(nil); got != 0 {
 		t.Fatalf("median of nothing = %v", got)
+	}
+}
+
+// startEchoServer starts a server that answers newline-delimited JSON probes like the server's echo
+// handler; delayFor selects which probe (1-based) is answered late.
+func startEchoServer(t *testing.T, delayFor int, delay time.Duration) net.Addr {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+
+		if _, err := r.ReadBytes('\n'); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("{\"status\":\"ready\"}\n"))
+		n := 0
+		for {
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			n++
+			var p struct {
+				Timestamp int64 `json:"timestamp"`
+			}
+			_ = json.Unmarshal(line, &p)
+			resp, _ := json.Marshal(struct {
+				Received  int64 `json:"received"`
+				Timestamp int64 `json:"timestamp"`
+			}{time.Now().UnixNano(), p.Timestamp})
+			if n == delayFor {
+				go func(b []byte) {
+					time.Sleep(delay)
+					_, _ = conn.Write(append(b, '\n'))
+				}(resp)
+				continue
+			}
+			_, _ = conn.Write(append(resp, '\n'))
+		}
+	}()
+	return ln.Addr()
+}
+
+func TestProbeChannelTimeoutAndStaleEcho(t *testing.T) {
+	addr := startEchoServer(t, 2, probeTimeout+500*time.Millisecond)
+	conn, err := net.Dial("tcp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	pc := newProbeChannel(conn, conn)
+	if err := pc.handshake(map[string]string{"type": "tcp"}); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	rtt, ok, err := pc.probe()
+	if err != nil || !ok || rtt <= 0 || rtt > 1000 {
+		t.Fatalf("probe 1: rtt=%v ok=%v err=%v", rtt, ok, err)
+	}
+
+	start := time.Now()
+	_, ok, err = pc.probe()
+	if err != nil {
+		t.Fatalf("probe 2 returned transport error: %v", err)
+	}
+	if ok {
+		t.Fatal("probe 2 must time out (its echo is delayed past probeTimeout)")
+	}
+	if waited := time.Since(start); waited < probeTimeout-100*time.Millisecond || waited > probeTimeout+time.Second {
+		t.Fatalf("probe 2 waited %v, want about %v", waited, probeTimeout)
+	}
+
+	time.Sleep(700 * time.Millisecond)
+	rtt, ok, err = pc.probe()
+	if err != nil || !ok {
+		t.Fatalf("probe 3: ok=%v err=%v", ok, err)
+	}
+	if rtt > 1000 {
+		t.Fatalf("probe 3 rtt %.1fms: the stale echo of probe 2 was matched to probe 3", rtt)
+	}
+}
+
+func TestProbeChannelHandshakeRejectsNotReady(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufio.NewReader(conn).ReadBytes('\n')
+		_, _ = conn.Write([]byte("{\"status\":\"busy\"}\n"))
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	pc := newProbeChannel(conn, conn)
+	if err := pc.handshake(map[string]string{"type": "tcp"}); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("handshake error = %v, want a not-ready error naming the status", err)
 	}
 }
 

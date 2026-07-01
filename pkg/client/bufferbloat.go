@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -53,7 +52,6 @@ func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, prog
 	if workingTestReq.LoadBandwidth < 0 {
 		workingTestReq.LoadBandwidth = 0
 	}
-	// Validate both transports before starting the load.
 	switch workingTestReq.ProtoLoad {
 	case "tcp", "udp", "quic":
 	case "":
@@ -109,12 +107,12 @@ func (c *Client) runBufferbloatTestWithRequest(testReq *common.TestRequest, prog
 }
 
 func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	// Stop the capture when the owning test ends.
+	// Stop the capture when this measurement ends.
 	if testReq.EnablePCAP && !c.IsPCAPActive() {
 		capturePath := filepath.Join(os.TempDir(), fmt.Sprintf("netsplain_bufferbloat_%d.pcap", time.Now().UnixNano()))
 		switch err := c.StartPCAPCapture(capturePath, []common.TestType{common.BufferbloatTest}); {
 		case err == nil:
-			defer func() { _ = c.StopPCAPCapture() }()
+			defer func() { _ = c.StopPCAPCapture(); _ = os.Remove(capturePath) }()
 
 		default:
 			iqlog.Debugf("bufferbloat: packet capture unavailable: %v", err)
@@ -408,7 +406,7 @@ loadPhase:
 			go func() {
 				defer wg.Done()
 				defer threads.Add(-1)
-				_ = c.quicUploadWorker(loadCtx, testReq, serverAddrLoad, baseBuf, addBytes)
+				_ = c.quicUploadWorker(loadCtx, serverAddrLoad, baseBuf, addBytes)
 			}()
 		}
 		for i := 0; i < 4; i++ {
@@ -473,8 +471,6 @@ loadPhase:
 				}
 				packetsPerSec := targetBitsPerSec / packetBits
 				interval := time.Duration(float64(time.Second) / math.Max(packetsPerSec, 1))
-
-				// A sequence number and zero flags identify a load datagram.
 				payloadSize := testReq.LoadPacketSize
 				if payloadSize < common.MinUDPPacketSize {
 					payloadSize = common.MinUDPPacketSize
@@ -491,14 +487,10 @@ loadPhase:
 						}
 						return
 					default:
-						// Send every datagram the schedule has fallen behind
-						// by (sleeping per packet delivered a small fraction
-						// of the requested rate), then wait for the next slot.
+						// Catch up to the target rate before waiting for the next slot.
 						due := common.UDPPacketsDue(time.Since(loadStart), interval, seq)
 						for i := 0; i < due; i++ {
-							binary.BigEndian.PutUint32(payload[0:4], seq)
-							binary.BigEndian.PutUint32(payload[4:8], 0)
-							binary.BigEndian.PutUint64(payload[8:16], uint64(time.Now().UnixNano()))
+							common.StampUDPDataPacket(payload, seq)
 							n, _ := udpConn.Write(payload)
 							if n > 0 {
 								bytesSent.Add(int64(n))
@@ -929,7 +921,7 @@ func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestReques
 	mss := tcpEffectiveMSS(c, conn)
 	send := buf
 	if mss > 0 {
-		aligned := alignBytesToMSS(len(buf), mss)
+		aligned := common.AlignBytesToMSS(len(buf), mss)
 		if aligned > 0 && aligned <= len(buf) {
 			send = buf[:aligned]
 		}
@@ -1044,11 +1036,9 @@ func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequ
 	}
 }
 
-func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestRequest, serverAddr string, buf []byte, add func(int64)) error {
-	tlsConf := c.quicTLSConfig()
-
+func (c *Client) quicUploadWorker(ctx context.Context, serverAddr string, buf []byte, add func(int64)) error {
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
-	session, err := quic.DialAddr(dialCtx, serverAddr, tlsConf, nil)
+	session, err := quic.DialAddr(dialCtx, serverAddr, c.quicTLSConfig(), nil)
 	dialCancel()
 	if err != nil {
 		return fmt.Errorf("failed to establish QUIC session for load generation (%s): %w", serverAddr, err)
@@ -1057,54 +1047,40 @@ func (c *Client) quicUploadWorker(ctx context.Context, testReq *common.TestReque
 		_ = session.CloseWithError(0, "quic upload done")
 	}()
 
-	stream, err := session.OpenStreamSync(context.Background())
+	stream, err := session.OpenStreamSync(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to open QUIC stream for load generation: %w", err)
 	}
 	defer stream.Close()
 
-	// Initialize QUIC connection for load generation
 	_ = json.NewEncoder(stream).Encode(map[string]any{
 		"type":     common.QUICTest,
-		"size":     common.LargeTest,
-		"parallel": 1,
+		"mode":     common.QUICSinkMode,
 		"duration": 3600,
 	})
 
 	var ack map[string]string
-	_ = json.NewDecoder(stream).Decode(&ack)
-
-	send := buf
-	if len(send) > 1200 { // Respect typical QUIC packet size limits
-		send = buf[:1200]
+	_ = stream.SetReadDeadline(time.Now().Add(dialTimeout))
+	if err := json.NewDecoder(stream).Decode(&ack); err != nil {
+		return fmt.Errorf("QUIC load session not acknowledged: %w", err)
 	}
 
-	// A Write blocked on flow control does not observe ctx; unblock it when
-	// the load phase ends so the worker (and the whole test) cannot hang.
-	stopWrite := make(chan struct{})
-	defer close(stopWrite)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = stream.SetWriteDeadline(time.Now())
-		case <-stopWrite:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = stream.SetWriteDeadline(time.Now()) })
+	defer stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-			n, err := stream.Write(send)
-			if n > 0 {
-				add(int64(n))
+	for ctx.Err() == nil {
+		n, err := stream.Write(buf)
+		if n > 0 {
+			add(int64(n))
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
-			if err != nil {
-				return err
-			}
+			return err
 		}
 	}
+	return nil
 }
 
 // udpLoadLossFromServer ends a UDP load session the same way the UDP
@@ -1116,10 +1092,7 @@ func udpLoadLossFromServer(conn *net.UDPConn, sent uint32) (float64, bool) {
 	if sent == 0 {
 		return 0, false
 	}
-	control := make([]byte, 12)
-	binary.BigEndian.PutUint32(control[0:4], sent)
-	binary.BigEndian.PutUint32(control[4:8], 1) // control packet
-	binary.BigEndian.PutUint32(control[8:12], sent)
+	control := common.NewUDPControlPacket(sent, 0xFFFFFFFF)
 	var result common.TestResult
 	if err := exchangeUDPControl(conn, control, &result); err != nil {
 		iqlog.Debugf("bufferbloat: UDP load loss unavailable: %v", err)

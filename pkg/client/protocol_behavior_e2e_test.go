@@ -323,6 +323,31 @@ func assertFastOpenDownload(t *testing.T, result *common.TestResult) {
 	}
 }
 
+func TestBufferbloatShortRun(t *testing.T) {
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	var result *common.TestResult
+	var err error
+	runWithTimeout(t, 40*time.Second, func() {
+		result, err = c.RunBufferbloatTest(common.BufferbloatTestParams{Duration: 2, BaselineProbeHz: 10, LoadBandwidth: 5, LoadPacketSize: 1200, ProtoTest: "tcp", ProtoLoad: "udp", Downlink: false})
+	})
+	if err != nil {
+		t.Fatalf("RunBufferbloatTest: %v", err)
+	}
+	if result.BaselineLatencyMs <= 0 || result.LoadedUplinkLatencyMs <= 0 {
+		t.Fatalf("latency not measured: %+v", result)
+	}
+	if result.BytesSent == 0 || result.LoadedThroughputUplinkMbps <= 0 {
+		t.Fatalf("no load generated: %+v", result)
+	}
+
+	if uplink := common.BytesToMbps(result.BytesSent, 2); result.LoadedThroughputUplinkMbps < uplink*0.5 {
+		t.Fatalf("uplink %.2f Mbps understated for %d bytes over the 2s load window (%.2f)", result.LoadedThroughputUplinkMbps, result.BytesSent, uplink)
+	}
+	if result.PacketLoss < 0 || result.PacketLoss > 100 {
+		t.Fatalf("uplink loss %.2f out of range", result.PacketLoss)
+	}
+}
+
 func TestDiscoverMTUOnLoopback(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	ifaceMTU, err := c.getRouteAwareMTU("127.0.0.1")
