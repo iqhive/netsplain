@@ -1428,6 +1428,18 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 			}
 
 			result.Direction = common.DirectionUpload
+			if !testReq.OneWay {
+				downloadCtx, downloadCancel := context.WithCancel(c.baseContext())
+				down, derr := c.runUDPDownloadLeg(downloadCtx, conn, testReq, packetSize, progressCallback)
+				downloadCancel()
+				switch {
+				case derr != nil:
+					result.DownloadError = derr.Error()
+
+				default:
+					result.Download = down
+				}
+			}
 
 			return &result, nil
 

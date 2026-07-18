@@ -86,13 +86,3 @@ func remoteIP(conn interface{ RemoteAddr() net.Addr }) netip.Addr {
 	}
 	return ap.Addr().Unmap()
 }
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}

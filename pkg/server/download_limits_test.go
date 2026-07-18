@@ -153,9 +153,3 @@ func TestRemoteIP(t *testing.T) {
 		})
 	}
 }
-
-func heldDownloadSlots(s *Server) int {
-	s.dlMu.Lock()
-	defer s.dlMu.Unlock()
-	return s.dlGlobal
-}

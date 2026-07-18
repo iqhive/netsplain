@@ -871,6 +871,8 @@ type udpSession struct {
 	// burstSeen outlives the burst bookkeeping (cleared once the result is
 	// sent) so a burst session is still refused a download afterwards.
 	burstSeen bool
+	// dl is the download leg, once the source has asked for one.
+	dl *udpDownloadState
 }
 
 // observeData accounts one received data packet. A QoS burst packet only
@@ -912,7 +914,7 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 
 	defer func() {
 		sessionsMu.Lock()
-		clear(sessions)
+		dropAllUDPSessions(sessions)
 		sessionsMu.Unlock()
 	}()
 
@@ -931,8 +933,11 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 			for id, session := range sessions {
 				switch {
 				case now.Sub(session.lastPacketTime) > finishedSessionTTL:
-					delete(sessions, id)
+					dropUDPSession(sessions, id)
 					iqlog.Debugf("Removed inactive UDP session from %s", id)
+				case session.dl != nil && session.dl.expired(now):
+
+					session.dl = nil
 				}
 			}
 			sessionsMu.Unlock()
@@ -984,6 +989,9 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 		}
 
 		if flags&common.FlagUDPDownloadAny != 0 {
+			sessionsMu.Lock()
+			s.handleUDPDownloadControl(dlCtx, conn, sessions, addr, flags, buffer[:n], now)
+			sessionsMu.Unlock()
 			continue
 		}
 
@@ -1346,27 +1354,5 @@ func (s *Server) handleTCPEchoTest(conn net.Conn, decoder *json.Decoder) {
 
 	if s.verbose {
 		log.Printf("TCP echo test completed for %s", conn.RemoteAddr().String())
-	}
-}
-
-func evictUDPSession(sessions map[netip.AddrPort]*udpSession) {
-	var victim netip.AddrPort
-	found := false
-	checked := 0
-	for id, session := range sessions {
-		if session.finalResult != nil {
-			delete(sessions, id)
-			return
-		}
-		if !found {
-			victim, found = id, true
-		}
-		checked++
-		if checked >= 8 {
-			break
-		}
-	}
-	if found {
-		delete(sessions, victim)
 	}
 }
