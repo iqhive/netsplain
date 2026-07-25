@@ -63,6 +63,11 @@ type model struct {
 	testProgress   float64
 	currentStats   string
 
+	// progressCh carries testProgressMsg and the final testCompleteMsg from
+	// the background goroutine running the selected tests to Update, via
+	// waitForActivity; it is created fresh for each run.
+	progressCh chan tea.Msg
+
 	skippedMainMenu bool // tracks if we skipped main menu due to pre-configured client
 }
 
@@ -195,7 +200,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.completedTests = msg.completedTests
 		m.totalTests = msg.totalTests
 		m.currentStats = msg.currentStats
-		return m, nil
+		// Keep listening on the same channel for the next update or the
+		// final testCompleteMsg; without this the bar froze after the
+		// first tick because the Cmd that delivered it was one-shot.
+		return m, waitForActivity(m.progressCh)
 	}
 	return m, nil
 }
@@ -326,13 +334,23 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case len(m.selected) > 0:
 			m.currentScreen = testRunningScreen
 			m.running = true
-			return m, m.runTests()
+			m.progressCh = make(chan tea.Msg, 16)
+			return m, tea.Batch(m.runTests(), waitForActivity(m.progressCh))
 
 		case m.cursor == 6:
 			m.message = "Please select at least one test"
 		}
 	}
 	return m, nil
+}
+
+// waitForActivity turns the next message sent on ch into a tea.Cmd, so a
+// background test run can stream live progress into Update instead of a
+// tea.Cmd's usual single return value at the end of the run.
+func waitForActivity(ch chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		return <-ch
+	}
 }
 
 func (m model) updateTestRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -417,14 +435,75 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m model) runTests() tea.Cmd {
 	return func() tea.Msg {
-		if m.mode == remoteMode {
-			return m.runRemoteTestsWithProgress()
+		switch {
+		case m.mode == remoteMode:
+			m.runRemoteTestsWithProgress(m.progressCh)
+
+		default:
+			m.runLocalTestsWithProgress(m.progressCh)
 		}
-		return m.runLocalTestsWithProgress()
+		// The run already delivered every update, including the final
+		// testCompleteMsg, on progressCh; waitForActivity is what forwards
+		// them to Update, so this Cmd itself has nothing left to report.
+		return nil
 	}
 }
 
-func (m model) runLocalTestsWithProgress() tea.Msg {
+// progressTestName is the "Current Test" heading for one progress report:
+// the group label, followed by the leg when the report carries one, so a
+// bidirectional run reads "TCP large (IPv4) upload" and then "... download"
+// rather than one heading over a bar that restarts at zero.
+func progressTestName(label string, d common.Direction) string {
+	if d == "" {
+		return label
+	}
+	return label + " " + string(d)
+}
+
+// formatProgressStats renders a common.TestProgress as the one-line summary
+// shown under "Real-time Stats" while a test is running.
+func formatProgressStats(p common.TestProgress) string {
+	var parts []string
+	if p.ElapsedTime > 0 {
+		parts = append(parts, fmt.Sprintf("Elapsed: %.1fs", p.ElapsedTime))
+	}
+	if p.CurrentRate > 0 {
+		parts = append(parts, fmt.Sprintf("Rate: %.2f Mbps", p.CurrentRate))
+	}
+	// The download leg reports what the client received, so the byte and
+	// packet figures are labelled by direction rather than assumed sent.
+	switch {
+	case p.BytesReceived > 0:
+		parts = append(parts, fmt.Sprintf("Received: %s", common.FormatBytes(p.BytesReceived)))
+	case p.BytesSent > 0:
+		parts = append(parts, fmt.Sprintf("Sent: %s", common.FormatBytes(p.BytesSent)))
+	}
+	switch {
+	case p.PacketsSent > 0:
+		parts = append(parts, fmt.Sprintf("Packets: %d", p.PacketsSent))
+	case p.PacketsReceived > 0:
+		parts = append(parts, fmt.Sprintf("Packets: %d", p.PacketsReceived))
+	}
+	if p.LossPct > 0 {
+		parts = append(parts, fmt.Sprintf("Loss: %.2f%%", p.LossPct))
+	}
+	return strings.Join(parts, " | ")
+}
+
+// countSelectedGroups mirrors the completedTests bookkeeping below: one unit
+// of work per selected test group per address, regardless of how many sizes
+// a group runs internally.
+func countSelectedGroups(selected map[int]struct{}) int {
+	count := 0
+	for i := 0; i <= 5; i++ {
+		if _, ok := selected[i]; ok {
+			count++
+		}
+	}
+	return count
+}
+
+func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 	var results []common.TestResult
 	var errs []string
 
@@ -434,7 +513,8 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 	target := m.serverAddr
 	_, ipv4, ipv6, err := m.cfg.GetAddressesFor(target)
 	if err != nil {
-		return testCompleteMsg{err: fmt.Errorf("failed to resolve server address: %v", err)}
+		ch <- testCompleteMsg{err: fmt.Errorf("failed to resolve server address: %v", err)}
+		return
 	}
 	// An explicit host:port selects the target port.
 	tcpPort, udpPort := m.cfg.TCPPort(), m.cfg.UDPPort()
@@ -470,6 +550,35 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 	}
 
 	completedTests := 0
+	totalTests := len(addresses) * countSelectedGroups(m.selected)
+
+	// report renders one group's live progress into a testProgressMsg;
+	// completedTests is read at call time so the overall count keeps
+	// advancing as later groups run.
+	report := func(label string, p common.TestProgress) {
+		ch <- testProgressMsg{
+			testName:       progressTestName(label, p.Direction),
+			progress:       p.Progress,
+			completedTests: completedTests,
+			totalTests:     totalTests,
+			currentStats:   formatProgressStats(p),
+		}
+	}
+
+	// The client labels only its download reports, so on a bidirectional
+	// run a throughput test's upload reports are stamped here, as the CLI
+	// does; the heading then changes with the leg instead of staying the
+	// same over a bar that drops back to zero. A --one-way run keeps its
+	// undirected heading.
+	oneWay := m.cfg != nil && m.cfg.RequestOneWay()
+	throughputProgress := func(label string) common.ProgressCallback {
+		return func(p common.TestProgress) {
+			if !oneWay && p.Direction == "" {
+				p.Direction = common.DirectionUpload
+			}
+			report(label, p)
+		}
+	}
 
 	for _, a := range addresses {
 		if a.addr == "<invalid>" || a.addr == "" || a.addr == "invalid IP" {
@@ -478,7 +587,8 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 
 		c := client.NewClient(a.addr, tcpPort, m.cfg.TLSPort(), udpPort, m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
 		if _, ok := m.selected[5]; ok {
-			result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
+			label := fmt.Sprintf("Bufferbloat (%s)", a.label)
+			result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
 				Duration:        m.cfg.BBDuration(),
 				BaselineProbeHz: m.cfg.BBProbeHz(),
 				LoadBandwidth:   m.cfg.BBLoadBandwidth(),
@@ -488,7 +598,7 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 				EnablePCAP:      m.cfg.BBPCAP(),
 				Uplink:          m.cfg.BBUplink(),
 				Downlink:        m.cfg.BBDownlink(),
-			})
+			}, func(p common.TestProgress) { report(label, p) })
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Sprintf("Bufferbloat (%s): %v", a.label, err))
@@ -502,12 +612,13 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		if _, ok := m.selected[0]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
 			for _, size := range sizes {
-				result, err := c.RunTCPTest(common.TCPTestParams{
+				label := fmt.Sprintf("TCP %s (%s)", size, a.label)
+				result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:       size,
 					Parallel:   m.cfg.Parallel(),
 					Duration:   m.cfg.Duration(),
 					BufferSize: m.cfg.TCPBufferSize(),
-				})
+				}, throughputProgress(label), nil)
 				switch {
 				case err != nil:
 					errs = append(errs, fmt.Sprintf("TCP %s (%s): %v", size, a.label, err))
@@ -522,11 +633,12 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		if _, ok := m.selected[1]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
 			for _, size := range sizes {
-				result, err := c.RunUDPTest(common.UDPTestParams{
+				label := fmt.Sprintf("UDP %s (%s)", size, a.label)
+				result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
 					Size:      size,
 					Duration:  m.cfg.Duration(),
 					Bandwidth: m.cfg.UDPBandwidth(),
-				})
+				}, throughputProgress(label), nil)
 				switch {
 				case err != nil:
 					errs = append(errs, fmt.Sprintf("UDP %s (%s): %v", size, a.label, err))
@@ -541,10 +653,11 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		if _, ok := m.selected[2]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
 			for _, size := range sizes {
-				result, err := c.RunQUICTest(common.QUICTestParams{
+				label := fmt.Sprintf("QUIC %s (%s)", size, a.label)
+				result, err := c.RunQUICTestWithProgress(common.QUICTestParams{
 					Size:     size,
 					Duration: m.cfg.Duration(),
-				})
+				}, throughputProgress(label))
 				switch {
 				case err != nil:
 					errs = append(errs, fmt.Sprintf("QUIC %s (%s): %v", size, a.label, err))
@@ -557,7 +670,8 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		}
 
 		if _, ok := m.selected[3]; ok {
-			mtu, err := c.DiscoverMTU()
+			label := fmt.Sprintf("MTU Discovery (%s)", a.label)
+			mtu, err := c.DiscoverMTUWithProgress(func(p common.TestProgress) { report(label, p) })
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Sprintf("MTU Discovery (%s): %v", a.label, err))
@@ -573,13 +687,14 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		}
 
 		if _, ok := m.selected[4]; ok {
-			result, err := c.RunDNSTest(common.DNSTestParams{
+			label := fmt.Sprintf("DNS (%s)", a.label)
+			result, err := c.RunDNSTestWithProgress(common.DNSTestParams{
 				Queries:    m.cfg.DNSQueries(),
 				Serial:     m.cfg.DNSSerial(),
 				Parallel:   m.cfg.DNSParallel(),
 				RecordType: m.cfg.DNSRecordType(),
 				RecordName: m.cfg.DNSRecordName(),
-			})
+			}, func(p common.TestProgress) { report(label, p) })
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Sprintf("DNS (%s): %v", a.label, err))
@@ -591,14 +706,18 @@ func (m model) runLocalTestsWithProgress() tea.Msg {
 		}
 	}
 
-	return testCompleteMsg{results: results, errors: errs}
+	ch <- testCompleteMsg{results: results, errors: errs}
 }
 
-func (m model) runRemoteTestsWithProgress() tea.Msg {
-	return m.runRemoteTests()
+func (m model) runRemoteTestsWithProgress(ch chan tea.Msg) {
+	m.runRemoteTests(ch)
 }
 
-func (m model) runRemoteTests() tea.Msg {
+// runRemoteTests drives each selected test as a blocking REST call, so
+// unlike the local path there is no per-size progress to stream; runGroup
+// still announces a group before its call and reports it done afterwards,
+// so the overall bar advances instead of sitting frozen for the whole run.
+func (m model) runRemoteTests(ch chan tea.Msg) {
 	var results []common.TestResult
 	var errs []string
 
@@ -615,81 +734,112 @@ func (m model) runRemoteTests() tea.Msg {
 		}
 	}
 
+	completedTests := 0
+	totalTests := countSelectedGroups(m.selected)
+	runGroup := func(label string, fn func()) {
+		ch <- testProgressMsg{
+			testName:       label,
+			completedTests: completedTests,
+			totalTests:     totalTests,
+			currentStats:   "Waiting for remote API response...",
+		}
+		fn()
+		completedTests++
+		ch <- testProgressMsg{
+			testName:       label,
+			progress:       100,
+			completedTests: completedTests,
+			totalTests:     totalTests,
+		}
+	}
+
 	if _, ok := m.selected[0]; ok {
-		result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
-			"server-addr":     serverHost(m.serverAddr),
-			"server-tcp-port": m.cfg.TCPPort(),
-			"server-tls-port": m.cfg.TLSPort(),
-			"size":            common.SmallTest,
-			"parallel":        m.cfg.Parallel(),
-			"duration":        m.cfg.Duration(),
-			"buffer-size":     m.cfg.TCPBufferSize(),
-			"verbose":         m.cfg.Verbose(),
-			"use-tls":         m.cfg.UseTLS(),
-			"use-ipv6":        m.cfg.UseIPv6(),
+		runGroup("TCP", func() {
+			result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
+				"server-addr":     serverHost(m.serverAddr),
+				"server-tcp-port": m.cfg.TCPPort(),
+				"server-tls-port": m.cfg.TLSPort(),
+				"size":            common.SmallTest,
+				"parallel":        m.cfg.Parallel(),
+				"duration":        m.cfg.Duration(),
+				"buffer-size":     m.cfg.TCPBufferSize(),
+				"verbose":         m.cfg.Verbose(),
+				"use-tls":         m.cfg.UseTLS(),
+				"use-ipv6":        m.cfg.UseIPv6(),
+			})
+			record("TCP", result, err)
 		})
-		record("TCP", result, err)
 	}
 
 	if _, ok := m.selected[1]; ok {
-		result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
-			"server-addr":     serverHost(m.serverAddr),
-			"server-udp-port": m.cfg.UDPPort(),
-			"size":            common.SmallTest,
-			"duration":        m.cfg.Duration(),
-			"bandwidth":       m.cfg.UDPBandwidth(),
-			"verbose":         m.cfg.Verbose(),
-			"use-tls":         m.cfg.UseTLS(),
-			"use-ipv6":        m.cfg.UseIPv6(),
+		runGroup("UDP", func() {
+			result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
+				"server-addr":     serverHost(m.serverAddr),
+				"server-udp-port": m.cfg.UDPPort(),
+				"size":            common.SmallTest,
+				"duration":        m.cfg.Duration(),
+				"bandwidth":       m.cfg.UDPBandwidth(),
+				"verbose":         m.cfg.Verbose(),
+				"use-tls":         m.cfg.UseTLS(),
+				"use-ipv6":        m.cfg.UseIPv6(),
+			})
+			record("UDP", result, err)
 		})
-		record("UDP", result, err)
 	}
 
 	// Bufferbloat runs independently of the UDP selection.
 	if _, ok := m.selected[5]; ok {
-		result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, serverHost(m.serverAddr)))
-		record("Bufferbloat", result, err)
+		runGroup("Bufferbloat", func() {
+			result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, serverHost(m.serverAddr)))
+			record("Bufferbloat", result, err)
+		})
 	}
 
 	if _, ok := m.selected[2]; ok {
-		result, err := m.callRemoteAPI("/api/test/quic", map[string]interface{}{
-			"server_addr":      serverHost(m.serverAddr),
-			"server_quic_port": m.cfg.QUICPort(),
-			"size":             common.SmallTest,
-			"duration":         m.cfg.Duration(),
-			"verbose":          m.cfg.Verbose(),
-			"use_tls":          m.cfg.UseTLS(),
-			"use_ipv6":         m.cfg.UseIPv6(),
+		runGroup("QUIC", func() {
+			result, err := m.callRemoteAPI("/api/test/quic", map[string]interface{}{
+				"server_addr":      serverHost(m.serverAddr),
+				"server_quic_port": m.cfg.QUICPort(),
+				"size":             common.SmallTest,
+				"duration":         m.cfg.Duration(),
+				"verbose":          m.cfg.Verbose(),
+				"use_tls":          m.cfg.UseTLS(),
+				"use_ipv6":         m.cfg.UseIPv6(),
+			})
+			record("QUIC", result, err)
 		})
-		record("QUIC", result, err)
 	}
 
 	if _, ok := m.selected[3]; ok {
-		mtuResult, err := m.callRemoteMTU("/api/test/mtu", map[string]interface{}{
-			"server_addr": serverHost(m.serverAddr),
-			"server_port": m.cfg.UDPPort(),
-			"verbose":     m.cfg.Verbose(),
-			"use_tls":     m.cfg.UseTLS(),
-			"use_ipv6":    m.cfg.UseIPv6(),
+		runGroup("MTU Discovery", func() {
+			mtuResult, err := m.callRemoteMTU("/api/test/mtu", map[string]interface{}{
+				"server_addr": serverHost(m.serverAddr),
+				"server_port": m.cfg.UDPPort(),
+				"verbose":     m.cfg.Verbose(),
+				"use_tls":     m.cfg.UseTLS(),
+				"use_ipv6":    m.cfg.UseIPv6(),
+			})
+			record("MTU Discovery", mtuResult, err)
 		})
-		record("MTU Discovery", mtuResult, err)
 	}
 
 	if _, ok := m.selected[4]; ok {
-		result, err := m.callRemoteAPI("/api/test/dns", map[string]interface{}{
-			"dns_server_ip":   m.cfg.DNSServerIP(),
-			"dns_server_port": m.cfg.DNSServerPort(),
-			"queries":         m.cfg.DNSQueries(),
-			"serial":          m.cfg.DNSSerial(),
-			"parallel":        m.cfg.DNSParallel(),
-			"record_type":     m.cfg.DNSRecordType(),
-			"record_name":     m.cfg.DNSRecordName(),
-			"verbose":         m.cfg.Verbose(),
+		runGroup("DNS", func() {
+			result, err := m.callRemoteAPI("/api/test/dns", map[string]interface{}{
+				"dns_server_ip":   m.cfg.DNSServerIP(),
+				"dns_server_port": m.cfg.DNSServerPort(),
+				"queries":         m.cfg.DNSQueries(),
+				"serial":          m.cfg.DNSSerial(),
+				"parallel":        m.cfg.DNSParallel(),
+				"record_type":     m.cfg.DNSRecordType(),
+				"record_name":     m.cfg.DNSRecordName(),
+				"verbose":         m.cfg.Verbose(),
+			})
+			record("DNS", result, err)
 		})
-		record("DNS", result, err)
 	}
 
-	return testCompleteMsg{results: results, errors: errs}
+	ch <- testCompleteMsg{results: results, errors: errs}
 }
 
 // normaliseEndpoint turns the API endpoint as the user typed it into a base
@@ -1045,14 +1195,14 @@ func (m model) formatResult(result common.TestResult) string {
 
 	switch result.Type {
 	case common.TCPTest:
-		s.WriteString(fmt.Sprintf("TCP Test - Duration: %.2fs, Throughput: %s\n",
-			result.Duration, common.FormatThroughput(result.MeanThroughput)))
+		s.WriteString(fmt.Sprintf("TCP Test - Duration: %.2fs, %s\n",
+			result.Duration, legThroughputSummary(result)))
 	case common.UDPTest:
-		s.WriteString(fmt.Sprintf("UDP Test - Duration: %.2fs, Throughput: %s, Loss: %.2f%%\n",
-			result.Duration, common.FormatThroughput(result.MeanThroughput), result.PacketLoss))
+		s.WriteString(fmt.Sprintf("UDP Test - Duration: %.2fs, %s, %s\n",
+			result.Duration, legThroughputSummary(result), legLossSummary(result)))
 	case common.QUICTest:
-		s.WriteString(fmt.Sprintf("QUIC Test - Duration: %.2fs, Throughput: %s\n",
-			result.Duration, common.FormatThroughput(result.MeanThroughput)))
+		s.WriteString(fmt.Sprintf("QUIC Test - Duration: %.2fs, %s\n",
+			result.Duration, legThroughputSummary(result)))
 	case common.MTUTest:
 		s.WriteString(fmt.Sprintf("MTU Discovery - Path MTU: %d bytes\n", result.MTU))
 	case common.DNSTest:
@@ -1064,6 +1214,39 @@ func (m model) formatResult(result common.TestResult) string {
 	}
 
 	return s.String()
+}
+
+// legThroughputSummary names each measured leg of a throughput result on
+// its own: "Throughput: X" for a one-way run, "Up: X, Down: Y" when the
+// download leg was measured too, and "Down: failed" when it was attempted
+// and failed. The two figures are never folded into one.
+func legThroughputSummary(result common.TestResult) string {
+	switch {
+	case result.Download != nil:
+		return fmt.Sprintf("Up: %s, Down: %s",
+			common.FormatThroughput(result.MeanThroughput), common.FormatThroughput(result.Download.MeanThroughput))
+	case result.DownloadError != "":
+		return fmt.Sprintf("Up: %s, Down: failed", common.FormatThroughput(result.MeanThroughput))
+	}
+	return "Throughput: " + common.FormatThroughput(result.MeanThroughput)
+}
+
+// legLossSummary is the UDP loss part of a result line: one figure for a
+// one-way run, "Loss up/down: a%/b%" when both legs were measured. Each loss
+// figure is followed by the three disjoint anomaly buckets it is summed from,
+// kept per leg (never folded into one): "(lost N, ooo N, corrupt N)" for a
+// one-way run, "(lost N/M, ooo N/M, corrupt N/M)" when both legs ran.
+func legLossSummary(result common.TestResult) string {
+	if result.Download != nil {
+		d := result.Download
+		return fmt.Sprintf("Loss up/down: %.2f%%/%.2f%% (lost %d/%d, ooo %d/%d, corrupt %d/%d)",
+			result.PacketLoss, d.PacketLoss,
+			result.PacketsLost, d.PacketsLost,
+			result.PacketsReordered, d.PacketsReordered,
+			result.PayloadCorrupted, d.PayloadCorrupted)
+	}
+	return fmt.Sprintf("Loss: %.2f%% (lost %d, ooo %d, corrupt %d)",
+		result.PacketLoss, result.PacketsLost, result.PacketsReordered, result.PayloadCorrupted)
 }
 
 // resultSectionOrder fixes the order in which result sections are rendered;
@@ -1208,7 +1391,7 @@ func trimLastRune(s string) string {
 // withAddress stamps a result with the server address it was measured
 // against so dual-stack runs are shown per family rather than merged.
 func withAddress(result common.TestResult, addr string) common.TestResult {
-	result.Address = addr
+	result.SetAddress(addr)
 	return result
 }
 
@@ -1233,60 +1416,126 @@ func (m model) formatThroughputTable(testType common.TestType, results []common.
 	return perAddress(results, func(r []common.TestResult) string { return m.formatThroughputTableFor(testType, r) })
 }
 
+// throughputLeg keys one table row: the results of one size measured in one
+// direction. Grouping by direction as well as size is what keeps an upload
+// and its download from ever being merged into one row.
+type throughputLeg struct {
+	size common.TestSize
+	dir  common.Direction
+}
+
 func (m model) formatThroughputTableFor(testType common.TestType, results []common.TestResult) string {
 	var s strings.Builder
 
-	sizeGroups := make(map[common.TestSize][]common.TestResult)
+	legGroups := make(map[throughputLeg][]common.TestResult)
+	failedDownloads := make(map[common.TestSize]bool)
+	anyDown := false
 	for _, result := range results {
-		sizeGroups[result.Size] = append(sizeGroups[result.Size], result)
+		legGroups[throughputLeg{result.Size, common.DirectionUpload}] = append(legGroups[throughputLeg{result.Size, common.DirectionUpload}], result)
+		switch {
+		case result.Download != nil:
+			anyDown = true
+			legGroups[throughputLeg{result.Size, common.DirectionDownload}] = append(legGroups[throughputLeg{result.Size, common.DirectionDownload}], *result.Download)
+		case result.DownloadError != "":
+			anyDown = true
+			failedDownloads[result.Size] = true
+		}
 	}
 
-	s.WriteString(fmt.Sprintf("%-12s %-15s %-15s %-15s %-15s\n", "Size", "Min (Mbps)", "Average (Mbps)", "Max (Mbps)", "Packet Loss (%)"))
+	switch {
+	case testType == common.UDPTest:
+		// UDP reports packet loss, so it also names the three disjoint
+		// buckets the loss was summed from; the throughput and loss
+		// columns keep their existing format.
+		s.WriteString(fmt.Sprintf("%-12s %-15s %-15s %-15s %-15s %-15s %-15s %-15s\n",
+			"Size", "Min (Mbps)", "Average (Mbps)", "Max (Mbps)", "Packet Loss (%)",
+			"Lost (pkts)", "OOO (pkts)", "Corrupt (pkts)"))
+
+	default:
+		s.WriteString(fmt.Sprintf("%-12s %-15s %-15s %-15s %-15s\n", "Size", "Min (Mbps)", "Average (Mbps)", "Max (Mbps)", "Packet Loss (%)"))
+	}
 	s.WriteString(strings.Repeat("-", 80) + "\n")
 
 	for _, size := range orderedSizes(results) {
-		sizeResults := sizeGroups[size]
-		if len(sizeResults) == 0 {
-			continue
+		label := sizeRowLabel(testType, size)
+		switch {
+		case anyDown:
+			// Only a table with a download leg labels its rows by
+			// direction.
+			s.WriteString(m.formatThroughputRow(testType, label+" Up", legGroups[throughputLeg{size, common.DirectionUpload}]))
+
+		default:
+			s.WriteString(m.formatThroughputRow(testType, label, legGroups[throughputLeg{size, common.DirectionUpload}]))
 		}
+		switch downs := legGroups[throughputLeg{size, common.DirectionDownload}]; {
+		case len(downs) > 0:
+			s.WriteString(m.formatThroughputRow(testType, label+" Down", downs))
 
-		// Every result in the group contributes: a result with interval
-		// min/max supplies those directly, otherwise its mean stands in for
-		// both. Packet loss is recorded for every UDP result regardless.
-		var minThroughput, maxThroughput float64
-		var means, packetLosses []float64
-
-		for i, result := range sizeResults {
-			lo, hi := result.MinThroughput, result.MaxThroughput
-			if lo <= 0 || hi <= 0 {
-				lo, hi = result.MeanThroughput, result.MeanThroughput
-			}
-			if i == 0 || lo < minThroughput {
-				minThroughput = lo
-			}
-			if i == 0 || hi > maxThroughput {
-				maxThroughput = hi
-			}
-			means = append(means, result.MeanThroughput)
-
+		case failedDownloads[size]:
+			row := fmt.Sprintf("%-12s %-15s %-15s %-15s %-15s", label+" Down", "failed", "failed", "failed", "N/A")
 			if testType == common.UDPTest {
-				packetLosses = append(packetLosses, result.PacketLoss)
+				// A failed leg yields no packets, so its buckets are N/A.
+				row += fmt.Sprintf(" %-15s %-15s %-15s", "N/A", "N/A", "N/A")
 			}
+			s.WriteString(row + "\n")
 		}
-
-		_, avgThroughput, _, _ := common.CalculateStatistics(means)
-
-		packetLossStr := "N/A"
-		if len(packetLosses) > 0 {
-			_, avgLoss, _, _ := common.CalculateStatistics(packetLosses)
-			packetLossStr = fmt.Sprintf("%.2f", avgLoss)
-		}
-
-		s.WriteString(fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s\n",
-			sizeRowLabel(testType, size), minThroughput, avgThroughput, maxThroughput, packetLossStr))
 	}
 
 	return s.String()
+}
+
+// formatThroughputRow merges the results of one size measured in one
+// direction (a dual-stack run without addresses contributes one per
+// family) into a single row: the lowest min, the highest max, the mean of
+// the means, and for UDP the mean loss plus the three disjoint anomaly
+// buckets summed across the merged families.
+func (m model) formatThroughputRow(testType common.TestType, label string, legResults []common.TestResult) string {
+	if len(legResults) == 0 {
+		return ""
+	}
+
+	// Every result in the group contributes: a result with interval
+	// min/max supplies those directly, otherwise its mean stands in for
+	// both. Packet loss is recorded for every UDP result regardless.
+	var minThroughput, maxThroughput float64
+	var means, packetLosses []float64
+	var lost, reordered, corrupted int64
+
+	for i, result := range legResults {
+		lo, hi := result.MinThroughput, result.MaxThroughput
+		if lo <= 0 || hi <= 0 {
+			lo, hi = result.MeanThroughput, result.MeanThroughput
+		}
+		if i == 0 || lo < minThroughput {
+			minThroughput = lo
+		}
+		if i == 0 || hi > maxThroughput {
+			maxThroughput = hi
+		}
+		means = append(means, result.MeanThroughput)
+
+		if testType == common.UDPTest {
+			packetLosses = append(packetLosses, result.PacketLoss)
+			lost += result.PacketsLost
+			reordered += result.PacketsReordered
+			corrupted += result.PayloadCorrupted
+		}
+	}
+
+	_, avgThroughput, _, _ := common.CalculateStatistics(means)
+
+	packetLossStr := "N/A"
+	if len(packetLosses) > 0 {
+		_, avgLoss, _, _ := common.CalculateStatistics(packetLosses)
+		packetLossStr = fmt.Sprintf("%.2f", avgLoss)
+	}
+
+	if testType == common.UDPTest {
+		return fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s %-15d %-15d %-15d\n",
+			label, minThroughput, avgThroughput, maxThroughput, packetLossStr, lost, reordered, corrupted)
+	}
+	return fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s\n",
+		label, minThroughput, avgThroughput, maxThroughput, packetLossStr)
 }
 
 func (m model) formatLatencyTable(testType common.TestType, results []common.TestResult) string {

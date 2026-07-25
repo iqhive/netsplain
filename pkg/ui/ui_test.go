@@ -283,6 +283,13 @@ func throughputRow(label string, min, avg, max float64, loss string) string {
 	return fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s\n", label, min, avg, max, loss)
 }
 
+// udpThroughputRow is throughputRow plus the three bucket columns a UDP
+// table appends after the loss column.
+func udpThroughputRow(label string, min, avg, max float64, loss string, lost, ooo, corrupt int64) string {
+	return fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f %-15s %-15d %-15d %-15d\n",
+		label, min, avg, max, loss, lost, ooo, corrupt)
+}
+
 func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -291,29 +298,29 @@ func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 		wantRow  string
 	}{
 		{
-			name:     "udp with interval data shows packet loss",
+			name:     "udp with interval data shows packet loss and buckets",
 			testType: common.UDPTest,
 			results: []common.TestResult{
-				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 10, MeanThroughput: 20, MaxThroughput: 30, PacketLoss: 1.5},
+				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 10, MeanThroughput: 20, MaxThroughput: 30, PacketLoss: 1.5, PacketsLost: 3, PacketsReordered: 1, PayloadCorrupted: 2},
 			},
-			wantRow: throughputRow("Small", 10, 20, 30, "1.50"),
+			wantRow: udpThroughputRow("Small", 10, 20, 30, "1.50", 3, 1, 2),
 		},
 		{
 			name:     "udp IPv4 and IPv6 runs both contribute",
 			testType: common.UDPTest,
 			results: []common.TestResult{
-				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 10, MeanThroughput: 20, MaxThroughput: 30, PacketLoss: 1},
-				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 5, MeanThroughput: 15, MaxThroughput: 40, PacketLoss: 3},
+				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 10, MeanThroughput: 20, MaxThroughput: 30, PacketLoss: 1, PacketsLost: 1, PayloadCorrupted: 1},
+				{Type: common.UDPTest, Size: common.SmallTest, MinThroughput: 5, MeanThroughput: 15, MaxThroughput: 40, PacketLoss: 3, PacketsLost: 2, PacketsReordered: 1},
 			},
-			wantRow: throughputRow("Small", 5, 17.5, 40, "2.00"),
+			wantRow: udpThroughputRow("Small", 5, 17.5, 40, "2.00", 3, 1, 1),
 		},
 		{
-			name:     "udp zero loss still prints a number",
+			name:     "udp zero loss still prints a number and zero buckets",
 			testType: common.UDPTest,
 			results: []common.TestResult{
 				{Type: common.UDPTest, Size: common.LargeTest, MinThroughput: 1, MeanThroughput: 2, MaxThroughput: 3},
 			},
-			wantRow: throughputRow("Large", 1, 2, 3, "0.00"),
+			wantRow: udpThroughputRow("Large", 1, 2, 3, "0.00", 0, 0, 0),
 		},
 		{
 			name:     "tcp shows N/A for loss",
@@ -335,9 +342,9 @@ func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 			name:     "unsized result gets an All row",
 			testType: common.UDPTest,
 			results: []common.TestResult{
-				{Type: common.UDPTest, MinThroughput: 1, MeanThroughput: 2, MaxThroughput: 3, PacketLoss: 0.5},
+				{Type: common.UDPTest, MinThroughput: 1, MeanThroughput: 2, MaxThroughput: 3, PacketLoss: 0.5, PacketsReordered: 4},
 			},
-			wantRow: throughputRow("All", 1, 2, 3, "0.50"),
+			wantRow: udpThroughputRow("All", 1, 2, 3, "0.50", 0, 4, 0),
 		},
 	}
 
@@ -347,6 +354,12 @@ func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 			table := m.formatThroughputTable(tc.testType, tc.results)
 			if !strings.Contains(table, tc.wantRow) {
 				t.Errorf("table missing row %q:\n%s", tc.wantRow, table)
+			}
+			if tc.testType == common.UDPTest && !strings.Contains(table, "Lost (pkts)") {
+				t.Errorf("udp table header does not expose the buckets:\n%s", table)
+			}
+			if tc.testType == common.TCPTest && strings.Contains(table, "Lost (pkts)") {
+				t.Errorf("tcp table must not grow bucket columns:\n%s", table)
 			}
 		})
 	}
