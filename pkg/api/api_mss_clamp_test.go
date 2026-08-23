@@ -111,18 +111,46 @@ func TestMSSClampEndpoint_ValidRequest(t *testing.T) {
 	}
 }
 
-func TestMSSClampEndpoint_InvalidMethod(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatalf("Failed to create auth manager: %v", err)
+// Values outside the TCP MSS option / IP TTL ranges are rejected up front
+// with 400, before any probe is attempted.
+func TestMSSClampEndpoint_InvalidParams(t *testing.T) {
+	handler := newMSSClampHandler(t)
+
+	tests := []struct {
+		name        string
+		originalMSS int
+		maxTTL      int
+		wantText    string
+	}{
+		{"negative original_mss", -1, 30, "original_mss"},
+		{"original_mss above 65535", 65536, 30, "original_mss"},
+		{"negative max_ttl", 1460, -1, "max_ttl"},
+		{"max_ttl above 255", 1460, 256, "max_ttl"},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := postMSSClamp(t, handler, map[string]interface{}{
+				"server_addr":     "127.0.0.1",
+				"server_tcp_port": 5201,
+				"original_mss":    tt.originalMSS,
+				"max_ttl":         tt.maxTTL,
+			}, "test_key")
 
-	a := NewAPI(authManager)
-	handler := a.HTTPHandler()
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected %d, got %d: %s", http.StatusBadRequest, w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), tt.wantText) {
+				t.Errorf("error should name %s, got: %s", tt.wantText, w.Body.String())
+			}
+		})
+	}
+}
 
-	req := httptest.NewRequest("GET", "/api/test/mss_clamp", nil)
+func TestMSSClampEndpoint_InvalidMethod(t *testing.T) {
+	handler := newMSSClampHandler(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/test/mss_clamp", nil)
 	req.Header.Set("X-API-Key", "test_key")
-
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
@@ -132,18 +160,11 @@ func TestMSSClampEndpoint_InvalidMethod(t *testing.T) {
 }
 
 func TestMSSClampEndpoint_InvalidJSON(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatalf("Failed to create auth manager: %v", err)
-	}
+	handler := newMSSClampHandler(t)
 
-	a := NewAPI(authManager)
-	handler := a.HTTPHandler()
-
-	req := httptest.NewRequest("POST", "/api/test/mss_clamp", bytes.NewReader([]byte("invalid json")))
+	req := httptest.NewRequest(http.MethodPost, "/api/test/mss_clamp", bytes.NewReader([]byte("invalid json")))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", "test_key")
-
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
@@ -153,33 +174,14 @@ func TestMSSClampEndpoint_InvalidJSON(t *testing.T) {
 }
 
 func TestMSSClampEndpoint_MissingAuth(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatalf("Failed to create auth manager: %v", err)
-	}
+	handler := newMSSClampHandler(t)
 
-	a := NewAPI(authManager)
-	handler := a.HTTPHandler()
-
-	requestBody := map[string]interface{}{
-		"server-addr":  "127.0.0.1",
-		"server-port":  5201,
-		"original-mss": 1460,
-		"max-ttl":      30,
-		"verbose":      false,
-		"use-ipv6":     false,
-	}
-
-	jsonBody, err := json.Marshal(requestBody)
-	if err != nil {
-		t.Fatalf("Failed to marshal request body: %v", err)
-	}
-
-	req := httptest.NewRequest("POST", "/api/test/mss_clamp", bytes.NewReader(jsonBody))
-	req.Header.Set("Content-Type", "application/json")
-
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
+	w := postMSSClamp(t, handler, map[string]interface{}{
+		"server_addr":     "127.0.0.1",
+		"server_tcp_port": 5201,
+		"original_mss":    1460,
+		"max_ttl":         30,
+	}, "")
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("Expected status 401 (unauthorized), got %d", w.Code)

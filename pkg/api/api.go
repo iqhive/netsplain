@@ -1,4 +1,4 @@
-// Package api serves measurement requests over HTTP.
+// Package api exposes measurement controls through HTTP endpoints.
 package api
 
 import (
@@ -17,18 +17,29 @@ import (
 	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
+	"github.com/iqhive/netsplain/pkg/trend"
 )
 
+// API handles HTTP measurement requests.
 type API struct {
 	mu          sync.Mutex
 	server      *server.Server
 	client      *client.Client
 	authManager *auth.AuthManager
-	// testSlot admits one measurement at a time: two tests sharing the NIC,
-	// CPU and bottleneck queue silently corrupt each other's results.
+
 	testSlot chan struct{}
+
+	scheduleMu   sync.Mutex
+	jobs         map[string]*scheduledJob
+	trendStore   trend.Store
+	jobsFilePath string
+
+	anomalyAlert     bool
+	defaultWebhook   string
+	defaultThreshold float64
 }
 
+// NewAPI constructs the HTTP measurement interface.
 func NewAPI(authManager *auth.AuthManager) *API {
 	return &API{authManager: authManager, testSlot: make(chan struct{}, 1)}
 }
@@ -50,8 +61,6 @@ const maxRequestBodyBytes = 1 << 20
 // large payload is 10 MiB.
 const maxAPIPayloadSize = 64 << 20
 
-// decodeJSONBody decodes the request body into dst, refusing bodies larger
-// than maxRequestBodyBytes. It accepts hyphens and underscores in object keys.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var raw map[string]json.RawMessage
@@ -103,11 +112,22 @@ func validateTestLimits(duration, payloadSize int) error {
 // another test is in progress. The returned release must be called when the
 // test has finished.
 func (a *API) acquireTestSlot(w http.ResponseWriter) (release func(), ok bool) {
+	release, ok = a.tryAcquireTestSlot()
+	if !ok {
+		http.Error(w, "another test is already running; retry when it has finished", http.StatusConflict)
+	}
+	return release, ok
+}
+
+// tryAcquireTestSlot is acquireTestSlot without the HTTP response, for a
+// caller that isn't handling a request, such as a scheduled job: it must
+// skip its run rather than block or corrupt a foreground test's
+// measurement by sharing the NIC and CPU with it.
+func (a *API) tryAcquireTestSlot() (release func(), ok bool) {
 	select {
 	case a.testSlot <- struct{}{}:
 		return func() { <-a.testSlot }, true
 	default:
-		http.Error(w, "another test is already running; retry when it has finished", http.StatusConflict)
 		return nil, false
 	}
 }
@@ -122,15 +142,12 @@ func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsP
 
 	srv := server.NewServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, tlsCertFile, tlsKeyFile)
 	if err := srv.Start(); err != nil {
-		// Leave no half-started server behind, or every later StartServer
-		// would report "server already running".
 		return err
 	}
 	a.server = srv
 	return nil
 }
 
-// serverPorts reports the ports the managed server is bound to, or nil.
 func (a *API) serverPorts() map[string]interface{} {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -145,6 +162,7 @@ func (a *API) serverPorts() map[string]interface{} {
 	}
 }
 
+// StopServer stops the measurement server managed by this API. It returns an error if none is running.
 func (a *API) StopServer() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -167,37 +185,47 @@ func (a *API) setClient(c *client.Client) *client.Client {
 	return c
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
-	// The TLS port was dropped here, so use-tls requests dialed port 0.
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool, minAutoRunSeconds int, maxTimeToPlateauSeconds int, runAfterPlateauSeconds int, oneWay bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
 	return c.RunTCPTestWithProgress(common.TCPTestParams{
-		Size:        size,
-		PayloadSize: payloadSize,
-		Parallel:    parallel,
-		Duration:    duration,
-		BufferSize:  bufferSize,
-		UseTLS:      useTLS,
+		Size:                    size,
+		PayloadSize:             payloadSize,
+		Parallel:                parallel,
+		Duration:                duration,
+		BufferSize:              bufferSize,
+		UseTLS:                  useTLS,
+		MinAutoRunSeconds:       minAutoRunSeconds,
+		MaxTimeToPlateauSeconds: maxTimeToPlateauSeconds,
+		RunAfterPlateauSeconds:  runAfterPlateauSeconds,
+		OneWay:                  oneWay,
 	}, nil, nil)
 }
 
-func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
+// RunUDPTest runs one UDP throughput test; oneWay as for RunTCPTest.
+func (a *API) RunUDPTest(ctx context.Context, serverAddr string, serverUDPPort int, size common.TestSize, payloadSize int, duration int, bandwidth int, verbose bool, useTLS bool, useIPv6 bool, minAutoRunSeconds int, maxTimeToPlateauSeconds int, runAfterPlateauSeconds int, oneWay bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
 	return c.RunUDPTestWithProgress(common.UDPTestParams{
-		Size:        size,
-		PayloadSize: payloadSize,
-		Duration:    duration,
-		Bandwidth:   bandwidth,
+		Size:                    size,
+		PayloadSize:             payloadSize,
+		Duration:                duration,
+		Bandwidth:               bandwidth,
+		MinAutoRunSeconds:       minAutoRunSeconds,
+		MaxTimeToPlateauSeconds: maxTimeToPlateauSeconds,
+		RunAfterPlateauSeconds:  runAfterPlateauSeconds,
+		OneWay:                  oneWay,
 	}, nil, nil)
 }
 
+// DiscoverMTU probes the path to the server over UDP and returns the discovered MTU in bytes.
 func (a *API) DiscoverMTU(ctx context.Context, serverAddr string, serverUDPPort int, verbose bool, useTLS bool, useIPv6 bool) (int, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
 	return c.DiscoverMTUWithProgress(nil)
 }
 
+// RunTCPFastOpenMTUTest runs TCP Fast Open measurements with a range of MTU sizes.
 func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serverTCPPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, 0, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
@@ -208,10 +236,11 @@ func (a *API) RunTCPFastOpenMTUTest(ctx context.Context, serverAddr string, serv
 		Duration:    duration,
 		BufferSize:  bufferSize,
 		UseFastOpen: true,
-		MTUHint:     0, // Will test specific MTU sizes: 1400, 1450, 1500
+		MTUHint:     0,
 	})
 }
 
+// RunDNSTest queries the specified DNS server for the requested record and measures lookup times.
 func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, queries int, serial int, parallel int, recordType string, recordName string, verbose bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient("", 0, 0, 0, 0, dnsPort, dnsServer, verbose, false, false, false, true, nil))
 	c.SetContext(ctx)
@@ -224,6 +253,7 @@ func (a *API) RunDNSTest(ctx context.Context, dnsServer string, dnsPort int, que
 	}, nil)
 }
 
+// RunHTTPTest sends the requested HTTP method to the supplied URL and measures the responses.
 func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payload string, payloadFile string, queries int, serial int, parallel int, verbose bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient("", 0, 0, 0, 0, 53, "8.8.8.8", verbose, false, false, false, true, nil))
 	c.SetContext(ctx)
@@ -238,6 +268,7 @@ func (a *API) RunHTTPTest(ctx context.Context, url string, method string, payloa
 	}, nil)
 }
 
+// RunQoSTest sends marked traffic to the UDP listener to measure how the path treats DSCP.
 func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort int, mode string, dscp int, duration int, bandwidth int, numDSCPPackets int, allDSCP bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, 0, 0, serverUDPPort, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
@@ -251,6 +282,7 @@ func (a *API) RunQoSTest(ctx context.Context, serverAddr string, serverUDPPort i
 	}, nil)
 }
 
+// RunBufferbloatTest measures the change in probe latency when traffic loads the path.
 func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, duration int, probeHz int, bandwidth int, packetSize int, protoLoad string, protoTest string, enablePCAP bool, uplink bool, downlink bool, verbose bool, useTLS bool, useIPv6 bool) (*common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
@@ -267,10 +299,7 @@ func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverT
 	}, nil)
 }
 
-// RunFullTest runs the selected test families back to back. Individual tests
-// that fail are left out of the summary; if none of them produced a result
-// the error explains why each one failed.
-func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool) (*common.TestSummary, error) {
+func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool, oneWay bool) (*common.TestSummary, error) {
 	if !runTCP && !runUDP && !runMTU {
 		return nil, fmt.Errorf("no tests selected")
 	}
@@ -330,6 +359,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				Parallel:   parallel,
 				Duration:   duration,
 				BufferSize: tcpBufferSize,
+				OneWay:     oneWay,
 			})
 			record(fmt.Sprintf("tcp %v", size), result, err)
 			if err == nil && result != nil && result.MTUHint > 0 {
@@ -345,9 +375,10 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				BufferSize:  tcpBufferSize,
 				UseFastOpen: true,
 				MTUHint:     mtuHint,
+				OneWay:      oneWay,
 			})
 			if err == nil && fastOpenResult != nil {
-				fastOpenResult.Type = common.TCPFastOpenTest
+				fastOpenResult.SetType(common.TCPFastOpenTest)
 			}
 			record(fmt.Sprintf("tcp fast open %v", size), fastOpenResult, err)
 		}
@@ -361,19 +392,16 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				UseFastOpen: true,
 				MTUHint:     mtuHint,
 				UseTLS:      true,
+				OneWay:      oneWay,
 			})
 			if err == nil && tlsFastOpenResult != nil {
-				tlsFastOpenResult.Type = common.TLSFastOpenTest
+				tlsFastOpenResult.SetType(common.TLSFastOpenTest)
 			}
 			record(fmt.Sprintf("tls fast open %v", size), tlsFastOpenResult, err)
 		}
 	}
 
 	if runUDP {
-		// Small and medium use the built-in 64/256-byte datagrams; only the
-		// large run uses a full-size datagram (mirroring the CLI). A fixed
-		// 1400 bytes for all three ran the same measurement three times
-		// under different labels.
 		for _, size := range sizes {
 			payload := 0
 			if size == common.LargeTest {
@@ -384,6 +412,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				PayloadSize: payload,
 				Duration:    duration,
 				Bandwidth:   udpBandwidth,
+				OneWay:      oneWay,
 			})
 			record(fmt.Sprintf("udp %v", size), result, err)
 		}
@@ -396,6 +425,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 	return summary, nil
 }
 
+// HTTPHandler returns the handler for server control and measurement requests. It can be mounted on an existing HTTP server.
 func (a *API) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -472,6 +502,12 @@ func (a *API) HTTPHandler() http.Handler {
 			Verbose        bool            `json:"verbose"`
 			UseTLS         bool            `json:"use_tls"`
 			UseIPv6        bool            `json:"use_ipv6"`
+
+			MinAutoRunSeconds       int `json:"min_auto_run_seconds"`
+			MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds"`
+			RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds"`
+
+			OneWay bool `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -501,6 +537,10 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Verbose,
 			params.UseTLS,
 			params.UseIPv6,
+			params.MinAutoRunSeconds,
+			params.MaxTimeToPlateauSeconds,
+			params.RunAfterPlateauSeconds,
+			params.OneWay,
 		)
 
 		if err != nil {
@@ -530,6 +570,12 @@ func (a *API) HTTPHandler() http.Handler {
 			Verbose        bool            `json:"verbose"`
 			UseTLS         bool            `json:"use_tls"`
 			UseIPv6        bool            `json:"use_ipv6"`
+
+			MinAutoRunSeconds       int `json:"min_auto_run_seconds"`
+			MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds"`
+			RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds"`
+
+			OneWay bool `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -557,6 +603,10 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Verbose,
 			params.UseTLS,
 			params.UseIPv6,
+			params.MinAutoRunSeconds,
+			params.MaxTimeToPlateauSeconds,
+			params.RunAfterPlateauSeconds,
+			params.OneWay,
 		)
 
 		if err != nil {
@@ -581,6 +631,7 @@ func (a *API) HTTPHandler() http.Handler {
 			Verbose        bool            `json:"verbose"`
 			UseTLS         bool            `json:"use_tls"`
 			UseIPv6        bool            `json:"use_ipv6"`
+			OneWay         bool            `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -602,6 +653,7 @@ func (a *API) HTTPHandler() http.Handler {
 		result, err := c.RunQUICTest(common.QUICTestParams{
 			Size:     params.Size,
 			Duration: params.Duration,
+			OneWay:   params.OneWay,
 		})
 
 		if err != nil {
@@ -672,6 +724,7 @@ func (a *API) HTTPHandler() http.Handler {
 			UseTLS        bool            `json:"use_tls"`
 			UseIPv6       bool            `json:"use_ipv6"`
 			MTUHint       int             `json:"mtu_hint"`
+			OneWay        bool            `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -697,6 +750,7 @@ func (a *API) HTTPHandler() http.Handler {
 			BufferSize:  params.BufferSize,
 			UseFastOpen: true,
 			MTUHint:     params.MTUHint,
+			OneWay:      params.OneWay,
 		})
 
 		if err != nil {
@@ -704,7 +758,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		result.Type = common.TCPFastOpenTest
+		result.SetType(common.TCPFastOpenTest)
 		writeJSON(w, http.StatusOK, result)
 	})
 
@@ -727,6 +781,7 @@ func (a *API) HTTPHandler() http.Handler {
 			MTUHint       int             `json:"mtu_hint"`
 			TLSVerifyCert bool            `json:"tls_verify_cert"`
 			SessionResume bool            `json:"tls_session_resume"`
+			OneWay        bool            `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -743,8 +798,6 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 		defer release()
 
-		// TLS is what distinguishes this endpoint: the client is created with
-		// useTLS and the TLS port, and the params say so too.
 		c := a.setClient(client.NewClient(params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, 0, 0, 53, "8.8.8.8", params.Verbose, true, params.UseIPv6, params.TLSVerifyCert, params.SessionResume, nil))
 		c.SetContext(r.Context())
 		result, err := c.RunTCPTest(common.TCPTestParams{
@@ -755,6 +808,7 @@ func (a *API) HTTPHandler() http.Handler {
 			UseFastOpen: true,
 			MTUHint:     params.MTUHint,
 			UseTLS:      true,
+			OneWay:      params.OneWay,
 		})
 
 		if err != nil {
@@ -762,7 +816,7 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		result.Type = common.TLSFastOpenTest
+		result.SetType(common.TLSFastOpenTest)
 		writeJSON(w, http.StatusOK, result)
 	})
 
@@ -847,8 +901,6 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 		defer release()
 
-		// Zero means "default"; anything outside the TCP MSS option (uint16)
-		// or IP TTL (uint8) range is a client error.
 		if params.OriginalMSS == 0 {
 			params.OriginalMSS = 1460
 		}
@@ -953,9 +1005,6 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 		defer release()
 
-		// payload_file names a file on the API server's own filesystem; an
-		// API-key holder could read any local file and have it sent to an
-		// arbitrary URL. Only inline payloads are accepted over the API.
 		if params.PayloadFile != "" {
 			http.Error(w, "payload_file is not accepted over the API; supply the payload inline", http.StatusBadRequest)
 			return
@@ -995,7 +1044,7 @@ func (a *API) HTTPHandler() http.Handler {
 			Duration       int    `json:"duration"`
 			Bandwidth      int    `json:"bandwidth"`
 			NumDSCPPackets int    `json:"num_dscp_packets"`
-			AllDSCP        bool   `json:"all_dscp"` // absent -> false (Go zero value): use the standard PHB set
+			AllDSCP        bool   `json:"all_dscp"`
 			Verbose        bool   `json:"verbose"`
 			UseTLS         bool   `json:"use_tls"`
 			UseIPv6        bool   `json:"use_ipv6"`
@@ -1016,8 +1065,6 @@ func (a *API) HTTPHandler() http.Handler {
 		defer release()
 
 		if params.Mode == "" {
-			// "disabled" is rejected by the client, so every mode-less
-			// request was a 500; default to the standard burst run.
 			params.Mode = "default"
 		}
 		if params.NumDSCPPackets <= 0 {
@@ -1145,6 +1192,7 @@ func (a *API) HTTPHandler() http.Handler {
 			Verbose        bool   `json:"verbose"`
 			UseTLS         bool   `json:"use_tls"`
 			UseIPv6        bool   `json:"use_ipv6"`
+			OneWay         bool   `json:"one_way"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -1179,6 +1227,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.Verbose,
 			params.UseTLS,
 			params.UseIPv6,
+			params.OneWay,
 		)
 
 		if err != nil {
@@ -1188,6 +1237,12 @@ func (a *API) HTTPHandler() http.Handler {
 
 		writeJSON(w, http.StatusOK, summary)
 	})
+
+	mux.HandleFunc("/api/schedule/create", a.handleScheduleCreate)
+	mux.HandleFunc("/api/schedule/list", a.handleScheduleList)
+	mux.HandleFunc("/api/schedule/delete", a.handleScheduleDelete)
+	mux.HandleFunc("/api/schedule/results", a.handleScheduleResults)
+	mux.HandleFunc("/api/schedule/metrics", a.handleScheduleMetrics)
 
 	mux.HandleFunc("/api/config", a.handleConfigManagement)
 	mux.HandleFunc("/api/config/get", a.handleGetConfig)
@@ -1211,7 +1266,9 @@ func (a *API) HTTPHandler() http.Handler {
 	})
 }
 
-// Context keys shared by the authentication and admin middleware.
+// Context keys shared by the auth and admin middlewares must be
+// package-level: distinct locally-defined types are different keys even
+// with the same string value.
 type contextKey string
 
 const (
@@ -1247,7 +1304,6 @@ func (a *API) authMiddleware(next http.Handler) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), apiKeyContextKey, keyInfo))
 		r = r.WithContext(context.WithValue(r.Context(), startTimeContextKey, startTime))
 
-		// Record the response status for every authenticated request.
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(recorder, r)
 		a.logAuditEvent(r, recorder.status, time.Since(startTime), keyInfo.Key, string(keyInfo.Role), "")
@@ -1273,7 +1329,6 @@ func (a *API) adminMiddleware(next http.Handler) http.Handler {
 			startTime = startVal
 		}
 		if keyInfo == nil || keyInfo.Role != auth.RoleAdmin {
-			// The auth middleware audits the 403 with the request's key.
 			_ = startTime
 			http.Error(w, "Admin access required", http.StatusForbidden)
 			return
@@ -1283,8 +1338,6 @@ func (a *API) adminMiddleware(next http.Handler) http.Handler {
 }
 
 func (a *API) logAuditEvent(r *http.Request, statusCode int, duration time.Duration, apiKey string, role string, errorMsg string) {
-	// A fingerprint, never key material: the old prefix was the whole key
-	// for short keys and most of it for the README's example.
 	event := auth.AuditEvent{
 		Timestamp:  time.Now(),
 		ClientIP:   auth.GetClientIP(r),
@@ -1304,6 +1357,7 @@ func (a *API) logAuditEvent(r *http.Request, statusCode int, duration time.Durat
 	a.authManager.LogAudit(event)
 }
 
+// StartHTTPServer serves the API on addr and blocks until the HTTP server stops or fails.
 func (a *API) StartHTTPServer(addr string) error {
 	if a.authManager == nil {
 		return fmt.Errorf("authentication manager not configured. Please set API authentication parameters to enable the API server")
@@ -1314,8 +1368,6 @@ func (a *API) StartHTTPServer(addr string) error {
 		Handler:           a.HTTPHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		// ReadTimeout/WriteTimeout are left unset: test endpoints may stream
-		// for the full duration of a measurement.
 	}
 
 	return server.ListenAndServe()
@@ -1369,8 +1421,6 @@ func (a *API) handleGenerateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// "api-key" is kept for existing callers; "api_key" matches the revoke
-	// endpoint's request field.
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"api_key":     key,
 		"api-key":     key,
@@ -1588,16 +1638,11 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The values were validated but nothing applies them: the API has no
-	// per-process defaults store. Say so instead of claiming success.
 	http.Error(w, "runtime configuration updates are not supported; pass test parameters with each request", http.StatusNotImplemented)
 }
 
-// clientForRequest builds a client from the request's own server settings
-// and attaches ctx so the test stops when the caller does (an HTTP
-// disconnect, timeout, or cancellation) instead of running to completion
-// against nobody. Reusing a client left behind by an earlier call would
-// also silently run the test against that call's server address and ports.
+// clientForRequest builds an independent client from this request's
+// server settings and attaches ctx to stop work on cancellation.
 func (a *API) clientForRequest(ctx context.Context, testReq *common.TestRequest) *client.Client {
 	c := a.setClient(client.NewClient(
 		testReq.ServerAddr, testReq.ServerTCPPort, testReq.ServerTLSPort,
