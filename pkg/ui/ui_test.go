@@ -19,7 +19,6 @@ func TestRunInteractiveUI(t *testing.T) {
 
 	model := NewModel(cfg)
 
-	// Without pre-configured client, should start at connection mode screen
 	if model.currentScreen != connectionModeScreen {
 		t.Errorf("Expected initial screen to be connectionModeScreen when no client is configured, got %v", model.currentScreen)
 	}
@@ -51,11 +50,6 @@ func TestNewModelWithPreConfiguredClient(t *testing.T) {
 		t.Fatalf("Failed to create config: %v", err)
 	}
 
-	// Mock a pre-configured client by setting the client field
-	// Since we can't easily set this through the public API in tests,
-	// we'll test the behavior indirectly by verifying the logic
-
-	// Test case 1: No client configured
 	model1 := NewModel(cfg)
 	if model1.currentScreen != connectionModeScreen {
 		t.Errorf("Expected connectionModeScreen when no client configured, got %v", model1.currentScreen)
@@ -64,13 +58,7 @@ func TestNewModelWithPreConfiguredClient(t *testing.T) {
 		t.Error("Expected skippedMainMenu to be false when no client configured")
 	}
 
-	// Note: Testing with pre-configured client would require mocking the config
-	// or using a different testing approach since cfg.Client() is read-only in tests
 }
-
-// ---------------------------------------------------------------------------
-// Helpers for driving the model through Update() with real key messages.
-// ---------------------------------------------------------------------------
 
 // bareModel builds a model from a config that supplies only the accessor the
 // constructor and the tested screens need, so no config file or network is
@@ -103,6 +91,8 @@ func isQuit(cmd tea.Cmd) bool {
 	return ok
 }
 
+// Text-entry screens must accept q in hostnames, URLs and API keys; only
+// ctrl+c quits.
 func TestTextEntryScreensAcceptQ(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -196,6 +186,7 @@ func latencyRow(label string, min, avg, max float64) string {
 	return fmt.Sprintf("%-12s %-15.2f %-15.2f %-15.2f\n", label, min, avg, max)
 }
 
+// Latency tables must include DNS results even though they have no Size.
 func TestFormatLatencyTableRendersUnsizedResults(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -290,6 +281,8 @@ func udpThroughputRow(label string, min, avg, max float64, loss string, lost, oo
 		label, min, avg, max, loss, lost, ooo, corrupt)
 }
 
+// Throughput tables must include interval min/max, UDP loss and results
+// from every address family.
 func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -365,10 +358,12 @@ func TestFormatThroughputTablePacketLossAndAllResults(t *testing.T) {
 	}
 }
 
+// Grouped result sections must have deterministic ordering across
+// re-renders.
 func TestFormatGroupedResultsOrderIsDeterministic(t *testing.T) {
 	custom := common.TestType("zzz")
 	m := bareModel()
-	// Deliberately scrambled input order.
+
 	m.testResults = []common.TestResult{
 		{Type: common.BufferbloatTest, BaselineLatencyMs: 10, LoadedLatencyMs: 20},
 		{Type: custom, MeanThroughput: 1},
@@ -416,6 +411,7 @@ func TestFormatGroupedResultsOrderIsDeterministic(t *testing.T) {
 	}
 }
 
+// Per-test errors must be displayed even when all tests fail.
 func TestResultsScreenShowsErrors(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -498,6 +494,7 @@ func TestResultsScreenShowsErrors(t *testing.T) {
 	})
 }
 
+// Returning to a menu must reset the cursor within that menu's row range.
 func TestCursorResetsWhenReturningToMenu(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -537,7 +534,7 @@ func TestCursorResetsWhenReturningToMenu(t *testing.T) {
 			if got.cursor != 0 {
 				t.Errorf("cursor = %d, want 0", got.cursor)
 			}
-			// The menu must actually highlight a row.
+
 			if view := got.View(); !strings.Contains(view, "\n> ") {
 				t.Errorf("menu view highlights no row:\n%s", view)
 			}
@@ -545,6 +542,8 @@ func TestCursorResetsWhenReturningToMenu(t *testing.T) {
 	}
 }
 
+// Configure Remote Settings must activate the input mode so Enter accepts
+// the settings.
 func TestMainMenuConfigureEntersTextEntry(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -596,6 +595,7 @@ func TestMainMenuConfigureEntersTextEntry(t *testing.T) {
 	})
 }
 
+// Bufferbloat views must show loaded latency for uplink-only runs.
 func TestBufferbloatLoadedLatencyFallback(t *testing.T) {
 	cases := []struct {
 		name   string

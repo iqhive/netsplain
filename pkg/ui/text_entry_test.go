@@ -31,6 +31,7 @@ func TestNormaliseEndpoint(t *testing.T) {
 	}
 }
 
+// Text-entry screens must accept bracketed paste and multi-rune key events.
 func TestTextEntryScreensAcceptPaste(t *testing.T) {
 	paste := func(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s), Paste: true}
@@ -160,6 +161,8 @@ func TestTextEntryScreensAcceptPaste(t *testing.T) {
 	})
 }
 
+// Remote API endpoints must normalise trailing slashes and scheme-less
+// hosts before constructing request URLs.
 func TestRemoteCallsNormaliseEndpoint(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/test/tcp", func(w http.ResponseWriter, r *http.Request) {

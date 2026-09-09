@@ -6,6 +6,8 @@ import (
 	"github.com/iqhive/netsplain/pkg/config"
 )
 
+// Remote requests must split a configured host:port into separate host and
+// port values.
 func TestServerHost(t *testing.T) {
 	cases := map[string]string{
 		"localhost:5201":     "localhost",
@@ -21,7 +23,9 @@ func TestServerHost(t *testing.T) {
 		}
 	}
 	cfg := &config.Config{}
-	cfg.Init(cfg)
+	if err := cfg.Init(cfg); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
 	if got := bufferbloatAPIParams(cfg, serverHost("localhost:5201"))["server_addr"]; got != "localhost" {
 		t.Errorf("bufferbloat params server_addr = %v, want localhost", got)
 	}

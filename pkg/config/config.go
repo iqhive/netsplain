@@ -2,6 +2,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -409,7 +410,9 @@ func validateMTUValue(flag string, v int) error {
 func NewConfig() (*Config, error) {
 	cfg := &Config{}
 
-	cfg.Init(cfg, cfggo.WithDefaultFileConfig("netsplain.json"), cfggo.WithAutoSave())
+	if err := cfg.Init(cfg, cfggo.WithDefaultFileConfig("netsplain.json"), cfggo.WithAutoSave(context.Background())); err != nil {
+		return nil, fmt.Errorf("failed to initialise configuration: %w", err)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}

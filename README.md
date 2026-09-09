@@ -11,7 +11,7 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Multi-protocol Testing**: TCP, UDP, QUIC, and MTU discovery
 - **Dual-stack IPv4/IPv6 Support**: Automatic detection and separate performance measurements
 - **Flexible Operation Modes**: Server/client architecture with REST API integration
-- **Comprehensive Metrics**: Throughput, latency, jitter, packet loss, and corruption statistics
+- **Comprehensive Metrics**: Throughput, latency, jitter, and UDP packet loss split into three disjoint receiver-side buckets — never-arrived, out-of-order, and payload corruption (checksum mismatch)
 - **Result Export**: Human-readable CLI output and JSON export for automation
 - **TLS/SSL Encryption**: Secure testing with configurable certificates
 
@@ -73,7 +73,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 #### Network Configuration
 - `--server` - Run in server mode (default: false)
 - `--server-address` - Server bind address (default: "0.0.0.0")
-- `--client` - Client mode server target (format: host:port or host)
+- `--client` - Client mode server target (format: host:port or host). An explicit port overrides the default TCP and UDP ports (5201); `--tcp-port`/`--udp-port` set to non-default values take precedence.
 - `--tcp-port` - TCP port (default: 5201)
 - `--tls-port` - TCP port (default: 5202)
 - `--udp-port` - UDP port (default: 5201)
@@ -85,9 +85,9 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--auto-short-term-seconds` - Auto mode: X seconds window for recent performance (default: 3)
 - `--auto-long-term-seconds` - Auto mode: Y seconds window for average baseline (default: 5)
 - `--tcp` - Run TCP tests (default: true)
-- In auto mode, tests use --duration as an upper bound and will exit early when throughput converges based on the auto-short-term-seconds/auto-long-term-seconds windows. Timed mode ignores convergence and always runs for the full duration.
+- In auto mode, TCP tests use --duration as an upper bound and exit early when throughput converges (the recent window is within 1% of the longer window, in either direction) based on the auto-short-term-seconds/auto-long-term-seconds windows. Timed mode ignores convergence and always runs for the full duration. UDP tests always run for the full duration: their send rate is fixed by --udp-bandwidth, so there is nothing to converge on.
 - `--tcp-fastopen` - Run TCP Fast Open tests (default: false)
-- `--tls-fastopen` - Run TLS with TCP Fast Open tests (default: false)
+- `--tls-fastopen` - Run TLS with TCP Fast Open tests (default: false). Connects to the server's TLS port, so the server must be started with `--use-tls`.
 - `--bufferbloat` - Run Bufferbloat test (default: false)
 - `--use-tcp-fast-open` - Enable TCP Fast Open auto-detection and global usage (default: true). When enabled, a quick initial probe determines if TFO works between client and server; if successful, all subsequent TCP connections use Fast Open. When disabled, probing is skipped and TFO is not used.
 - `--bb-duration` - Bufferbloat test duration in seconds (default: 10)
@@ -101,15 +101,15 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 
 - `--udp` - Run UDP tests (default: false)
 - `--quic` - Run QUIC tests (default: false)
-- `--mtu-discovery` - Run MTU discovery (default: false)
+- `--mtu-discovery` - Run MTU discovery (default: false). Probes are sent with Don't-Fragment set (Linux, macOS, FreeBSD, Windows); on other platforms discovery reports an error rather than a fabricated MTU.
 - `--mtu-hint` - MTU hint for testing in bytes (0 = auto-detect from TCP MSS, default: 0)
 - `--qos` - Run QoS/DSCP validation tests (default: false)
 - `--parallel` - Parallel connections (default: 1)
 - `--duration` - Test duration in seconds (default: 10)
 
 #### Protocol-Specific Options
-- `--tcp-buffer` - TCP buffer size in KB (default: 128)
-- `--udp-packet` - UDP packet size in bytes (default: 1400)
+- `--tcp-buffer` - TCP socket buffer size in KB (default: 0 = kernel autotuning). A fixed size disables autotuning and caps each stream at roughly size/RTT, so only set it to reproduce a specific buffer configuration.
+- `--udp-packet` - UDP packet size in bytes for the large UDP test (default: 1400, range 16-65507); the small/medium sizes use `--small-payload-size`/`--medium-payload-size` or their built-in defaults.
 - `--udp-bandwidth` - UDP target bandwidth in Mbps (default: 1000)
 
 #### QoS/DSCP Options
@@ -302,3 +302,19 @@ netsplain --client router.example.com --qos --qos-mode default --tcp --udp
 # JSON output for automation
 netsplain --client test-server --tcp --udp --qos --qos-mode full --json --export-results "results-$(date +%Y%m%d-%H%M%S).json"
 ```
+
+## Exit Codes
+
+- `0` - every selected test produced a result
+- `1` - no test produced a result (or a configuration error)
+- `2` - some selected tests failed; the failures are listed under `errors` in the JSON output and export
+- `130` - the run was interrupted with Ctrl-C; the results collected so far are still printed and exported
+
+## Measurement Notes
+
+- TCP throughput is reported from the bytes the server received over its receive window (the receiver's view, as iperf reports it). Bytes accepted by the local socket buffer but never delivered are not counted.
+- The QUIC throughput test streams framed data continuously; the server acknowledges each frame and the reported latency/jitter is the per-frame round trip measured while the pipe is full (latency under load). Peers that do not support the streaming protocol are reported as incompatible.
+- UDP data packets carry a send timestamp, from which the server derives RFC 3550 interarrival jitter for the UDP results table. Clock synchronisation is not required.
+- The end-of-test UDP control packet is padded to 512 bytes; the server does not answer smaller control packets from an address it has received no data from, so it cannot be used as a traffic amplifier.
+- Bufferbloat: `--bb-uplink`/`--bb-downlink` select the load phases (both flags unset means uplink). The headline loaded latency and bufferbloat figures are the worse of the two directions; per-direction figures and suitability verdicts are reported alongside. Probes that time out are counted as at-least-2-second samples rather than dropped, and the test waits for the queue to drain between phases.
+- The REST API accepts both `snake_case` and `dashed-case` JSON keys, serves one test at a time (a second concurrent test request receives HTTP 409), rejects durations above 3600 s and payload sizes above 64 MiB, and audits every authenticated request with a key fingerprint rather than key material.

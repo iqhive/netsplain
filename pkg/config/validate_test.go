@@ -13,7 +13,9 @@ import (
 func newInitConfig(t *testing.T, overrides map[string]interface{}) *Config {
 	t.Helper()
 	cfg := &Config{}
-	cfg.Init(cfg)
+	if err := cfg.Init(cfg); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
 	for k, v := range overrides {
 		if err := cfg.Set(k, v); err != nil {
 			t.Fatalf("Set(%s): %v", k, err)
