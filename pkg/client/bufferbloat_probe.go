@@ -12,7 +12,13 @@ import (
 )
 
 // probeTimeout bounds how long a single latency probe waits for its echo.
+// Without a deadline, a server that stopped answering (or a path that
+// black-holed the probe) blocked the whole bufferbloat test indefinitely.
 const probeTimeout = 2 * time.Second
+
+// probeTimeoutMs is the censored sample recorded for a probe that was never
+// answered: on a reliable stream the round trip was at least this long.
+const probeTimeoutMs = float64(probeTimeout) / float64(time.Millisecond)
 
 // handshakeTimeout bounds the wait for the server's "ready" acknowledgment.
 const handshakeTimeout = 10 * time.Second
@@ -32,10 +38,15 @@ type probeChannel struct {
 	w  io.Writer
 	r  *bufio.Reader
 	dl readDeadliner
+	// pending stores probes not echoed within probeTimeout, keyed by wire
+	// timestamp. A reliable stream can deliver these echoes late; record
+	// their full round-trip times in late instead of dropping the samples.
+	pending map[int64]time.Time
+	late    []float64
 }
 
 func newProbeChannel(rw io.ReadWriter, dl readDeadliner) *probeChannel {
-	return &probeChannel{w: rw, r: bufio.NewReader(rw), dl: dl}
+	return &probeChannel{w: rw, r: bufio.NewReader(rw), dl: dl, pending: make(map[int64]time.Time)}
 }
 
 // writeJSONLine sends v encoded as one newline-terminated JSON object, the
@@ -74,10 +85,10 @@ func (p *probeChannel) handshake(init interface{}) error {
 }
 
 // probe sends one timestamped probe and waits up to probeTimeout for the
-// matching echo, discarding stale echoes of earlier probes so a late reply
-// can never be attributed to a newer probe. It returns the round-trip time in
-// milliseconds with ok=true, ok=false when the echo did not arrive in time,
-// or a non-nil error when the channel itself failed.
+// matching echo. It returns the round-trip time in milliseconds with
+// ok=true, ok=false when the echo did not arrive in time (the probe is then
+// kept pending so its late echo is still credited, see takeLate), or a
+// non-nil error when the channel itself failed.
 func (p *probeChannel) probe() (rttMs float64, ok bool, err error) {
 	sent := time.Now()
 	ts := sent.UnixNano()
@@ -95,18 +106,50 @@ func (p *probeChannel) probe() (rttMs float64, ok bool, err error) {
 			var resp struct {
 				Timestamp int64 `json:"timestamp"`
 			}
-			if json.Unmarshal(line, &resp) == nil && resp.Timestamp == ts {
+			if json.Unmarshal(line, &resp) != nil {
+				continue
+			}
+			if resp.Timestamp == ts {
 				return float64(time.Since(sent)) / float64(time.Millisecond), true, nil
 			}
-			// A stale echo (from a probe that timed out earlier) or an
-			// unparseable fragment: keep waiting for our own echo.
+
+			p.recordLate(resp.Timestamp)
 			continue
 		}
 		if isTimeout(rerr) {
+			p.pending[ts] = sent
 			return 0, false, nil
 		}
 		return 0, false, fmt.Errorf("read probe echo: %w", rerr)
 	}
+}
+
+func (p *probeChannel) recordLate(ts int64) {
+	if sentAt, ok := p.pending[ts]; ok {
+		delete(p.pending, ts)
+		p.late = append(p.late, float64(time.Since(sentAt))/float64(time.Millisecond))
+	}
+}
+
+// takeLate returns and clears the round-trip times of probes that were
+// answered after they had timed out.
+func (p *probeChannel) takeLate() []float64 {
+	late := p.late
+	p.late = nil
+	return late
+}
+
+// endPhase closes a measurement phase: it returns the late samples plus one
+// censored sample of probeTimeoutMs for every probe still unanswered, and
+// forgets those probes so an echo arriving later cannot be attributed to
+// the next phase.
+func (p *probeChannel) endPhase() []float64 {
+	samples := p.takeLate()
+	for range p.pending {
+		samples = append(samples, probeTimeoutMs)
+	}
+	p.pending = make(map[int64]time.Time)
+	return samples
 }
 
 // isTimeout reports whether err is a read-deadline expiry from a net.Conn

@@ -76,7 +76,14 @@ type tcpDownloadOutcome struct {
 	refused       bool
 }
 
-func downloadTCPStream(ctx context.Context, conn net.Conn, br *bufio.Reader, durationSec int, stats *tcpRunStats, onProgress func(bytesReceived int64)) (tcpDownloadOutcome, *common.TestResult, error) {
+// downloadTCPStream receives the server's framed download on br until the
+// end frame, then reads the server's result frame. It reports every payload
+// byte to stats as it arrives so the run's sampler and progress reporter see
+// the delivered rate, and returns the client's measurement together with the
+// server's account. A cancellation of ctx interrupts a blocked read and is
+// returned as its cause; a read that makes no progress for the idle timeout
+// is a stall.
+func downloadTCPStream(ctx context.Context, conn net.Conn, br *bufio.Reader, durationSec int, stats *tcpRunStats) (tcpDownloadOutcome, *common.TestResult, error) {
 	var out tcpDownloadOutcome
 	begin := time.Now()
 
@@ -98,7 +105,6 @@ func downloadTCPStream(ctx context.Context, conn net.Conn, br *bufio.Reader, dur
 	}
 
 	hdr := make([]byte, common.FrameHeaderLen)
-	lastProgress := begin
 	for {
 		f, err := common.ReadFrameHeader(br, hdr)
 		if err != nil {
@@ -133,10 +139,6 @@ func downloadTCPStream(ctx context.Context, conn net.Conn, br *bufio.Reader, dur
 			out.bytesReceived += int64(n)
 
 			stats.add(common.DirectionDownload, int64(n), remaining == 0)
-			if onProgress != nil && time.Since(lastProgress) >= 100*time.Millisecond {
-				onProgress(out.bytesReceived)
-				lastProgress = time.Now()
-			}
 		})
 		if err != nil {
 			return fail(readErr(err))
@@ -180,7 +182,15 @@ func tcpDownloadReadError(err error, bytes int64, elapsed time.Duration, duratio
 	}
 }
 
-func runTCPDownloadLeg(ctx context.Context, conn net.Conn, dec *json.Decoder, testReq *common.TestRequest, stats *tcpRunStats, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+// runTCPDownloadLeg runs the download leg of one stream once its upload
+// result has been decoded from dec, and returns the stream's Download
+// object or the error that becomes its DownloadError. The decoder may
+// already hold the first frame bytes, so the frame reader starts from its
+// read-ahead and skips the newline that closed the JSON result. A leg whose
+// context is already cancelled (a sibling failed, or the caller gave up) is
+// skipped and reports the cause. The leg's live progress is reported for
+// the whole run from stats (see tcpProgress), not per stream.
+func runTCPDownloadLeg(ctx context.Context, conn net.Conn, dec *json.Decoder, testReq *common.TestRequest, stats *tcpRunStats) (*common.TestResult, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
@@ -202,40 +212,9 @@ func runTCPDownloadLeg(ctx context.Context, conn net.Conn, dec *json.Decoder, te
 		return nil, tcpDownloadReadError(err, 0, time.Since(phaseStart), dlSeconds)
 	}
 
-	var report func(status string, progress, elapsed float64, bytes int64)
-	var onProgress func(bytesReceived int64)
-	if progressCallback != nil {
-		report = func(status string, progress, elapsed float64, bytes int64) {
-			progressCallback(common.TestProgress{
-				TestType:      testReq.TestType,
-				TestSize:      testReq.Size,
-				Direction:     common.DirectionDownload,
-				Progress:      progress,
-				ElapsedTime:   elapsed,
-				BytesReceived: bytes,
-				Status:        status,
-			})
-		}
-		report("connecting", 0, 0, 0)
-		onProgress = func(bytes int64) {
-			elapsed := time.Since(phaseStart).Seconds()
-			progress := 0.0
-			if dlSeconds > 0 {
-				progress = elapsed / float64(dlSeconds) * 100
-				if progress > 100 {
-					progress = 100
-				}
-			}
-			report("running", progress, elapsed, bytes)
-		}
-	}
-
-	out, srv, err := downloadTCPStream(ctx, conn, br, dlSeconds, stats, onProgress)
+	out, srv, err := downloadTCPStream(ctx, conn, br, dlSeconds, stats)
 	if err != nil {
 		return nil, err
-	}
-	if report != nil {
-		report("finishing", 100, out.recvEnd.Sub(out.recvStart).Seconds(), out.bytesReceived)
 	}
 	down := applyClientReceiveWindow(srv, out, phaseStart, testReq)
 	return &down, nil

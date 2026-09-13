@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -61,15 +62,33 @@ const maxRequestBodyBytes = 1 << 20
 // large payload is 10 MiB.
 const maxAPIPayloadSize = 64 << 20
 
+// decodeJSONBody decodes the request body into dst, refusing bodies larger
+// than maxRequestBodyBytes. Object keys are normalised to accept both
+// hyphenated and underscored spellings.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var raw map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&raw); err != nil {
 		return err
+	}
+	if raw == nil {
+		return fmt.Errorf("request body must be a JSON object")
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("request body must contain a single JSON object")
 	}
 	normalized := make(map[string]json.RawMessage, len(raw))
 	for k, v := range raw {
-		normalized[strings.ReplaceAll(k, "-", "_")] = v
+		key := strings.ReplaceAll(k, "-", "_")
+		if _, exists := normalized[key]; exists {
+			return fmt.Errorf("duplicate parameter %q after normalizing aliases", key)
+		}
+		normalized[key] = v
 	}
 	buf, err := json.Marshal(normalized)
 	if err != nil {

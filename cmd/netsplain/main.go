@@ -664,7 +664,7 @@ func runClient(cfg *config.Config) {
 				fmt.Printf("\nRunning TCP Fast Open tests (%s)...\n", legs)
 
 				if cfg.AllTestSizes() {
-					result, err := c.RunTCPTest(common.TCPTestParams{
+					result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 						Size:        common.SmallTest,
 						PayloadSize: smallPayload,
 						Parallel:    cfg.Parallel(),
@@ -672,7 +672,8 @@ func runClient(cfg *config.Config) {
 						BufferSize:  cfg.TCPBufferSize(),
 						UseFastOpen: true,
 						MTUHint:     mtuHint,
-					})
+					}, progress, nil)
+					common.ClearProgress()
 					switch {
 					case err != nil:
 						recordFailure(fmt.Sprintf("Small TCP Fast Open test for %s", a.label), err)
@@ -683,7 +684,7 @@ func runClient(cfg *config.Config) {
 						fmt.Printf("✓ Small TCP Fast Open test completed\n")
 					}
 
-					result, err = c.RunTCPTest(common.TCPTestParams{
+					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
 						Size:        common.MediumTest,
 						PayloadSize: mediumPayload,
 						Parallel:    cfg.Parallel(),
@@ -691,7 +692,8 @@ func runClient(cfg *config.Config) {
 						BufferSize:  cfg.TCPBufferSize(),
 						UseFastOpen: true,
 						MTUHint:     mtuHint,
-					})
+					}, progress, nil)
+					common.ClearProgress()
 					switch {
 					case err != nil:
 						recordFailure(fmt.Sprintf("Medium TCP Fast Open test for %s", a.label), err)
@@ -703,7 +705,7 @@ func runClient(cfg *config.Config) {
 					}
 				}
 
-				result, err := c.RunTCPTest(common.TCPTestParams{
+				result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: largePayload,
 					Parallel:    cfg.Parallel(),
@@ -711,7 +713,8 @@ func runClient(cfg *config.Config) {
 					BufferSize:  cfg.TCPBufferSize(),
 					UseFastOpen: true,
 					MTUHint:     mtuHint,
-				})
+				}, progress, nil)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					recordFailure(fmt.Sprintf("Large TCP Fast Open test for %s", a.label), err)
@@ -727,7 +730,7 @@ func runClient(cfg *config.Config) {
 				fmt.Printf("\nRunning TLS Fast Open tests (%s)...\n", legs)
 
 				if cfg.AllTestSizes() {
-					result, err := c.RunTCPTest(common.TCPTestParams{
+					result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 						Size:        common.SmallTest,
 						PayloadSize: smallPayload,
 						Parallel:    cfg.Parallel(),
@@ -736,7 +739,8 @@ func runClient(cfg *config.Config) {
 						UseFastOpen: true,
 						UseTLS:      true,
 						MTUHint:     mtuHint,
-					})
+					}, progress, nil)
+					common.ClearProgress()
 					switch {
 					case err != nil:
 						recordFailure(fmt.Sprintf("Small TLS Fast Open test for %s", a.label), err)
@@ -747,7 +751,7 @@ func runClient(cfg *config.Config) {
 						fmt.Printf("✓ Small TLS Fast Open test completed\n")
 					}
 
-					result, err = c.RunTCPTest(common.TCPTestParams{
+					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
 						Size:        common.MediumTest,
 						PayloadSize: mediumPayload,
 						Parallel:    cfg.Parallel(),
@@ -756,7 +760,8 @@ func runClient(cfg *config.Config) {
 						UseFastOpen: true,
 						UseTLS:      true,
 						MTUHint:     mtuHint,
-					})
+					}, progress, nil)
+					common.ClearProgress()
 					switch {
 					case err != nil:
 						recordFailure(fmt.Sprintf("Medium TLS Fast Open test for %s", a.label), err)
@@ -768,7 +773,7 @@ func runClient(cfg *config.Config) {
 					}
 				}
 
-				result, err := c.RunTCPTest(common.TCPTestParams{
+				result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 					Size:        common.LargeTest,
 					PayloadSize: largePayload,
 					Parallel:    cfg.Parallel(),
@@ -777,7 +782,8 @@ func runClient(cfg *config.Config) {
 					UseFastOpen: true,
 					UseTLS:      true,
 					MTUHint:     mtuHint,
-				})
+				}, progress, nil)
+				common.ClearProgress()
 				switch {
 				case err != nil:
 					recordFailure(fmt.Sprintf("Large TLS Fast Open test for %s", a.label), err)
@@ -789,7 +795,14 @@ func runClient(cfg *config.Config) {
 				}
 			}
 
-			if shouldRun(common.UDPTest) {
+			runUDP := shouldRun(common.UDPTest)
+			if runUDP {
+				if err := c.CheckUDPReachability(); err != nil {
+					fmt.Printf("\nSkipping UDP tests for %s: %v\n", a.label, err)
+					runUDP = false
+				}
+			}
+			if runUDP {
 				fmt.Printf("\nRunning UDP tests (%s)...\n", legs)
 
 				if cfg.AllTestSizes() {

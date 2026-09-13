@@ -77,7 +77,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--tcp-port` - TCP port (default: 5201)
 - `--tls-port` - TCP port (default: 5202)
 - `--udp-port` - UDP port (default: 5201)
-- `--quic-port` - QUIC port (default: 5202)
+- `--quic-port` - QUIC port (default: 5202); the server firewall must allow this port over UDP.
 - `--use-ipv6` - Enable IPv6 testing (default: true)
 
 #### Test Configuration
@@ -100,6 +100,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--bb-downlink` - Run downlink phase (default: true)
 
 - `--udp` - Run UDP tests (default: false)
+  CLI and interactive runs first require a reply to a small UDP probe. If the server's UDP measurement port does not respond after three attempts, the UDP throughput group is skipped for that address instead of sending traffic for every test size. Other tests continue.
 - `--quic` - Run QUIC tests (default: false)
 - `--mtu-discovery` - Run MTU discovery (default: false). Probes are sent with Don't-Fragment set (Linux, macOS, FreeBSD, Windows); on other platforms discovery reports an error rather than a fabricated MTU.
 - `--mtu-hint` - MTU hint for testing in bytes (0 = auto-detect from TCP MSS, default: 0)

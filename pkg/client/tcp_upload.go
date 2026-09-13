@@ -110,7 +110,16 @@ func halfClose(conn net.Conn) {
 	}
 }
 
-func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss int, durationSec int, stats *tcpRunStats, onProgress func(bytesSent int64)) (tcpUploadOutcome, error) {
+// uploadTCPStream streams sendChunk over conn until sendStopGrace before
+// durationSec has elapsed (or ctx is cancelled: an auto-mode plateau or a
+// sibling stream's failure), then half-closes the connection so the server
+// reports its result immediately. It writes bounded, MSS-aligned slices,
+// caps every write deadline at the end of the send window, and accounts
+// partial writes, so a slow link is neither declared stalled nor left with a
+// write in flight when the server closes. A zero durationSec sends until
+// ctx is done. Every byte is accounted to stats as it is written, which is
+// what the run's sampler and progress reporter read.
+func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss int, durationSec int, stats *tcpRunStats) (tcpUploadOutcome, error) {
 	var out tcpUploadOutcome
 
 	slice := common.MaxTCPWriteSlice
@@ -133,7 +142,6 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 
 	out.sendStart = time.Now()
 	stats.started(common.DirectionUpload, out.sendStart)
-	lastProgress := out.sendStart
 	offset := 0
 
 	var sendErr error
@@ -174,11 +182,6 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 			}
 			sendErr = fmt.Errorf("failed to send data: %w", err)
 			break
-		}
-
-		if onProgress != nil && time.Since(lastProgress) >= 100*time.Millisecond {
-			onProgress(out.bytesSent)
-			lastProgress = time.Now()
 		}
 	}
 

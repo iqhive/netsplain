@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -61,6 +62,7 @@ type model struct {
 	totalTests     int
 	completedTests int
 	testProgress   float64
+	testStatus     string
 	currentStats   string
 
 	progressCh chan tea.Msg
@@ -78,6 +80,7 @@ type testCompleteMsg struct {
 type testProgressMsg struct {
 	testName       string
 	progress       float64
+	status         string // the report's Status; "" for a remote run's group announcements
 	completedTests int
 	totalTests     int
 	currentStats   string
@@ -178,6 +181,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.testErrors = msg.errors
 		m.currentTest = ""
 		m.testProgress = 0.0
+		m.testStatus = ""
 		m.completedTests = 0
 		m.totalTests = 0
 		m.currentStats = ""
@@ -194,6 +198,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case testProgressMsg:
 		m.currentTest = msg.testName
 		m.testProgress = msg.progress
+		m.testStatus = msg.status
 		m.completedTests = msg.completedTests
 		m.totalTests = msg.totalTests
 		m.currentStats = msg.currentStats
@@ -535,6 +540,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 		ch <- testProgressMsg{
 			testName:       progressTestName(label, p.Direction),
 			progress:       p.Progress,
+			status:         p.Status,
 			completedTests: completedTests,
 			totalTests:     totalTests,
 			currentStats:   formatProgressStats(p),
@@ -602,20 +608,26 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 		}
 
 		if _, ok := m.selected[1]; ok {
-			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
-			for _, size := range sizes {
-				label := fmt.Sprintf("UDP %s (%s)", size, a.label)
-				result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
-					Size:      size,
-					Duration:  m.cfg.Duration(),
-					Bandwidth: m.cfg.UDPBandwidth(),
-				}, throughputProgress(label), nil)
-				switch {
-				case err != nil:
-					errs = append(errs, fmt.Sprintf("UDP %s (%s): %v", size, a.label, err))
+			switch err := c.CheckUDPReachability(); {
+			case err != nil:
+				errs = append(errs, fmt.Sprintf("UDP (%s) skipped: %v", a.label, err))
 
-				default:
-					results = append(results, withAddress(*result, a.addr))
+			default:
+				sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
+				for _, size := range sizes {
+					label := fmt.Sprintf("UDP %s (%s)", size, a.label)
+					result, err := c.RunUDPTestWithProgress(common.UDPTestParams{
+						Size:      size,
+						Duration:  m.cfg.Duration(),
+						Bandwidth: m.cfg.UDPBandwidth(),
+					}, throughputProgress(label), nil)
+					switch {
+					case err != nil:
+						errs = append(errs, fmt.Sprintf("UDP %s (%s): %v", size, a.label, err))
+
+					default:
+						results = append(results, withAddress(*result, a.addr))
+					}
 				}
 			}
 			completedTests++
@@ -1080,22 +1092,18 @@ func (m model) viewTestRunning() string {
 	switch {
 	case m.totalTests > 0:
 		overallProgress := float64(m.completedTests) / float64(m.totalTests) * 100
-		s += fmt.Sprintf("Overall Progress: %d/%d tests (%.1f%%)\n", m.completedTests, m.totalTests, overallProgress)
-
-		progressBarWidth := 40
-
-		filledWidth := clampProgressWidth(overallProgress/100*float64(progressBarWidth), progressBarWidth)
-		progressBar := strings.Repeat("█", filledWidth) + strings.Repeat("░", progressBarWidth-filledWidth)
-		s += fmt.Sprintf("[%s] %.1f%%\n\n", progressBar, overallProgress)
+		s += fmt.Sprintf("Overall Progress: %d/%d tests\n", m.completedTests, m.totalTests)
+		s += progressBarLine(overallProgress, "") + "\n\n"
 
 		if m.currentTest != "" {
-			s += fmt.Sprintf("Current Test: %s\n", m.currentTest)
-			if m.testProgress > 0 {
-				s += fmt.Sprintf("Test Progress: %.1f%%\n", m.testProgress)
+			heading := m.currentTest
+			if phase := progressPhase(m.testStatus); phase != "" {
+				heading += " " + phase
+			}
+			s += fmt.Sprintf("Current Test: %s\n", heading)
 
-				testFilledWidth := clampProgressWidth(m.testProgress/100*float64(progressBarWidth), progressBarWidth)
-				testProgressBar := strings.Repeat("█", testFilledWidth) + strings.Repeat("░", progressBarWidth-testFilledWidth)
-				s += fmt.Sprintf("[%s] %.1f%%\n", testProgressBar, m.testProgress)
+			if m.testStatus != "" || m.testProgress > 0 {
+				s += currentTestBar(m.testProgress, m.testStatus) + "\n"
 			}
 			s += "\n"
 		}
@@ -1638,14 +1646,77 @@ func loadedLatencyMs(result common.TestResult) float64 {
 	}
 }
 
-func clampProgressWidth(filled float64, width int) int {
-	if filled < 0 {
+// progressBarWidth is the width, in cells, of both bars on the running
+// screen; the CLI caps its progress bar at the same width.
+const progressBarWidth = 40
+
+// progressBarLine renders one bar of the running screen, "[bar] 42.5%",
+// with note in place of the percentage when set. The bar is
+// common.RenderProgressBar, so the TUI draws the CLI's bar: 1/8-cell
+// resolution (a 10 s leg's bar moves every 31 ms rather than every
+// quarter second) and clamped input, so a report outside 0..100 (timer
+// jitter, NaN) can neither panic the render loop nor overflow the bar.
+func progressBarLine(percent float64, note string) string {
+	pct := clampPercent(percent)
+	if note == "" {
+		note = formatBarPercent(pct)
+	}
+	return fmt.Sprintf("[%s] %s", common.RenderProgressBar(pct, progressBarWidth), note)
+}
+
+// clampPercent bounds a progress figure to [0, 100]. NaN and ±Inf read as
+// 0, as the CLI line treats them, so the figure always agrees with the bar.
+func clampPercent(pct float64) float64 {
+	switch {
+	case math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0:
 		return 0
+	case pct > 100:
+		return 100
 	}
-	if filled > float64(width) {
-		return width
+	return pct
+}
+
+// formatBarPercent renders a clamped percentage rounded down to 0.1, like
+// the bar's fill, so "100.0%" appears only beside a full bar and never
+// while the last cell is still partial. The epsilon absorbs float noise
+// from elapsed/duration (2.9/10*100 is 28.999...), which would otherwise
+// floor a whole step low; the 99.9 cap keeps it from lifting a figure just
+// short of 100 onto "100.0%".
+func formatBarPercent(pct float64) string {
+	if pct >= 100 {
+		return "100.0%"
 	}
-	return int(filled)
+	return fmt.Sprintf("%.1f%%", math.Min(math.Floor(pct*10+1e-9)/10, 99.9))
+}
+
+// currentTestBar renders the current test's bar from its last report's
+// Progress and Status. A leg that is still connecting shows an empty bar
+// saying so, where "0.0%" would read as a stalled test; a finished leg
+// shows a full bar even when its last running sample read 99.x%; a failed
+// test shows an empty bar marked failed rather than the full bar its
+// closing 100% report would draw.
+func currentTestBar(progress float64, status string) string {
+	switch s := strings.ToLower(status); s {
+	case "connecting", "starting":
+		return progressBarLine(0, s+"...")
+	case "finishing", "completed":
+		return progressBarLine(100, "")
+	case "failed":
+		return progressBarLine(0, "failed")
+	}
+	return progressBarLine(progress, "")
+}
+
+// progressPhase returns the phase a report's Status names, such as
+// bufferbloat's "baseline", "uplink" and "downlink": each restarts the bar
+// at 0%, so the heading names it the way it names a throughput leg. The
+// lifecycle words currentTestBar draws are not phases and return "".
+func progressPhase(status string) string {
+	switch strings.ToLower(status) {
+	case "", "running", "connecting", "starting", "finishing", "completed", "failed":
+		return ""
+	}
+	return status
 }
 
 // bufferbloatAPIParams builds the /api/test/bufferbloat body using the

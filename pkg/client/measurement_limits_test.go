@@ -110,7 +110,7 @@ func TestParallelIsBounded(t *testing.T) {
 	if _, err := c.runTCPTestSingleAddress(req, nil, nil); err == nil || !strings.Contains(err.Error(), "parallel") {
 		t.Fatalf("oversized parallel accepted: %v", err)
 	}
-	if _, err := c.runTCPFastOpenTestSingleAddress(req); err == nil || !strings.Contains(err.Error(), "parallel") {
+	if _, err := c.runTCPFastOpenTestSingleAddress(req, nil); err == nil || !strings.Contains(err.Error(), "parallel") {
 		t.Fatalf("oversized parallel accepted by the Fast Open path: %v", err)
 	}
 }

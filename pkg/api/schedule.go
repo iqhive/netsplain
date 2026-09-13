@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
@@ -149,6 +151,9 @@ func validateScheduledJobConfig(cfg scheduledJobConfig) error {
 	if cfg.IntervalSeconds <= 0 {
 		return fmt.Errorf("interval_seconds must be greater than 0")
 	}
+	if int64(cfg.IntervalSeconds) > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("interval_seconds exceeds the maximum supported duration")
+	}
 	if cfg.MaxRuns < 0 {
 		return fmt.Errorf("max_runs must not be negative")
 	}
@@ -158,7 +163,15 @@ func validateScheduledJobConfig(cfg scheduledJobConfig) error {
 	return validateTestLimits(cfg.Duration, cfg.PayloadSize)
 }
 
+// createScheduledJob validates, stores, persists and starts a new job. If
+// cfg.ID is empty one is generated; a caller restoring a persisted job
+// passes its existing ID so it keeps the same identity (and trend records)
+// across a restart.
 func (a *API) createScheduledJob(cfg scheduledJobConfig) (*scheduledJob, error) {
+	return a.startScheduledJob(cfg, true)
+}
+
+func (a *API) startScheduledJob(cfg scheduledJobConfig, persist bool) (*scheduledJob, error) {
 	if err := validateScheduledJobConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -186,8 +199,10 @@ func (a *API) createScheduledJob(cfg scheduledJobConfig) (*scheduledJob, error) 
 
 	go a.runScheduledJob(ctx, job)
 
-	if err := a.persistJobsLocked(); err != nil {
-		iqlog.Errorf("persist scheduled jobs: %v", err)
+	if persist {
+		if err := a.persistJobsLocked(); err != nil {
+			iqlog.Errorf("persist scheduled jobs: %v", err)
+		}
 	}
 	return job, nil
 }
@@ -379,12 +394,12 @@ func (a *API) evaluateAnomaly(job *scheduledJob, cfg scheduledJobConfig, history
 
 func (a *API) persistJobsLocked() error {
 	a.scheduleMu.Lock()
+	defer a.scheduleMu.Unlock()
 	path := a.jobsFilePath
 	cfgs := make([]scheduledJobConfig, 0, len(a.jobs))
 	for _, job := range a.jobs {
 		cfgs = append(cfgs, job.cfg)
 	}
-	a.scheduleMu.Unlock()
 
 	if path == "" {
 		return nil
@@ -393,9 +408,31 @@ func (a *API) persistJobsLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, body, 0o644)
+
+	f, err := os.CreateTemp(filepath.Dir(path), ".netsplain-jobs-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
+// loadPersistedJobs reads jobsFilePath (if it exists) and starts every job
+// it names, keeping each one's original ID so its trend history stays
+// attached to it across the restart. A job whose config the current
+// binary rejects is skipped and logged rather than blocking every
+// other job from resuming.
 func (a *API) loadPersistedJobs() error {
 	a.scheduleMu.Lock()
 	path := a.jobsFilePath
@@ -417,7 +454,7 @@ func (a *API) loadPersistedJobs() error {
 		return fmt.Errorf("parse scheduled jobs file %s: %w", path, err)
 	}
 	for _, cfg := range cfgs {
-		if _, err := a.createScheduledJob(cfg); err != nil {
+		if _, err := a.startScheduledJob(cfg, false); err != nil {
 			iqlog.Errorf("resume scheduled job %s: %v", cfg.ID, err)
 		}
 	}

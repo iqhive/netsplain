@@ -3,7 +3,9 @@ package trend
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"sync"
@@ -187,16 +189,27 @@ func (s *CSVStore) Query(jobID string, limit int) ([]Record, error) {
 	r := csv.NewReader(f)
 
 	r.FieldsPerRecord = -1
-	rows, err := r.ReadAll()
-	if err != nil {
-		return nil, fmt.Errorf("read trend store %s: %w", s.path, err)
-	}
-	if len(rows) == 0 {
+	switch _, err := r.Read(); {
+	case errors.Is(err, io.EOF):
 		return nil, nil
+
+	case err != nil:
+		return nil, fmt.Errorf("read trend store %s: %w", s.path, err)
 	}
 
 	var matched []Record
-	for _, row := range rows[1:] {
+	for {
+		row, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var parseErr *csv.ParseError
+			if errors.As(err, &parseErr) && (errors.Is(parseErr.Err, csv.ErrBareQuote) || errors.Is(parseErr.Err, csv.ErrQuote) || errors.Is(parseErr.Err, csv.ErrFieldCount)) {
+				continue
+			}
+			return nil, fmt.Errorf("read trend store %s: %w", s.path, err)
+		}
 		rec, err := rowToRecord(row)
 		if err != nil {
 			continue

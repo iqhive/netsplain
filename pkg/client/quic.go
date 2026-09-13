@@ -46,6 +46,7 @@ func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCal
 	}
 
 	var combinedResult *common.TestResult
+	var lastErr error
 
 	for _, addr := range addresses {
 		addrTestReq := *testReq
@@ -54,6 +55,10 @@ func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCal
 		result, err := c.runQUICTestSingleAddress(&addrTestReq, progressCallback)
 
 		if err != nil {
+			if c.baseContext().Err() != nil {
+				return nil, fmt.Errorf("%v: %w", err, context.Cause(c.baseContext()))
+			}
+			lastErr = err
 			if !isExpectedIPv6Failure(addr, err) {
 				iqlog.Errorf("Error testing QUIC on address %s: %v", addr, err)
 			}
@@ -72,7 +77,7 @@ func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCal
 	}
 
 	if combinedResult == nil {
-		return nil, fmt.Errorf("failed to run QUIC test on any resolved address")
+		return nil, fmt.Errorf("failed to run QUIC test on any resolved address: %w", lastErr)
 	}
 
 	return combinedResult, nil
@@ -130,13 +135,18 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	session, err := quic.DialAddr(c.baseContext(), serverAddr, tlsConf, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to establish QUIC session: %w", err)
+		return nil, fmt.Errorf("failed to establish QUIC session to %s (check that the server is running and UDP port %d is allowed through the firewall): %w", serverAddr, testReq.ServerQUICPort, err)
 	}
 	defer func() {
 		if err := session.CloseWithError(0, "test complete"); err != nil {
 			iqlog.Errorf("Error closing QUIC session: %v", err)
 		}
 	}()
+
+	stopCancellation := context.AfterFunc(c.baseContext(), func() {
+		_ = session.CloseWithError(0, "test cancelled")
+	})
+	defer stopCancellation()
 
 	iqlog.Debugf("QUIC: Connected to %s", serverAddr)
 
@@ -314,9 +324,6 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 		_ = stream.SetWriteDeadline(time.Now().Add(quicAckTimeout))
 		if _, err := stream.Write(wireFrame); err != nil {
-			if ctx.Err() != nil {
-				break
-			}
 			return nil, fmt.Errorf("failed to send data: %w (a server older than this client does not speak the framed QUIC protocol)", err)
 		}
 		mu.Lock()

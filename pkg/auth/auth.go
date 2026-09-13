@@ -234,7 +234,8 @@ func (am *AuthManager) ValidateKey(key string) (*APIKey, bool) {
 	apiKey.LastUsed = time.Now()
 	apiKey.UsageCount++
 
-	return apiKey, true
+	keyCopy := *apiKey
+	return &keyCopy, true
 }
 
 // GenerateAPIKey creates a random key, associates it with the given role and returns the credential.
