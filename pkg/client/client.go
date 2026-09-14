@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -764,10 +763,8 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		}
 
 		firstState := conn.ConnectionState()
-		if c.verbose {
-			log.Printf("Connection %d: Initial TLS connection established (Version: %x, Connect Time: %v)",
-				connID, firstState.Version, firstConnectTime)
-		}
+		iqlog.Debugf("Connection %d: Initial TLS connection established (Version: %x, Connect Time: %v)",
+			connID, firstState.Version, firstConnectTime)
 
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		_, _ = conn.Read(make([]byte, 1))
@@ -793,7 +790,7 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 			case sessionResumed:
 				resumeType = "1-RTT (session resumed)"
 			}
-			log.Printf("Connection %d: TLS resumption test - %s (Session Resumed: %v, Connect Time: %v)",
+			iqlog.Debugf("Connection %d: TLS resumption test - %s (Session Resumed: %v, Connect Time: %v)",
 				connID, resumeType, sessionResumed, connectTime)
 		}
 
@@ -819,7 +816,7 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		if tcpConn := conn.NetConn(); tcpConn != nil {
 			if tcpConnTyped, ok := tcpConn.(*net.TCPConn); ok {
 				if err := tcpConnTyped.SetWriteBuffer(bufSizeBytes); err != nil {
-					log.Printf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
+					iqlog.Warnf("Connection %d: Warning - failed to set write buffer size: %v", connID, err)
 				}
 			}
 		}
@@ -978,9 +975,7 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 	}
 	defer conn.Close()
 
-	if testReq.Verbose {
-		log.Printf("Connection %d: Connected to %s", connID, serverAddr)
-	}
+	iqlog.Debugf("Connection %d: Connected to %s", connID, serverAddr)
 
 	if testReq.BufferSize > 0 {
 		bufSizeBytes := testReq.BufferSize * 1024
@@ -992,7 +987,7 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 			var ok bool
 			tcpConn, ok = v.NetConn().(*net.TCPConn)
 			if !ok {
-				log.Printf("Connection %d: Warning - unable to set buffer size, connection is not a TCP connection", connID)
+				iqlog.Warnf("Connection %d: Warning - unable to set buffer size, connection is not a TCP connection", connID)
 			}
 		}
 
@@ -1214,9 +1209,7 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 	_ = conn.SetWriteBuffer(udpSocketBufferBytes)
 	_ = conn.SetReadBuffer(udpSocketBufferBytes)
 
-	if testReq.Verbose {
-		log.Printf("UDP: Connected to %s", serverAddr)
-	}
+	iqlog.Debugf("UDP: Connected to %s", serverAddr)
 
 	packet := make([]byte, packetSize)
 
@@ -1340,9 +1333,7 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 			totalPackets := packetsSent
 			intervalMutex.Unlock()
 
-			if testReq.Verbose {
-				log.Printf("UDP: Test completed, sent %d packets (%d bytes)", totalPackets, totalBytes)
-			}
+			iqlog.Debugf("UDP: Test completed, sent %d packets (%d bytes)", totalPackets, totalBytes)
 
 			if progressCallback != nil {
 				progressCallback(common.TestProgress{
@@ -1587,9 +1578,7 @@ func (c *Client) discoverMTUSingleAddressWithHint(addr string, mtuHint int) (int
 	}
 	interfaceMTU, err := c.getRouteAwareMTU(routeTarget)
 	if err != nil {
-		if c.verbose {
-			log.Printf("Could not determine route-aware interface MTU, using default: %v", err)
-		}
+		iqlog.Warnf("Could not determine route-aware interface MTU, using default: %v", err)
 		interfaceMTU = 1500
 	}
 
@@ -1625,9 +1614,7 @@ func (c *Client) discoverMTUSingleAddressWithHint(addr string, mtuHint int) (int
 		return 0, err
 	}
 
-	if c.verbose {
-		log.Printf("Binary search found optimal MTU: %d (hint was %d)", optimalMTU, mtuHint)
-	}
+	iqlog.Debugf("Binary search found optimal MTU: %d (hint was %d)", optimalMTU, mtuHint)
 
 	return optimalMTU, nil
 }
@@ -1763,17 +1750,15 @@ func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
 	case err == nil:
 		iface, _, _, err := r.Route(ip)
 		if err == nil && iface != nil {
-			if c.verbose {
-				log.Printf("Found route to %s via interface %s (MTU: %d)", targetAddr, iface.Name, iface.MTU)
-			}
+			iqlog.Debugf("Found route to %s via interface %s (MTU: %d)", targetAddr, iface.Name, iface.MTU)
 			return iface.MTU, nil
 		}
-		if c.verbose && err != nil {
-			log.Printf("Routing table lookup failed for %s: %v", targetAddr, err)
+		if err != nil {
+			iqlog.Warnf("Routing table lookup failed for %s: %v", targetAddr, err)
 		}
 
-	case c.verbose:
-		log.Printf("Failed to initialize routing table: %v", err)
+	default:
+		iqlog.Debugf("Failed to initialize routing table: %v", err)
 	}
 
 	interfaces, err := net.Interfaces()
@@ -1794,18 +1779,14 @@ func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
 		for _, addr := range addrs {
 			if ipnet, ok := addr.(*net.IPNet); ok {
 				if ipnet.Contains(ip) {
-					if c.verbose {
-						log.Printf("Found %s in subnet %s on interface %s (MTU: %d)", targetAddr, ipnet.String(), iface.Name, iface.MTU)
-					}
+					iqlog.Debugf("Found %s in subnet %s on interface %s (MTU: %d)", targetAddr, ipnet.String(), iface.Name, iface.MTU)
 					return iface.MTU, nil
 				}
 			}
 		}
 	}
 
-	if c.verbose {
-		log.Printf("No specific route or subnet found for %s, using default MTU 1500", targetAddr)
-	}
+	iqlog.Warnf("No specific route or subnet found for %s, using default MTU 1500", targetAddr)
 	return 1500, nil
 }
 
@@ -1877,7 +1858,7 @@ func (c *Client) testMTUWithTimeout(targetAddr string, mtuSize int, timeout time
 	}
 
 	if err := conn.SetReadDeadline(sent.Add(timeout)); err != nil {
-		log.Printf("Error setting read deadline: %v", err)
+		iqlog.Errorf("Error setting read deadline: %v", err)
 	}
 	responseBuffer := make([]byte, 64)
 	n, _, err := conn.ReadFromUDP(responseBuffer)
@@ -2076,7 +2057,7 @@ func exchangeUDPControlContext(ctx context.Context, conn *net.UDPConn, controlPa
 		deadline := time.Now().Add(udpControlTimeout)
 		for {
 			if err := conn.SetReadDeadline(deadline); err != nil {
-				log.Printf("Error setting read deadline: %v", err)
+				iqlog.Errorf("Error setting read deadline: %v", err)
 			}
 			n, _, err := conn.ReadFromUDP(resultBuffer)
 			if err != nil {
@@ -3628,14 +3609,10 @@ func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*commo
 	defer conn.Close()
 
 	if err := c.setDSCP(conn, dscp, network); err != nil {
-		if c.verbose {
-			log.Printf("Warning: Failed to set DSCP value %d: %v", dscp, err)
-		}
+		iqlog.Warnf("Warning: Failed to set DSCP value %d: %v", dscp, err)
 	}
 
-	if c.verbose {
-		log.Printf("QoS: Connected to %s with DSCP %d", serverAddr, dscp)
-	}
+	iqlog.Debugf("QoS: Connected to %s with DSCP %d", serverAddr, dscp)
 
 	result := &common.TestResult{
 		Type:         common.QoSTest,
@@ -3664,9 +3641,7 @@ func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*commo
 	for {
 		select {
 		case <-ctx.Done():
-			if c.verbose {
-				log.Printf("QoS: Test completed, sent %d packets (%d bytes) with DSCP %d", packetsSent, bytesSent, dscp)
-			}
+			iqlog.Debugf("QoS: Test completed, sent %d packets (%d bytes) with DSCP %d", packetsSent, bytesSent, dscp)
 
 			result.EndTime = time.Now()
 			result.Duration = result.EndTime.Sub(result.StartTime).Seconds()

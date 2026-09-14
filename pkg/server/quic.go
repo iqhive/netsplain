@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math/big"
 	"net"
 	"net/netip"
@@ -64,7 +63,7 @@ func (s *Server) handleQUICConnections() error {
 				running := s.running
 				s.mu.Unlock()
 				if running && !errors.Is(err, quic.ErrServerClosed) {
-					log.Printf("Error accepting QUIC connection: %v", err)
+					iqlog.Errorf("Error accepting QUIC connection: %v", err)
 				}
 				return
 			}

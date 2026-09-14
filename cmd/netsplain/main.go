@@ -4,7 +4,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -29,7 +28,7 @@ import (
 func main() {
 	cfg, err := config.NewConfig()
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		iqlog.Fatalf("Failed to load configuration: %v", err)
 	}
 	initLogging(cfg)
 
@@ -43,7 +42,7 @@ func main() {
 			applyClientPort(cfg)
 		}
 		if err := ui.RunInteractiveUI(cfg); err != nil {
-			log.Fatalf("Failed to run interactive UI: %v", err)
+			iqlog.Fatalf("Failed to run interactive UI: %v", err)
 		}
 		return
 	}
@@ -158,7 +157,7 @@ func runServer(cfg *config.Config) {
 
 	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
 	if err := s.Start(); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+		iqlog.Fatalf("Failed to start server: %v", err)
 	}
 
 	{
@@ -188,7 +187,7 @@ func runServer(cfg *config.Config) {
 
 		authManager, err := auth.NewAuthManager(cfg.APIKey(), cfg.APIAdminKey(), cfg.APIRateLimit(), cfg.APIAuditLog())
 		if err != nil {
-			log.Fatalf("Failed to create authentication manager: %v", err)
+			iqlog.Fatalf("Failed to create authentication manager: %v", err)
 		}
 
 		apiServer = api.NewAPI(authManager)
@@ -216,7 +215,7 @@ func runServer(cfg *config.Config) {
 
 		go func() {
 			if err := apiServer.StartHTTPServer(cfg.APIAddress()); err != nil {
-				log.Printf("API server error: %v", err)
+				iqlog.Errorf("API server error: %v", err)
 			}
 		}()
 
@@ -233,7 +232,7 @@ func runServer(cfg *config.Config) {
 	if s.IsPCAPActive() {
 		switch err := s.StopPCAPCapture(); {
 		case err != nil:
-			log.Printf("Failed to stop server PCAP capture: %v", err)
+			iqlog.Errorf("Failed to stop server PCAP capture: %v", err)
 
 		case cfg.Verbose():
 			fmt.Printf("Stopped server PCAP capture\n")
@@ -241,7 +240,7 @@ func runServer(cfg *config.Config) {
 	}
 
 	if err := s.Stop(); err != nil {
-		log.Printf("Error stopping server: %v", err)
+		iqlog.Errorf("Error stopping server: %v", err)
 	}
 }
 
@@ -270,7 +269,7 @@ func runClient(cfg *config.Config) {
 	if cfg.Client() != "" {
 		host, ipv4, ipv6, err = cfg.GetClientAddresses()
 		if err != nil {
-			iqlog.Error("GetClientAddresses: %v", err)
+			iqlog.Errorf("GetClientAddresses: %v", err)
 			fmt.Printf("Error: --client must be in the form <server:port> and a valid IP, got '%s'\n", cfg.Client())
 			os.Exit(1)
 		}
@@ -978,7 +977,7 @@ func runClient(cfg *config.Config) {
 			if c.IsPCAPActive() {
 				switch err := c.StopPCAPCapture(); {
 				case err != nil:
-					log.Printf("Failed to stop PCAP capture: %v", err)
+					iqlog.Errorf("Failed to stop PCAP capture: %v", err)
 
 				case cfg.Verbose():
 					fmt.Printf("Stopped PCAP capture\n")
@@ -1015,7 +1014,7 @@ func runClient(cfg *config.Config) {
 	if cfg.ExportResults() != "" {
 		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {
 		case err != nil:
-			log.Printf("Failed to export results to %s: %v", cfg.ExportResults(), err)
+			iqlog.Errorf("Failed to export results to %s: %v", cfg.ExportResults(), err)
 
 		default:
 			fmt.Printf("Results exported to %s\n", cfg.ExportResults())
@@ -1026,7 +1025,7 @@ func runClient(cfg *config.Config) {
 		jsonData, err := json.MarshalIndent(summary, "", "  ")
 		switch {
 		case err != nil:
-			log.Printf("Failed to generate JSON output: %v", err)
+			iqlog.Errorf("Failed to generate JSON output: %v", err)
 
 		default:
 			fmt.Println("\nJSON Results:")

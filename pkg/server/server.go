@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math/big"
 	"net"
 	"net/netip"
@@ -179,9 +178,7 @@ func (s *Server) Start() error {
 
 		switch {
 		case s.tlsCertFile == "" || s.tlsKeyFile == "":
-			if s.verbose {
-				log.Printf("No TLS cert/key files provided, generating self-signed certificate")
-			}
+			iqlog.Infof("No TLS cert/key files provided, generating self-signed certificate")
 			cert, err = s.generateSelfSignedCert()
 			if err != nil {
 				s.tcpListener.Close()
@@ -273,7 +270,7 @@ func (s *Server) Start() error {
 		logMsg += fmt.Sprintf(", %s:%d (TLS)", s.address, s.tlsPort)
 	}
 	logMsg += fmt.Sprintf(", %s:%d (UDP), %s:%d (QUIC)", s.address, s.udpPort, s.address, s.quicPort)
-	log.Print(logMsg)
+	iqlog.Infof("%s", logMsg)
 	return nil
 }
 
@@ -321,7 +318,7 @@ func (s *Server) Stop() error {
 		s.quicConn = nil
 	}
 
-	log.Println("NetSplain server stopped")
+	iqlog.Infof("NetSplain server stopped")
 	return nil
 }
 
@@ -343,7 +340,7 @@ func (s *Server) handleTCPConnections(listener net.Listener, isTLS bool) {
 			if !running {
 				return
 			}
-			log.Printf("Error accepting %s connection: %v", protocol, err)
+			iqlog.Errorf("Error accepting %s connection: %v", protocol, err)
 
 			time.Sleep(acceptErrorBackoff)
 			continue
@@ -466,7 +463,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 	connectionStart := time.Now()
 
-	log.Printf("New TCP connection from %s", clientAddr)
+	iqlog.Debugf("New TCP connection from %s", clientAddr)
 
 	var testParams struct {
 		Type        common.TestType `json:"type"`
@@ -495,7 +492,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			iqlog.Debugf("Connection from %s closed before sending test parameters", clientAddr)
 
 		default:
-			log.Printf("Error decoding test parameters: %v", err)
+			iqlog.Errorf("Error decoding test parameters: %v", err)
 		}
 		return
 	}
@@ -556,7 +553,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		ack["upload-eof"] = "true"
 	}
 	if err := json.NewEncoder(conn).Encode(ack); err != nil {
-		log.Printf("Error sending acknowledgment: %v", err)
+		iqlog.Errorf("Error sending acknowledgment: %v", err)
 		return
 	}
 	if testParams.Mode == "download" {
@@ -598,7 +595,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			default:
 
 				if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
-					log.Printf("Error setting write deadline: %v", err)
+					iqlog.Errorf("Error setting write deadline: %v", err)
 				}
 				n, err := conn.Write(buf)
 				bytesSent += int64(n)
@@ -619,7 +616,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		bufSize := tcpParams.BufferSize * 1024
 		if tcpConn, ok := conn.(*net.TCPConn); ok {
 			if err := tcpConn.SetReadBuffer(bufSize); err != nil {
-				log.Printf("Error setting read buffer size: %v", err)
+				iqlog.Errorf("Error setting read buffer size: %v", err)
 			}
 		}
 	}
@@ -705,7 +702,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		default:
 			if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-				log.Printf("Error setting read deadline: %v", err)
+				iqlog.Errorf("Error setting read deadline: %v", err)
 			}
 
 			n, err := conn.Read(buffer)
@@ -720,7 +717,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 					return
 				}
 
-				log.Printf("Error reading from TCP connection: %v", err)
+				iqlog.Errorf("Error reading from TCP connection: %v", err)
 				return
 			}
 
@@ -967,7 +964,7 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 				return
 			}
 
-			log.Printf("Error reading UDP packet: %v", err)
+			iqlog.Errorf("Error reading UDP packet: %v", err)
 			continue
 		}
 
@@ -1310,13 +1307,11 @@ const maxControlSessionBytes = 16 << 20
 // TCP segment.
 func (s *Server) handleTCPEchoTest(conn net.Conn, decoder *json.Decoder) {
 	if err := json.NewEncoder(conn).Encode(map[string]string{"status": "ready"}); err != nil {
-		log.Printf("Error sending TCP echo acknowledgment: %v", err)
+		iqlog.Errorf("Error sending TCP echo acknowledgment: %v", err)
 		return
 	}
 
-	if s.verbose {
-		log.Printf("TCP echo test started for %s", conn.RemoteAddr().String())
-	}
+	iqlog.Debugf("TCP echo test started for %s", conn.RemoteAddr().String())
 
 	encoder := json.NewEncoder(conn)
 
@@ -1326,13 +1321,11 @@ func (s *Server) handleTCPEchoTest(conn net.Conn, decoder *json.Decoder) {
 		}
 
 		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			log.Printf("Error setting read deadline: %v", err)
+			iqlog.Errorf("Error setting read deadline: %v", err)
 		}
 
 		if err := decoder.Decode(&packet); err != nil {
-			if s.verbose {
-				log.Printf("TCP echo session ended: %v", err)
-			}
+			iqlog.Debugf("TCP echo session ended: %v", err)
 			break
 		}
 
@@ -1345,14 +1338,10 @@ func (s *Server) handleTCPEchoTest(conn net.Conn, decoder *json.Decoder) {
 		}
 
 		if err := encoder.Encode(response); err != nil {
-			if s.verbose {
-				log.Printf("Error sending TCP echo response: %v", err)
-			}
+			iqlog.Errorf("Error sending TCP echo response: %v", err)
 			break
 		}
 	}
 
-	if s.verbose {
-		log.Printf("TCP echo test completed for %s", conn.RemoteAddr().String())
-	}
+	iqlog.Debugf("TCP echo test completed for %s", conn.RemoteAddr().String())
 }
