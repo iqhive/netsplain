@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -246,6 +247,61 @@ func TestDisplayQoSWithoutBurstGolden(t *testing.T) {
 			got := captureQoSDisplay(t, tc.result)
 			if got != tc.want {
 				t.Errorf("legacy output changed\ngot:\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBurstNumber exercises every branch of the defensive counter read used
+// when rendering the burst summary rows: each numeric shape the payload may
+// carry converts (int in-process, int64, float64 after a JSON decode,
+// json.Number), a json.Number that is not an integer falls through to zero,
+// and absent, nil, or non-numeric entries yield zero without panicking.
+func TestBurstNumber(t *testing.T) {
+	burst := map[string]interface{}{
+		"int":             168,
+		"int64":           int64(167),
+		"float64":         float64(166),
+		"number":          json.Number("42"),
+		"negative_int":    -3,
+		"negative_int64":  int64(-5),
+		"negative_float":  float64(-3),
+		"negative_number": json.Number("-7"),
+		"fractional_num":  json.Number("1.5"),
+		"string":          "many",
+		"bool":            true,
+		"nil":             nil,
+		"zero":            0,
+	}
+
+	cases := []struct {
+		name  string
+		burst map[string]interface{}
+		key   string
+		want  int
+	}{
+		{name: "typed int is returned as is", burst: burst, key: "int", want: 168},
+		{name: "int64 converts to int", burst: burst, key: "int64", want: 167},
+		{name: "float64 from JSON decode converts to int", burst: burst, key: "float64", want: 166},
+		{name: "integer json.Number converts to int", burst: burst, key: "number", want: 42},
+		{name: "zero int is returned as is", burst: burst, key: "zero", want: 0},
+		{name: "negative int is returned as is", burst: burst, key: "negative_int", want: -3},
+		{name: "negative int64 converts to int", burst: burst, key: "negative_int64", want: -5},
+		{name: "negative float64 converts to int", burst: burst, key: "negative_float", want: -3},
+		{name: "negative json.Number converts to int", burst: burst, key: "negative_number", want: -7},
+		{name: "fractional json.Number yields zero", burst: burst, key: "fractional_num", want: 0},
+		{name: "string yields zero", burst: burst, key: "string", want: 0},
+		{name: "bool yields zero", burst: burst, key: "bool", want: 0},
+		{name: "nil entry yields zero", burst: burst, key: "nil", want: 0},
+		{name: "missing key yields zero", burst: burst, key: "absent", want: 0},
+		{name: "empty map yields zero", burst: map[string]interface{}{}, key: "packets_sent", want: 0},
+		{name: "nil map yields zero without panic", burst: nil, key: "packets_sent", want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := burstNumber(tc.burst, tc.key); got != tc.want {
+				t.Errorf("burstNumber(%q) = %d, want %d", tc.key, got, tc.want)
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/iqhive/netsplain/pkg/common"
@@ -123,6 +124,41 @@ func TestApplyBurstAggregates(t *testing.T) {
 			}
 			if result.DSCPRemarked != tc.wantDSCPRemarked {
 				t.Errorf("DSCPRemarked = %v, want %v", result.DSCPRemarked, tc.wantDSCPRemarked)
+			}
+		})
+	}
+}
+
+// TestBurstInt exercises every branch of the defensive counter coercion used
+// by applyBurstAggregates: a typed int passes through, everything else goes
+// through the encode/decode round trip (so JSON-decoded floats and
+// json.Number forms convert), and a nil, non-numeric, or unmarshalable entry
+// yields zero.
+func TestBurstInt(t *testing.T) {
+	cases := []struct {
+		name  string
+		value interface{}
+		want  int
+	}{
+		{name: "typed int passes through", value: 512, want: 512},
+		{name: "zero int passes through", value: 0, want: 0},
+		{name: "negative int passes through", value: -3, want: -3},
+		{name: "whole float64 round trips to int", value: float64(512), want: 512},
+		{name: "negative whole float64 round trips to int", value: float64(-3), want: -3},
+		{name: "fractional float64 fails round trip and yields zero", value: 20.5, want: 0},
+		{name: "json.Number round trips to int", value: json.Number("42"), want: 42},
+		{name: "negative json.Number round trips to int", value: json.Number("-7"), want: -7},
+		{name: "fractional json.Number fails round trip and yields zero", value: json.Number("1.5"), want: 0},
+		{name: "string fails round trip and yields zero", value: "many", want: 0},
+		{name: "bool fails round trip and yields zero", value: true, want: 0},
+		{name: "nil marshals as null and yields zero", value: nil, want: 0},
+		{name: "unmarshalable type fails marshal and yields zero", value: make(chan int), want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := burstInt(tc.value); got != tc.want {
+				t.Errorf("burstInt(%v) = %d, want %d", tc.value, got, tc.want)
 			}
 		})
 	}
