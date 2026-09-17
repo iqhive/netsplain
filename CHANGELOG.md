@@ -12,3 +12,5 @@
 
 - A TCP upload could finish with too few bytes in the server’s result. The
   server now drains the connection before reporting how many bytes it received.
+- The QoS size test now checks whether the complete control reply fits in a
+  single datagram, including counters for remarked and unclassified packets.

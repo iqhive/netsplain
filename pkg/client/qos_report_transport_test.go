@@ -237,7 +237,7 @@ func burstServerWithResult(t *testing.T, payload map[string]interface{}, answer 
 // replies without per-DSCP data, and complete reports have distinct states.
 func TestRunQoSBurstPublishesServerReportState(t *testing.T) {
 	match := map[string]interface{}{
-		"dscp_match": []common.DSCPMatchStat{{DSCP: 46, Sent: 1, Received: 1, Matched: 1}},
+		"dscp_match": []common.DSCPMatchCompactRow{{46, 1, 0, 0}},
 	}
 	noMatch := map[string]interface{}{
 		"ordering_server": map[string]int{"total": 1},
@@ -292,5 +292,74 @@ func TestRunQoSBurstPublishesServerReportState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRunQoSBurstDecodesCompactServerRows checks decoding of compact
+// [dscp, matched, remarked, unknown] rows into DSCPMatchStat values,
+// with Sent populated from the client's actual send counts.
+func TestRunQoSBurstDecodesCompactServerRows(t *testing.T) {
+	// Three values: one fully matched, one with an unknown outcome, and one
+	// the server never saw at all.
+	const unknownDSCP = 8
+	rows := []common.DSCPMatchCompactRow{
+		{46, 1, 0, 0},
+		{unknownDSCP, 0, 0, 1},
+	}
+	srv := burstServerWithResult(t, map[string]interface{}{
+		"dscp_match": rows,
+	}, true)
+
+	c := &Client{}
+	out, err := c.runQoSBurst(&common.TestRequest{
+		ServerAddr:     "127.0.0.1",
+		ServerUDPPort:  srv.LocalAddr().(*net.UDPAddr).Port,
+		NumDSCPPackets: 1,
+	}, []int{46, unknownDSCP, 56})
+	if err != nil {
+		t.Fatalf("runQoSBurst: %v", err)
+	}
+
+	raw, ok := out["dscp_match"]
+	if !ok {
+		t.Fatalf("client did not republish dscp_match from the compact rows: %v", out)
+	}
+	stats, ok := raw.([]common.DSCPMatchStat)
+	if !ok {
+		t.Fatalf("dscp_match is %T, want []common.DSCPMatchStat for the display and export", raw)
+	}
+	if len(stats) != len(rows) {
+		t.Fatalf("decoded %d stats, want %d", len(stats), len(rows))
+	}
+
+	byDSCP := make(map[int]common.DSCPMatchStat, len(stats))
+	for _, st := range stats {
+		byDSCP[st.DSCP] = st
+	}
+
+	matched := byDSCP[46]
+	if matched.Matched != 1 {
+		t.Errorf("DSCP 46 Matched = %d, want 1", matched.Matched)
+	}
+	if matched.Sent != 1 {
+		t.Errorf("DSCP 46 Sent = %d, want 1 (the client's true send count)", matched.Sent)
+	}
+	if matched.Received != matched.Matched+matched.Remarked {
+		t.Errorf("DSCP 46 Received = %d, want matched+remarked = %d", matched.Received, matched.Matched+matched.Remarked)
+	}
+
+	unk := byDSCP[unknownDSCP]
+	if unk.Unknown != 1 {
+		t.Errorf("DSCP %d Unknown = %d, want 1 (carried through the compact form)", unknownDSCP, unk.Unknown)
+	}
+	if unk.Sent != 1 {
+		t.Errorf("DSCP %d Sent = %d, want 1", unknownDSCP, unk.Sent)
+	}
+
+	if out["all_matched"] != false {
+		t.Errorf("all_matched = %v, want false (a sent value has no server row)", out["all_matched"])
+	}
+	if out["server_report"] != common.ServerReportOK {
+		t.Errorf("server_report = %v, want ok (rows were decoded)", out["server_report"])
 	}
 }

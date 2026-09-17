@@ -1178,7 +1178,7 @@ func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byt
 			stats = append(stats, *st)
 		}
 		sort.Slice(stats, func(i, j int) bool { return stats[i].DSCP < stats[j].DSCP })
-		result.QoSResults["dscp_match"] = stats
+		result.QoSResults["dscp_match"] = common.EncodeDSCPMatch(stats)
 
 		result.DSCPSent = -1
 		result.DSCPReceived = -1
