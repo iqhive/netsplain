@@ -41,7 +41,7 @@ func startDelayedBurstEcho(t *testing.T, delay time.Duration) *net.UDPAddr {
 			case flags&1 != 0:
 
 				res := common.TestResult{Type: common.QoSTest, QoSResults: map[string]interface{}{
-					"dscp_match": []common.DSCPMatchStat{{DSCP: 46, Sent: 2, Received: 2, Matched: 2}},
+					"dscp_match": []common.DSCPMatchCompactRow{{46, 2, 0, 0}},
 				}}
 				b, _ := json.Marshal(res)
 

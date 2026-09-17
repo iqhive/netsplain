@@ -3412,17 +3412,25 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest, dscpValues []int) (map
 				stats = typed
 
 			default:
-				encoded, encErr := json.Marshal(raw)
-				switch {
-				case encErr != nil:
-					iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", encErr)
+				var rows []common.DSCPMatchCompactRow
+				switch typedRows, ok := raw.([]common.DSCPMatchCompactRow); {
+				case ok:
+					rows = typedRows
 
 				default:
-					if err := json.Unmarshal(encoded, &stats); err != nil {
-						stats = nil
-						iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", err)
+					encoded, encErr := json.Marshal(raw)
+					switch {
+					case encErr != nil:
+						iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", encErr)
+
+					default:
+						if err := json.Unmarshal(encoded, &rows); err != nil {
+							rows = nil
+							iqlog.Debugf("QoS burst: ignoring malformed dscp_match payload: %v", err)
+						}
 					}
 				}
+				stats = common.DecodeDSCPMatch(rows)
 			}
 			if len(stats) > 0 {
 				for i := range stats {
