@@ -55,15 +55,20 @@ const (
 	maxCompactDSCPMatchBudget = 1200
 )
 
+// DSCPMatchCompactRow is one per-DSCP entry in the compact wire form, ordered
+// [dscp, matched, remarked, unknown]. It is a named type rather than a bare
+// [4]int so the wire contract is expressed once and both ends refer to it.
+type DSCPMatchCompactRow [dscpMatchRowLen]int
+
 // EncodeDSCPMatch converts per-DSCP match statistics into the compact wire
 // form, one [dscp, matched, remarked, unknown] row per value. Negative counts
 // are clamped to zero so a corrupt input cannot produce a nonsensical report.
 // A nil or empty input yields a non-nil empty slice, which marshals as [] so a
 // decoder can tell an empty report from an absent one.
-func EncodeDSCPMatch(stats []DSCPMatchStat) [][dscpMatchRowLen]int {
-	rows := make([][dscpMatchRowLen]int, 0, len(stats))
+func EncodeDSCPMatch(stats []DSCPMatchStat) []DSCPMatchCompactRow {
+	rows := make([]DSCPMatchCompactRow, 0, len(stats))
 	for _, st := range stats {
-		rows = append(rows, [dscpMatchRowLen]int{
+		rows = append(rows, DSCPMatchCompactRow{
 			st.DSCP,
 			nonNegative(st.Matched),
 			nonNegative(st.Remarked),
@@ -79,7 +84,7 @@ func EncodeDSCPMatch(stats []DSCPMatchStat) [][dscpMatchRowLen]int {
 // Rows that are short or carry a DSCP outside 0..63 are skipped rather than
 // trusted, so a malformed payload degrades to a smaller report instead of a
 // panic or an inflated session record.
-func DecodeDSCPMatch(rows [][dscpMatchRowLen]int) []DSCPMatchStat {
+func DecodeDSCPMatch(rows []DSCPMatchCompactRow) []DSCPMatchStat {
 	stats := make([]DSCPMatchStat, 0, len(rows))
 	for _, row := range rows {
 		dscp := row[0]

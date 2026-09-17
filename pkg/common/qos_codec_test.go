@@ -12,47 +12,47 @@ func TestEncodeDSCPMatchRowShape(t *testing.T) {
 	cases := []struct {
 		name  string
 		stats []DSCPMatchStat
-		want  [][4]int
+		want  []DSCPMatchCompactRow
 	}{
 		{
 			name:  "empty input yields empty slice",
 			stats: nil,
-			want:  [][4]int{},
+			want:  []DSCPMatchCompactRow{},
 		},
 		{
 			name: "single fully matched value",
 			stats: []DSCPMatchStat{
 				{DSCP: 46, Sent: 8, Received: 8, Matched: 8},
 			},
-			want: [][4]int{{46, 8, 0, 0}},
+			want: []DSCPMatchCompactRow{{46, 8, 0, 0}},
 		},
 		{
 			name: "remarked value keeps remarked count",
 			stats: []DSCPMatchStat{
 				{DSCP: 8, Sent: 8, Received: 8, Matched: 0, Remarked: 8},
 			},
-			want: [][4]int{{8, 0, 8, 0}},
+			want: []DSCPMatchCompactRow{{8, 0, 8, 0}},
 		},
 		{
 			name: "unknown value keeps unknown count",
 			stats: []DSCPMatchStat{
 				{DSCP: 0, Sent: 8, Received: 0, Unknown: 8},
 			},
-			want: [][4]int{{0, 0, 0, 8}},
+			want: []DSCPMatchCompactRow{{0, 0, 0, 8}},
 		},
 		{
 			name: "mixed outcome on one value",
 			stats: []DSCPMatchStat{
 				{DSCP: 34, Sent: 9, Received: 7, Matched: 5, Remarked: 2, Unknown: 2},
 			},
-			want: [][4]int{{34, 5, 2, 2}},
+			want: []DSCPMatchCompactRow{{34, 5, 2, 2}},
 		},
 		{
 			name: "negative counts clamp to zero",
 			stats: []DSCPMatchStat{
 				{DSCP: 12, Sent: 3, Received: -5, Matched: -2, Remarked: -3, Unknown: -1},
 			},
-			want: [][4]int{{12, 0, 0, 0}},
+			want: []DSCPMatchCompactRow{{12, 0, 0, 0}},
 		},
 		{
 			name: "all 64 values are carried",
@@ -63,10 +63,10 @@ func TestEncodeDSCPMatchRowShape(t *testing.T) {
 				}
 				return out
 			}(),
-			want: func() [][4]int {
-				out := make([][4]int, 0, 64)
+			want: func() []DSCPMatchCompactRow {
+				out := make([]DSCPMatchCompactRow, 0, 64)
 				for i := 0; i < 64; i++ {
-					out = append(out, [4]int{i, 1, 0, 0})
+					out = append(out, DSCPMatchCompactRow{i, 1, 0, 0})
 				}
 				return out
 			}(),
@@ -111,7 +111,7 @@ func TestEncodeDSCPMatchNilYieldsNonNilSlice(t *testing.T) {
 func TestDecodeDSCPMatchReconstructsFullStat(t *testing.T) {
 	cases := []struct {
 		name string
-		rows [][4]int
+		rows []DSCPMatchCompactRow
 		want []DSCPMatchStat
 	}{
 		{
@@ -121,27 +121,27 @@ func TestDecodeDSCPMatchReconstructsFullStat(t *testing.T) {
 		},
 		{
 			name: "fully matched row",
-			rows: [][4]int{{46, 8, 0, 0}},
+			rows: []DSCPMatchCompactRow{{46, 8, 0, 0}},
 			want: []DSCPMatchStat{{DSCP: 46, Sent: 0, Received: 8, Matched: 8}},
 		},
 		{
 			name: "remarked row derives received from matched+remarked",
-			rows: [][4]int{{8, 0, 8, 0}},
+			rows: []DSCPMatchCompactRow{{8, 0, 8, 0}},
 			want: []DSCPMatchStat{{DSCP: 8, Sent: 0, Received: 8, Remarked: 8}},
 		},
 		{
 			name: "unknown row has zero received",
-			rows: [][4]int{{0, 0, 0, 8}},
+			rows: []DSCPMatchCompactRow{{0, 0, 0, 8}},
 			want: []DSCPMatchStat{{DSCP: 0, Sent: 0, Received: 0, Unknown: 8}},
 		},
 		{
 			name: "mixed row",
-			rows: [][4]int{{34, 5, 2, 2}},
+			rows: []DSCPMatchCompactRow{{34, 5, 2, 2}},
 			want: []DSCPMatchStat{{DSCP: 34, Sent: 0, Received: 7, Matched: 5, Remarked: 2, Unknown: 2}},
 		},
 		{
 			name: "boundary values 0 and 63 are accepted",
-			rows: [][4]int{{0, 1, 0, 0}, {63, 1, 0, 0}},
+			rows: []DSCPMatchCompactRow{{0, 1, 0, 0}, {63, 1, 0, 0}},
 			want: []DSCPMatchStat{
 				{DSCP: 0, Received: 1, Matched: 1},
 				{DSCP: 63, Received: 1, Matched: 1},
@@ -149,12 +149,12 @@ func TestDecodeDSCPMatchReconstructsFullStat(t *testing.T) {
 		},
 		{
 			name: "out of range dscp is skipped",
-			rows: [][4]int{{64, 1, 0, 0}, {-1, 1, 0, 0}, {7, 1, 0, 0}},
+			rows: []DSCPMatchCompactRow{{64, 1, 0, 0}, {-1, 1, 0, 0}, {7, 1, 0, 0}},
 			want: []DSCPMatchStat{{DSCP: 7, Received: 1, Matched: 1}},
 		},
 		{
 			name: "negative counts clamp to zero on decode",
-			rows: [][4]int{{12, -2, -3, -1}},
+			rows: []DSCPMatchCompactRow{{12, -2, -3, -1}},
 			want: []DSCPMatchStat{{DSCP: 12, Sent: 0, Received: 0}},
 		},
 	}
