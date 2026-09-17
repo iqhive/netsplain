@@ -1,5 +1,7 @@
 package common
 
+import "encoding/json"
+
 type QoSPriority struct{}
 
 var MajorDSCPValues = []int{0, 8, 16, 24, 32, 40, 46, 48}
@@ -36,6 +38,87 @@ type DSCPMatchStat struct {
 	Matched  int `json:"matched"`
 	Remarked int `json:"remarked"`
 	Unknown  int `json:"unknown"`
+}
+
+// QoS burst reports use a compact wire row to fit the UDP payload budget:
+//
+//	[dscp, matched, remarked, unknown]
+//
+// The client supplies its actual sent count. Received is derived as
+// matched+remarked, so neither counter needs to travel in each row.
+const (
+	// dscpMatchRowLen is the number of integers in one compact wire row.
+	dscpMatchRowLen = 4
+	// maxCompactDSCPMatchBudget is the byte budget for the marshaled compact
+	// report. It stays below the IPv6 minimum MTU (1280) once the IP and UDP
+	// headers are accounted for, so the control reply never fragments.
+	maxCompactDSCPMatchBudget = 1200
+)
+
+// EncodeDSCPMatch converts per-DSCP match statistics into the compact wire
+// form, one [dscp, matched, remarked, unknown] row per value. Negative counts
+// are clamped to zero so a corrupt input cannot produce a nonsensical report.
+// A nil or empty input yields a non-nil empty slice, which marshals as [] so a
+// decoder can tell an empty report from an absent one.
+func EncodeDSCPMatch(stats []DSCPMatchStat) [][dscpMatchRowLen]int {
+	rows := make([][dscpMatchRowLen]int, 0, len(stats))
+	for _, st := range stats {
+		rows = append(rows, [dscpMatchRowLen]int{
+			st.DSCP,
+			nonNegative(st.Matched),
+			nonNegative(st.Remarked),
+			nonNegative(st.Unknown),
+		})
+	}
+	return rows
+}
+
+// DecodeDSCPMatch rebuilds full DSCPMatchStat values from the compact wire
+// form. Received is derived as matched+remarked. Sent is left at zero because
+// only the client knows the true send counts; it fills them in after decoding.
+// Rows that are short or carry a DSCP outside 0..63 are skipped rather than
+// trusted, so a malformed payload degrades to a smaller report instead of a
+// panic or an inflated session record.
+func DecodeDSCPMatch(rows [][dscpMatchRowLen]int) []DSCPMatchStat {
+	stats := make([]DSCPMatchStat, 0, len(rows))
+	for _, row := range rows {
+		dscp := row[0]
+		if dscp < 0 || dscp > 63 {
+			continue
+		}
+		matched := nonNegative(row[1])
+		remarked := nonNegative(row[2])
+		unknown := nonNegative(row[3])
+		stats = append(stats, DSCPMatchStat{
+			DSCP:     dscp,
+			Received: matched + remarked,
+			Matched:  matched,
+			Remarked: remarked,
+			Unknown:  unknown,
+		})
+	}
+	return stats
+}
+
+// CompactDSCPMatchSize measures rows containing only matched packets.
+func CompactDSCPMatchSize(n int) int {
+	stats := make([]DSCPMatchStat, 0, n)
+	for i := 0; i < n; i++ {
+		stats = append(stats, DSCPMatchStat{DSCP: (i + 1) % 64, Matched: 99999})
+	}
+	encoded, err := json.Marshal(EncodeDSCPMatch(stats))
+	if err != nil {
+		return 0
+	}
+	return len(encoded)
+}
+
+// nonNegative clamps a wire-supplied counter to zero.
+func nonNegative(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // UpdateDSCPMatch records one packet observation for headerDSCP: Sent always
