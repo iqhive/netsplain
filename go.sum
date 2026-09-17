@@ -24,8 +24,8 @@ github.com/google/gopacket v1.1.19 h1:ves8RnFZPGiFnTS0uPQStjwru6uO6h+nlr9j6fL7kF
 github.com/google/gopacket v1.1.19/go.mod h1:iJ8V8n6KS+z2U1A8pUwu8bW5SyEMkXJB8Yo/Vo+TKTo=
 github.com/iqhive/cfggo v1.0.34 h1:9N9npSDFMkhanK0uIHhKk9JGplEL8yfoMi4QW2LJA0k=
 github.com/iqhive/cfggo v1.0.34/go.mod h1:XHnfdXpsBTyJmXJ9A3sKP5IndNM1fTzc0g07RP0+wOo=
-github.com/iqhive/iqlog v1.0.22 h1:GoxlFRPNIuMaJVLYRCX3OCptbzkTxhCih3+t3AxgfH4=
-github.com/iqhive/iqlog v1.0.22/go.mod h1:IwY7bM+liY9ZIMFLG4/F+BZqywUlDDvhyjZ6bp+4luk=
+github.com/iqhive/iqlog v1.0.26 h1:T2Inu8e5jf7xuTDg0YJr6lBXsw9i4NT9y3Vr3g9MVnE=
+github.com/iqhive/iqlog v1.0.26/go.mod h1:z0Wnx6RzPw123rlhMhqiEJe031sTeZCG2UCMZjrrZlE=
 github.com/libp2p/go-netroute v0.4.0 h1:sZZx9hyANYUx9PZyqcgE/E1GUG3iEtTZHUEvdtXT7/Q=
 github.com/libp2p/go-netroute v0.4.0/go.mod h1:Nkd5ShYgSMS5MUKy/MU2T57xFoOKvvLR92Lic48LEyA=
 github.com/lucasb-eyer/go-colorful v1.4.1 h1:1EO+WB73+EH8EVbzlrG3KLAfEypQWVHIBqlTf+2hNss=

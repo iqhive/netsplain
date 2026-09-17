@@ -3,23 +3,20 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
-	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
@@ -42,10 +39,18 @@ type Server struct {
 	running      bool
 	mu           sync.Mutex
 	verbose      bool
-	useTLS       bool
-	tlsCertFile  string
-	tlsKeyFile   string
-	pcapCapture  *pcap.LiveCapture
+
+	useTLS bool
+
+	tlsRequired bool
+	tlsCertFile string
+	tlsKeyFile  string
+
+	selfSigned  *tls.Certificate
+	serverCert  *tls.Certificate
+	pcapCapture *pcap.LiveCapture
+
+	caps atomic.Pointer[listenerCaps]
 
 	quicTransport *quic.Transport
 	quicConn      *net.UDPConn
@@ -125,15 +130,101 @@ func applyUDPSocketBuffers(conn *net.UDPConn) {
 		usable, desiredUDPSocketBuffer, desiredUDPSocketBuffer)
 }
 
-func enableFastOpen(listener net.Listener, name string) {
+// enableFastOpen applies TCP Fast Open to a plain TCP listener, logs the
+// outcome and reports whether it was applied (advertised to clients in
+// ServerInfo); platforms without the option stay silent.
+func enableFastOpen(listener net.Listener, name string) bool {
 	if !isTCPFastOpenSupported() {
-		return
+		return false
 	}
 	if err := enableTCPFastOpenListener(listener); err != nil {
 		iqlog.Warnf("Warning: Failed to enable TCP Fast Open on %s listener: %v", name, err)
-		return
+		return false
 	}
 	iqlog.Infof("TCP Fast Open enabled on %s listener", name)
+	return true
+}
+
+// listenTCP opens a plain TCP listener for the TCP and TLS test ports.
+// Since Go 1.24 net.Listen creates an MPTCP socket on Linux, whose accepted
+// connections fall back to TCP one by one underneath it. An MPTCP listener
+// rejects the TCP options it does not mirror to its subflows - TCP_SAVE_SYN
+// always, TCP_FASTOPEN on kernels before 6.2 - and a TCP measurement
+// endpoint should measure TCP itself rather than a fallback path below an
+// MPTCP socket. Clients never dial MPTCP, so nothing they see changes.
+func listenTCP(addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	lc.SetMultipathTCP(false)
+	return lc.Listen(context.Background(), "tcp", addr)
+}
+
+// enableSavedSYN applies TCP_SAVE_SYN to a listener (see conninfo_linux.go)
+// and reports whether it was applied. A failure only costs the SYN in
+// ServerConnInfo, so it is logged at debug level.
+func enableSavedSYN(listener net.Listener, name string) bool {
+	if err := enableSaveSYN(listener); err != nil {
+		iqlog.Debugf("TCP_SAVE_SYN not enabled on %s listener: %v", name, err)
+		return false
+	}
+	return true
+}
+
+// warnFastOpenServerDisabled logs, once per Start, when this kernel will
+// not accept TCP Fast Open: the listener option still succeeds, but every
+// client's SYN data is then ignored and its TFO tests silently measure a
+// normal handshake.
+func warnFastOpenServerDisabled() {
+	if msg := fastOpenServerDisabledWarning(common.ReadFastOpenHostInfo()); msg != "" {
+		iqlog.Warnf("%s", msg)
+	}
+}
+
+// fastOpenServerDisabledWarning is the warning for fo, or "" when the
+// kernel accepts TFO or its setting is unknown.
+func fastOpenServerDisabledWarning(fo common.FastOpenHostInfo) string {
+	if fo.ServerEnabled == nil || *fo.ServerEnabled {
+		return ""
+	}
+
+	hint := strings.TrimPrefix(fo.ServerFixHint(), "on the server: ")
+	return fmt.Sprintf("TCP Fast Open: this kernel will not accept TFO (net.ipv4.tcp_fastopen=%d lacks 0x2); clients fall back to a normal handshake. Fix: %s",
+		fo.Sysctl, hint)
+}
+
+// startTLSListener opens the TLS-over-TCP listener: a raw TCP socket with
+// TCP Fast Open and TCP_SAVE_SYN applied, wrapped in TLS 1.3. On error
+// nothing is left open. Callers hold s.mu.
+func (s *Server) startTLSListener(caps *listenerCaps) error {
+	cert, source, err := s.loadServerCertificate()
+	if err != nil {
+		return err
+	}
+
+	rawTLSListener, err := listenTCP(s.hostPort(s.tlsPort))
+	if err != nil {
+		return fmt.Errorf("failed to start TLS listener: %w", err)
+	}
+	caps.fastOpenTLS = enableFastOpen(rawTLSListener, "TLS")
+	enableSavedSYN(rawTLSListener, "TLS")
+	s.tlsListener = tls.NewListener(rawTLSListener, tlsListenerConfig(cert))
+	s.serverCert = &cert
+
+	if s.tlsPort == 0 {
+		s.tlsPort = rawTLSListener.Addr().(*net.TCPAddr).Port
+	}
+	caps.tlsPort = s.tlsPort
+	iqlog.Infof("TLS listener on %s (%s)", rawTLSListener.Addr(), source)
+	return nil
+}
+
+// closeTLSListener closes the TLS listener, if any, and forgets it so
+// TLSListening reports the truth after a failed Start or a Stop. The accept
+// loop holds its own reference and exits on the close. Callers hold s.mu.
+func (s *Server) closeTLSListener() {
+	if s.tlsListener != nil {
+		_ = s.tlsListener.Close()
+		s.tlsListener = nil
+	}
 }
 
 // NewServer constructs the configured measurement server.
@@ -160,7 +251,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server already running")
 	}
 
-	tcpListener, err := net.Listen("tcp", s.hostPort(s.tcpPort))
+	tcpListener, err := listenTCP(s.hostPort(s.tcpPort))
 	if err != nil {
 		return fmt.Errorf("failed to start TCP listener: %w", err)
 	}
@@ -170,47 +261,19 @@ func (s *Server) Start() error {
 		s.tcpPort = tcpListener.Addr().(*net.TCPAddr).Port
 	}
 
-	enableFastOpen(tcpListener, "TCP")
+	caps := &listenerCaps{hostCounters: common.ReadHostCounters().OK}
+	caps.fastOpenTCP = enableFastOpen(tcpListener, "TCP")
+	caps.savedSYN = enableSavedSYN(tcpListener, "TCP")
+	warnFastOpenServerDisabled()
 
+	s.serverCert = nil
 	if s.useTLS {
-		var cert tls.Certificate
-		var err error
-
-		switch {
-		case s.tlsCertFile == "" || s.tlsKeyFile == "":
-			iqlog.Infof("No TLS cert/key files provided, generating self-signed certificate")
-			cert, err = s.generateSelfSignedCert()
-			if err != nil {
+		if err := s.startTLSListener(caps); err != nil {
+			if s.tlsRequired {
 				s.tcpListener.Close()
-				return fmt.Errorf("failed to generate self-signed certificate: %w", err)
+				return err
 			}
-
-		default:
-			cert, err = tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
-			if err != nil {
-				s.tcpListener.Close()
-				return fmt.Errorf("failed to load TLS certificates: %w", err)
-			}
-		}
-
-		tlsConfig := &tls.Config{
-			Certificates:           []tls.Certificate{cert},
-			MinVersion:             tls.VersionTLS13,
-			MaxVersion:             tls.VersionTLS13,
-			SessionTicketsDisabled: false,
-			ClientSessionCache:     nil,
-		}
-
-		rawTLSListener, err := net.Listen("tcp", s.hostPort(s.tlsPort))
-		if err != nil {
-			s.tcpListener.Close()
-			return fmt.Errorf("failed to start TLS listener: %w", err)
-		}
-		enableFastOpen(rawTLSListener, "TLS")
-		s.tlsListener = tls.NewListener(rawTLSListener, tlsConfig)
-
-		if s.tlsPort == 0 {
-			s.tlsPort = rawTLSListener.Addr().(*net.TCPAddr).Port
+			iqlog.Warnf("TLS listener disabled: %v (TLS tests will be skipped by clients; use --use-tls to make this fatal)", err)
 		}
 	}
 
@@ -218,18 +281,14 @@ func (s *Server) Start() error {
 	udpAddr, err := net.ResolveUDPAddr(udpNetwork, s.hostPort(s.udpPort))
 	if err != nil {
 		s.tcpListener.Close()
-		if s.tlsListener != nil {
-			s.tlsListener.Close()
-		}
+		s.closeTLSListener()
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
 	}
 
 	udpConn, err := net.ListenUDP(udpNetwork, udpAddr)
 	if err != nil {
 		s.tcpListener.Close()
-		if s.tlsListener != nil {
-			s.tlsListener.Close()
-		}
+		s.closeTLSListener()
 		return fmt.Errorf("failed to start UDP listener: %w", err)
 	}
 	s.udpConn = udpConn
@@ -245,9 +304,7 @@ func (s *Server) Start() error {
 
 	if err := s.handleQUICConnections(); err != nil {
 		s.tcpListener.Close()
-		if s.tlsListener != nil {
-			s.tlsListener.Close()
-		}
+		s.closeTLSListener()
 		s.udpConn.Close()
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
@@ -257,6 +314,7 @@ func (s *Server) Start() error {
 	s.connsMu.Unlock()
 
 	s.dlCtx, s.dlCancel = context.WithCancel(context.Background())
+	s.caps.Store(caps)
 	s.running = true
 
 	go s.handleTCPConnections(s.tcpListener, false)
@@ -288,14 +346,13 @@ func (s *Server) Stop() error {
 	if s.dlCancel != nil {
 		s.dlCancel()
 	}
+	s.caps.Store(nil)
 
 	if s.tcpListener != nil {
 		s.tcpListener.Close()
 	}
 
-	if s.tlsListener != nil {
-		s.tlsListener.Close()
-	}
+	s.closeTLSListener()
 
 	if s.udpConn != nil {
 		s.udpConn.Close()
@@ -456,8 +513,21 @@ func (s *Server) closeConns() {
 	}
 }
 
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer conn.Close()
+
+	diag := s.beginConnDiag(conn)
 
 	clientAddr := conn.RemoteAddr().String()
 
@@ -477,10 +547,13 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		DownloadDuration int `json:"download-duration,omitempty"`
 
+		WantInfo bool `json:"want-info,omitempty"`
+
 		UploadEOF bool `json:"upload-eof,omitempty"`
 	}
 
-	decoder := json.NewDecoder(io.LimitReader(conn, maxControlSessionBytes))
+	paramsReader := &countingReader{r: conn}
+	decoder := json.NewDecoder(io.LimitReader(paramsReader, maxControlSessionBytes))
 
 	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		iqlog.Errorf("Error setting read deadline: %v", err)
@@ -490,7 +563,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		case errors.Is(err, io.EOF):
 
 			iqlog.Debugf("Connection from %s closed before sending test parameters", clientAddr)
+		case paramsReader.n == 0 && errors.Is(err, syscall.ECONNRESET):
 
+			iqlog.Debugf("Connection from %s reset before sending test parameters", clientAddr)
 		default:
 			iqlog.Errorf("Error decoding test parameters: %v", err)
 		}
@@ -499,8 +574,15 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	if testParams.Type == common.ProbeTest {
-		iqlog.Debugf("Fast Open probe from %s", clientAddr)
-		_ = json.NewEncoder(conn).Encode(map[string]string{"status": "ready"})
+		iqlog.Debugf("Fast Open probe from %s (want-info=%v)", clientAddr, testParams.WantInfo)
+		if !testParams.WantInfo {
+			_ = json.NewEncoder(conn).Encode(map[string]string{"status": "ready"})
+			return
+		}
+
+		probeConn := diag.finish(conn)
+
+		_ = json.NewEncoder(conn).Encode(common.ProbeReply{Status: "ready", ServerInfo: s.serverInfo(probeConn)})
 		return
 	}
 
@@ -548,6 +630,8 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	iqlog.Debugf("%s test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB, FastOpen=%v, MTUHint=%d, Bidir=%v, DownloadDuration=%ds",
 		testTypeStr, tcpParams.Size, tcpParams.Parallel, tcpParams.Duration, tcpParams.BufferSize, tcpParams.UseFastOpen, tcpParams.MTUHint, bidir, downloadDuration)
 
+	diag.startBaseline()
+
 	ack := map[string]string{"status": "ready"}
 	if testParams.UploadEOF {
 		ack["upload-eof"] = "true"
@@ -573,14 +657,18 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 				endTime := time.Now()
 				duration := time.Since(startTime).Seconds()
 				result := common.TestResult{
-					Type:      testParams.Type,
-					Size:      tcpParams.Size,
-					Parallel:  tcpParams.Parallel,
-					StartTime: startTime,
-					EndTime:   endTime,
-					Duration:  duration,
-					BytesSent: bytesSent,
-					MTUHint:   tcpParams.MTUHint,
+					Type:       testParams.Type,
+					Size:       tcpParams.Size,
+					Parallel:   tcpParams.Parallel,
+					StartTime:  startTime,
+					EndTime:    endTime,
+					Duration:   duration,
+					BytesSent:  bytesSent,
+					MTUHint:    tcpParams.MTUHint,
+					ServerConn: diag.finish(conn),
+				}
+				if fa := result.ServerConn.FastOpenAccepted; fa != nil {
+					result.FastOpenSuccessful = *fa
 				}
 				_ = json.NewEncoder(conn).Encode(result)
 				switch tcpConn, ok := conn.(*net.TCPConn); {
@@ -648,16 +736,19 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			MTUHint:       tcpParams.MTUHint,
 		}
 
-		if tcpParams.UseFastOpen {
-			fastOpenDetected, known := tcpFastOpenAccepted(conn)
-			if !known {
-				fastOpenDetected = !firstByteTime.IsZero() && firstByteTime.Sub(connectionStart) < 5*time.Millisecond
-			}
-			result.FastOpenSuccessful = fastOpenDetected
-			result.FastOpenDataSent = bytesReceived // Server perspective: data received
+		result.ServerConn = diag.finish(conn)
 
+		switch fa := result.ServerConn.FastOpenAccepted; {
+		case fa != nil:
+			result.FastOpenSuccessful = *fa
+
+		case tcpParams.UseFastOpen:
+			result.FastOpenSuccessful = !firstByteTime.IsZero() && firstByteTime.Sub(connectionStart) < 5*time.Millisecond
+		}
+		if tcpParams.UseFastOpen {
+			result.FastOpenDataSent = bytesReceived // Server perspective: data received
 			iqlog.Debugf("Fast Open detection: first byte at %v after connection, detected=%v",
-				firstByteTime.Sub(connectionStart), fastOpenDetected)
+				firstByteTime.Sub(connectionStart), result.FastOpenSuccessful)
 		}
 
 		if !firstByteTime.IsZero() {
@@ -670,7 +761,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		case bidir:
 
-			s.tcpDownloadPhase(conn, tcpParams, testParams.Type, downloadDuration)
+			s.tcpDownloadPhase(conn, tcpParams, testParams.Type, downloadDuration, diag)
 			return
 		}
 
@@ -728,74 +819,6 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 			bytesReceived += int64(n)
 		}
 	}
-}
-
-func (s *Server) generateSelfSignedCert() (tls.Certificate, error) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to generate private key: %w", err)
-	}
-
-	notBefore := time.Now()
-	notAfter := notBefore.Add(24 * time.Hour)
-
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to generate serial number: %w", err)
-	}
-
-	template := x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: []string{"NetSplain Server"},
-		},
-		NotBefore:             notBefore,
-		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
-		DNSNames:              []string{"localhost"},
-	}
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to create certificate: %w", err)
-	}
-
-	certFile, err := os.CreateTemp("", "netsplain-cert-*.pem")
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to create temp cert file: %w", err)
-	}
-	defer os.Remove(certFile.Name())
-
-	keyFile, err := os.CreateTemp("", "netsplain-key-*.pem")
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to create temp key file: %w", err)
-	}
-	defer os.Remove(keyFile.Name())
-
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to write certificate: %w", err)
-	}
-	certFile.Close()
-
-	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to marshal private key: %w", err)
-	}
-	if err := pem.Encode(keyFile, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to write private key: %w", err)
-	}
-	keyFile.Close()
-
-	cert, err := tls.LoadX509KeyPair(certFile.Name(), keyFile.Name())
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to load generated certificate: %w", err)
-	}
-
-	return cert, nil
 }
 
 // maxBurstSequence and maxBurstIndex bound the wire-supplied burst position
@@ -1294,6 +1317,24 @@ func (s *Server) GetTLSPort() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.tlsPort
+}
+
+// SetTLSRequired makes Start fail when the TLS listener cannot be opened
+// (--use-tls). Without it the TLS listener, which NewServer's useTLS
+// argument turns on, is best effort: Start warns and serves without TLS.
+// It must be called before Start.
+func (s *Server) SetTLSRequired(required bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tlsRequired = required
+}
+
+// TLSListening reports whether the TLS listener is open. GetTLSPort keeps
+// returning the configured port either way.
+func (s *Server) TLSListening() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tlsListener != nil
 }
 
 // maxControlSessionBytes bounds the bytes a control/echo session may feed

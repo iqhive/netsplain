@@ -4,16 +4,12 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
 	"time"
@@ -24,10 +20,11 @@ import (
 )
 
 func (s *Server) handleQUICConnections() error {
-	tlsConfig, err := generateTLSConfig()
+	cert, err := s.quicCertificate()
 	if err != nil {
 		return fmt.Errorf("failed to generate TLS config: %w", err)
 	}
+	tlsConfig := quicTLSConfig(cert)
 
 	udpAddr, err := net.ResolveUDPAddr("udp", s.hostPort(s.quicPort))
 	if err != nil {
@@ -458,35 +455,21 @@ func (s *Server) quicDownloadPhase(stream *quic.Stream, br *bufio.Reader, remote
 		remote, bytesSent, frames, result.Duration, clientBytes, len(acks.rtts))
 }
 
+// generateTLSConfig returns a QUIC TLS configuration with a freshly
+// generated self-signed certificate, for callers without a Server.
 func generateTLSConfig() (*tls.Config, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	cert, err := newSelfSignedCertificate()
 	if err != nil {
 		return nil, err
 	}
+	return quicTLSConfig(cert), nil
+}
 
-	template := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(time.Hour * 24 * 180),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-
-	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
-	if err != nil {
-		return nil, err
-	}
-
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-
-	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, err
-	}
-
+// quicTLSConfig is the QUIC listener's TLS configuration for cert, with the
+// ALPN the client offers.
+func quicTLSConfig(cert tls.Certificate) *tls.Config {
 	return &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
+		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{"netsplain-quic"},
-	}, nil
+	}
 }

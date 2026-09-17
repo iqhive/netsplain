@@ -88,7 +88,8 @@ type Config struct {
 	HTTPSerial      func() int    `cfggo:"http-serial" default:"1" help:"Number of serial requests to send first"`
 	HTTPParallel    func() int    `cfggo:"http-parallel" default:"5" help:"Number of parallel requests to send"`
 
-	UseTLS           func() bool   `cfggo:"use-tls" default:"false" help:"Use TLS for encrypted tests"`
+	UseTLS           func() bool   `cfggo:"use-tls" default:"false" help:"Client: run the TCP test over TLS (to --tls-port), with TCP Fast Open like the plain TCP test. Server: require the TLS listener, so start fails if it cannot be opened (the listener itself is on by default, see --tls-listener)"`
+	TLSListener      func() bool   `cfggo:"tls-listener" default:"true" help:"Server: also listen for TLS-over-TCP tests on --tls-port, with TCP Fast Open enabled like the TCP port and a self-signed certificate unless --tls-cert/--tls-key are given. If the port or certificate fails the server warns and runs without TLS, unless --use-tls is set"`
 	TLSCertFile      func() string `cfggo:"tls-cert" default:"" help:"Path to TLS certificate file"`
 	TLSKeyFile       func() string `cfggo:"tls-key" default:"" help:"Path to TLS key file"`
 	TLSVerifyCert    func() bool   `cfggo:"tls-verify-cert" default:"false" help:"Verify TLS certificate (default: skip verification)"`
@@ -136,7 +137,8 @@ type Config struct {
 	SmallPayloadSize  func() int  `cfggo:"small-payload-size" default:"0" help:"Small payload size in bytes"`
 	MediumPayloadSize func() int  `cfggo:"medium-payload-size" default:"0" help:"Medium payload size in bytes"`
 	LargePayloadSize  func() int  `cfggo:"large-payload-size" default:"0" help:"Large payload size in bytes"`
-	UseTCPFastOpen    func() bool `cfggo:"use-tcp-fast-open" default:"true" help:"Use TCP Fast Open globally. When true, run initial detection and enable TFO for all subsequent TCP connections if working. When false, skip detection and disable TFO."`
+	UseTCPFastOpen    func() bool `cfggo:"use-tcp-fast-open" default:"true" help:"Use TCP Fast Open for every TCP and TLS test connection (tcp, tls, tcp-fastopen, tls-fastopen) when this host supports it. A startup probe checks each server; a TFO problem the probe or the tests detect is reported and triggers the TCP Fast Open investigation. false disables TFO and its detection everywhere"`
+	Investigate       func() bool `cfggo:"investigate" default:"false" help:"Run every investigation mode for each server address even when no problem was detected: TCP Fast Open path localisation (TFO vs plain trials with failure rates, flow stickiness, hop walk), MSS clamp hop walk and the full 64-value DSCP map. Without it an investigation runs only when its problem detector fires, e.g. TCP Fast Open connections stalling"`
 }
 
 // parseHostPort extracts host and port from a string. If no port is present, returns the host and defaultPort.
@@ -356,6 +358,18 @@ func (c *Config) RequestUseTCPFastOpen() bool {
 		return true
 	}
 	return c.UseTCPFastOpen()
+}
+
+// RequestInvestigate implements common.InvestigateConfig: requests built
+// from this config run detector-triggered investigations, and every
+// investigation with --investigate.
+func (c *Config) RequestInvestigate() bool { return c.Investigate != nil && c.Investigate() }
+
+// ServerTLSListener reports whether the server should open its TLS
+// listener: on by default (--tls-listener), and always when --use-tls
+// makes it required.
+func (c *Config) ServerTLSListener() bool {
+	return (c.TLSListener == nil || c.TLSListener()) || (c.UseTLS != nil && c.UseTLS())
 }
 
 func intAccessor(f func() int) int {

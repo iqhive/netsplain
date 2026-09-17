@@ -46,6 +46,8 @@ const (
 	BufferbloatTest TestType = "bufferbloat"
 
 	ProbeTest TestType = "probe"
+
+	TFOInvestigation TestType = "tfo_investigation"
 )
 
 // QUICSinkMode is the QUIC session mode in which the server discards the
@@ -117,7 +119,17 @@ type TestResult struct {
 
 	FastOpenAttempted bool  `json:"fast_open_attempted,omitempty"`
 	FastOpenDataSent  int64 `json:"fast_open_data_sent,omitempty"`
-	MTUHint           int   `json:"mtu_hint,omitempty"`
+
+	FastOpenStreams        int `json:"fast_open_streams,omitempty"`
+	FastOpenUsedStreams    int `json:"fast_open_used_streams,omitempty"`
+	FastOpenStalledStreams int `json:"fast_open_stalled_streams,omitempty"`
+
+	TCPStreams []TCPStreamDiag `json:"tcp_streams,omitempty"`
+
+	ServerConn *ServerConnInfo `json:"server_conn,omitempty"`
+
+	Investigation *InvestigationReport `json:"investigation,omitempty"`
+	MTUHint       int                  `json:"mtu_hint,omitempty"`
 
 	DSCPSent      int                    `json:"dscp_sent,omitempty"`
 	DSCPReceived  int                    `json:"dscp_received,omitempty"`
@@ -220,8 +232,16 @@ type TCPTestParams struct {
 	UseFastOpen bool     `json:"use_fast_open,omitempty"`
 	MTUHint     int      `json:"mtu_hint,omitempty"`
 	UseTLS      bool     `json:"use_tls,omitempty"`
-
+	// OneWay skips the download leg (upload only). The zero value is
+	// bidirectional because these params are built as bare literals
+	// throughout the CLI, TUI and API.
 	OneWay bool `json:"one_way,omitempty"`
+	// NoFastOpen stops the plain TCP and TLS tests from dialling with TCP
+	// Fast Open. The zero value keeps TFO on (subject to
+	// --use-tcp-fast-open and platform support), for the same bare-literal
+	// reason as OneWay. It does not affect UseFastOpen, which selects the
+	// dedicated Fast Open test path.
+	NoFastOpen bool `json:"no_fast_open,omitempty"`
 
 	MinAutoRunSeconds       int `json:"min_auto_run_seconds,omitempty"`
 	MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds,omitempty"`
@@ -359,6 +379,9 @@ type TestSummary struct {
 	Results        []TestResult `json:"results"`
 
 	Errors []string `json:"errors,omitempty"`
+
+	Problems       []DetectedProblem `json:"problems,omitempty"`
+	Investigations []TestResult      `json:"investigations,omitempty"`
 }
 
 type TestRequest struct {
@@ -395,7 +418,9 @@ type TestRequest struct {
 	Duration    int        `json:"duration"`
 	BufferSize  int        `json:"buffer_size"`
 
-	UseFastOpen             bool `json:"use_fast_open"`
+	UseFastOpen bool `json:"use_fast_open"`
+
+	NoFastOpen              bool `json:"no_fast_open,omitempty"`
 	MTUHint                 int  `json:"mtu_hint"`
 	MinAutoRunSeconds       int  `json:"min_auto_run_seconds"`
 	MaxTimeToPlateauSeconds int  `json:"max_time_to_plateau_seconds"`
@@ -435,6 +460,8 @@ type TestRequest struct {
 
 	OriginalMSS int `json:"original_mss"`
 	MaxTTL      int `json:"max_ttl"`
+
+	Investigate InvestigateMode `json:"investigate,omitempty"`
 }
 
 // RequestConfig exposes the settings ConfigToTestRequest copies into a
@@ -459,6 +486,13 @@ type RequestConfig interface {
 // TCP Fast Open globally (--use-tcp-fast-open=false).
 type FastOpenConfig interface {
 	RequestUseTCPFastOpen() bool
+}
+
+// InvestigateConfig is implemented by configuration objects that carry the
+// --investigate flag. A config that implements it opts the request into
+// automatic (detector-triggered) investigations; true forces every mode.
+type InvestigateConfig interface {
+	RequestInvestigate() bool
 }
 
 func ConfigToTestRequest(
@@ -517,6 +551,16 @@ func ConfigToTestRequest(
 			tr.OneWay = rc.RequestOneWay()
 		}
 
+		if fc, ok := config.(FastOpenConfig); ok && !fc.RequestUseTCPFastOpen() {
+			tr.NoFastOpen = true
+		}
+		if ic, ok := config.(InvestigateConfig); ok {
+			tr.Investigate = InvestigateAuto
+			if ic.RequestInvestigate() {
+				tr.Investigate = InvestigateAll
+			}
+		}
+
 		if configWithInterval, ok := config.(interface{ MonitoringInterval() int }); ok {
 			if v := configWithInterval.MonitoringInterval(); v > 0 {
 				tr.MonitoringInterval = v
@@ -553,6 +597,7 @@ func ConfigToTestRequest(
 	return tr
 }
 
+// WithTCPParams adds TCP test parameters to the TestRequest
 func (tr *TestRequest) WithTCPParams(params TCPTestParams) *TestRequest {
 	tr.TestType = TCPTest
 	tr.Size = params.Size
@@ -561,6 +606,8 @@ func (tr *TestRequest) WithTCPParams(params TCPTestParams) *TestRequest {
 	tr.Duration = params.Duration
 	tr.BufferSize = params.BufferSize
 	tr.UseFastOpen = params.UseFastOpen
+
+	tr.NoFastOpen = tr.NoFastOpen || params.NoFastOpen
 	tr.MTUHint = params.MTUHint
 
 	tr.UseTLS = tr.UseTLS || params.UseTLS
@@ -735,11 +782,19 @@ func (tr *TestRequest) ForTestType(testType TestType) *TestRequest {
 	return &copy
 }
 
+// MultiTestResults holds results from multiple test executions
 type MultiTestResults struct {
 	ServerAddress string                  `json:"server_address"`
 	StartTime     time.Time               `json:"start_time"`
 	EndTime       time.Time               `json:"end_time"`
 	Results       map[TestType]TestResult `json:"results"`
-
+	// Errors holds the failure message per test type. It is a string map:
+	// a map of error values serialised every error as "{}" and lost the
+	// message in API responses.
 	Errors map[TestType]string `json:"errors"`
+	// Problems and Investigations mirror TestSummary's: a separate list,
+	// so an investigation result never collides with a test of the same
+	// type in Results.
+	Problems       []DetectedProblem `json:"problems,omitempty"`
+	Investigations []TestResult      `json:"investigations,omitempty"`
 }

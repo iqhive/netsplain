@@ -1,4 +1,3 @@
-// Package server accepts measurement sessions and reports receiver-side results.
 package server
 
 import (

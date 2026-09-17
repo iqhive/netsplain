@@ -109,11 +109,3 @@ func (a *PCAPAnalysis) Notable() []PCAPFinding {
 	}
 	return out
 }
-
-type Severity string
-
-const (
-	SeverityInfo     Severity = "info"
-	SeverityWarning  Severity = "warning"
-	SeverityCritical Severity = "critical"
-)

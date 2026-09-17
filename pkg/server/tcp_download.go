@@ -22,7 +22,7 @@ const tcpDownloadWriteTimeout = 10 * time.Second
 // server's own socket, so a report can tell them from the client's.
 const tcpRetransmitMethodServer = "tcp_info (server)"
 
-func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testType common.TestType, durationSec int) {
+func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testType common.TestType, durationSec int, diag *connDiag) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	var wg sync.WaitGroup
@@ -126,6 +126,7 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 	if stalled {
 		result.Aborted = "write-stalled"
 	}
+	result.ServerConn = diag.finish(conn)
 	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
 	if err := common.WriteResultFrame(conn, &result); err != nil {
 		iqlog.Debugf("TCP download result-frame write to %s failed: %v", conn.RemoteAddr(), err)
