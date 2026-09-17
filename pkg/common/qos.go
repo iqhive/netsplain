@@ -65,6 +65,13 @@ type DSCPMatchCompactRow [dscpMatchRowLen]int
 // are clamped to zero so a corrupt input cannot produce a nonsensical report.
 // A nil or empty input yields a non-nil empty slice, which marshals as [] so a
 // decoder can tell an empty report from an absent one.
+//
+// Size envelope: for the supported burst counts the compact reply fits one
+// unfragmented datagram — each DSCP's matched+remarked+unknown is bounded by
+// the burst packet count, keeping counters within three digits and the
+// compact report within maxCompactDSCPMatchBudget. Larger counters can exceed
+// the budget because num-dscp-packets is unbounded;
+// TestCompactDSCPMatchBudgetBoundary pins that boundary.
 func EncodeDSCPMatch(stats []DSCPMatchStat) []DSCPMatchCompactRow {
 	rows := make([]DSCPMatchCompactRow, 0, len(stats))
 	for _, st := range stats {
@@ -105,17 +112,46 @@ func DecodeDSCPMatch(rows []DSCPMatchCompactRow) []DSCPMatchStat {
 	return stats
 }
 
-// CompactDSCPMatchSize measures rows containing only matched packets.
-func CompactDSCPMatchSize(n int) int {
+// maxSupportedDSCPCounter is the counter magnitude CompactDSCPMatchSize
+// models: the largest three-digit value, the widest per-counter rendering for
+// which the compact report alone stays inside the unfragmented-datagram
+// budget. Per-DSCP counters within the supported burst envelope carry at most
+// three digits (each DSCP's matched+remarked+unknown is bounded by the burst
+// packet count), but num-dscp-packets is unbounded, so wider magnitudes are
+// possible; TestCompactDSCPMatchBudgetBoundary pins the full-reply boundary.
+const maxSupportedDSCPCounter = 999
+
+// CompactDSCPMatchSizeForCounters reports the marshaled JSON size of a
+// compact report holding n rows in which all three wire-carried counters
+// (matched, remarked, unknown) equal maxCounter, so the size reflects that
+// magnitude's digit width; DSCP values cycle 1..63,0 as in an all-64 run. It
+// exists so the MTU budget can be asserted at a chosen counter magnitude
+// without duplicating the encoding in the test.
+func CompactDSCPMatchSizeForCounters(n, maxCounter int) int {
 	stats := make([]DSCPMatchStat, 0, n)
 	for i := 0; i < n; i++ {
-		stats = append(stats, DSCPMatchStat{DSCP: (i + 1) % 64, Matched: 99999})
+		stats = append(stats, DSCPMatchStat{
+			DSCP:     (i + 1) % 64,
+			Matched:  maxCounter,
+			Remarked: maxCounter,
+			Unknown:  maxCounter,
+		})
 	}
 	encoded, err := json.Marshal(EncodeDSCPMatch(stats))
 	if err != nil {
 		return 0
 	}
 	return len(encoded)
+}
+
+// CompactDSCPMatchSize reports the marshaled JSON size of a compact report
+// holding n rows whose counters all render at the supported three-digit
+// envelope (maxSupportedDSCPCounter). The compact report alone stays inside
+// the unfragmented-datagram budget at this width, but the full control reply
+// does not; TestCompactDSCPMatchBudgetBoundary pins the counter magnitude at
+// which the full reply still fits.
+func CompactDSCPMatchSize(n int) int {
+	return CompactDSCPMatchSizeForCounters(n, maxSupportedDSCPCounter)
 }
 
 // nonNegative clamps a wire-supplied counter to zero.
