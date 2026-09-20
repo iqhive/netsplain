@@ -96,8 +96,12 @@ func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
 	if info == nil {
 		return nil
 	}
+
 	return &TCPRetransmitStats{
 		TotalRetransmissions: info.Total_retrans,
+		RTOTimeouts:          info.Total_rto,
+		RTORecoveries:        info.Total_rto_recoveries,
+		RTORecoveryTime:      info.Total_rto_time,
 		Method:               "tcp_info_linux",
 	}
 }

@@ -95,15 +95,60 @@ func TestAggregateTCPStreamsUploadLeg(t *testing.T) {
 	}
 }
 
+// The Fast Open post-processing only touches the Fast Open fields of the
+// aggregate it is given.
 func TestApplyFastOpenAggregate(t *testing.T) {
 	streams := []common.TestResult{
-		{FastOpenDataSent: 100, MTU: 0},
-		{FastOpenDataSent: 200, FastOpenSuccessful: true, MTU: 1500},
-		{FastOpenDataSent: 300, MTU: 1400},
+		{FastOpenAttempted: true, FastOpenDataSent: 100, MTU: 0},
+		{FastOpenAttempted: true, FastOpenDataSent: 200, FastOpenSuccessful: true, MTU: 1500},
+		{FastOpenAttempted: true, FastOpenDataSent: 300, MTU: 1400},
 	}
 	total := common.TestResult{MeanThroughput: 42}
 	applyFastOpenAggregate(&total, streams)
-	if total.FastOpenDataSent != 600 || !total.FastOpenSuccessful || total.MTU != 1500 || !near(total.MeanThroughput, 42) {
+	if !total.FastOpenAttempted || total.FastOpenDataSent != 600 || !total.FastOpenSuccessful || total.MTU != 1500 || !near(total.MeanThroughput, 42) {
 		t.Fatalf("got %+v", total)
+	}
+
+	plain := common.TestResult{}
+	applyFastOpenAggregate(&plain, []common.TestResult{{}, {}})
+	if plain.FastOpenAttempted || plain.FastOpenSuccessful {
+		t.Fatalf("plain streams marked as Fast Open: %+v", plain)
+	}
+}
+
+// The per-stream diagnostics come up to the aggregate in stream order with
+// the counts the tables and the detector read: streams that tried TFO,
+// streams whose SYN data the kernel confirmed, and those of them that
+// stalled. A stream result without diagnostics counts from its own flags.
+func TestApplyFastOpenAggregateStreams(t *testing.T) {
+	yes, no := true, false
+	streams := []common.TestResult{
+		{FastOpenAttempted: true, FastOpenSuccessful: true, TCPStreams: []common.TCPStreamDiag{{Stream: 2, FastOpenAttempted: true, SYNData: &yes, Stalled: true}}},
+		{FastOpenAttempted: true, TCPStreams: []common.TCPStreamDiag{{Stream: 0, FastOpenAttempted: true, SYNData: &no, FastOpenClientFail: common.FastOpenFailCookieUnavailable}}},
+		{FastOpenAttempted: true, FastOpenSuccessful: true, TCPStreams: []common.TCPStreamDiag{{Stream: 1, FastOpenAttempted: true, SYNData: &yes}}},
+		{TCPStreams: []common.TCPStreamDiag{{Stream: 3, SYNData: &no, Stalled: true}}},
+	}
+	var total common.TestResult
+	applyFastOpenAggregate(&total, streams)
+	if total.FastOpenStreams != 3 || total.FastOpenUsedStreams != 2 || total.FastOpenStalledStreams != 1 {
+		t.Fatalf("streams/used/stalled = %d/%d/%d, want 3/2/1", total.FastOpenStreams, total.FastOpenUsedStreams, total.FastOpenStalledStreams)
+	}
+	if !total.FastOpenAttempted || !total.FastOpenSuccessful {
+		t.Fatalf("aggregate flags: %+v", total)
+	}
+	if len(total.TCPStreams) != 4 {
+		t.Fatalf("%d TCPStreams, want all 4", len(total.TCPStreams))
+	}
+	for i, d := range total.TCPStreams {
+		if d.Stream != i {
+			t.Fatalf("TCPStreams[%d].Stream = %d, want stream order", i, d.Stream)
+		}
+	}
+
+	// Stream results without diagnostics.
+	var legacy common.TestResult
+	applyFastOpenAggregate(&legacy, []common.TestResult{{FastOpenAttempted: true, FastOpenSuccessful: true}, {FastOpenAttempted: true}})
+	if legacy.FastOpenStreams != 2 || legacy.FastOpenUsedStreams != 1 || legacy.TCPStreams != nil {
+		t.Fatalf("legacy aggregate: %+v", legacy)
 	}
 }

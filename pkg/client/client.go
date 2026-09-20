@@ -49,6 +49,8 @@ type Client struct {
 
 	detectedTFOMu      sync.Mutex
 	detectedTFOEnabled bool
+
+	foProbes fastOpenProbeCache
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
@@ -158,6 +160,7 @@ func (c *Client) runTCPTestWithRequest(testReq *common.TestRequest, progressCall
 	if testReq.UseFastOpen {
 		if !c.detectAndCacheTFO(ctx, testReq) {
 			testReq.UseFastOpen = false
+			testReq.NoFastOpen = true
 		}
 	}
 
@@ -172,6 +175,12 @@ func (c *Client) runTCPTestWithRequest(testReq *common.TestRequest, progressCall
 	for _, addr := range addresses {
 		addrTestReq := *testReq
 		addrTestReq.ServerAddr = addr
+
+		if !addrTestReq.UseFastOpen && c.fastOpenDialEnabled(&addrTestReq) {
+			probeCtx, probeCancel := context.WithTimeout(c.baseContext(), fastOpenProbeTimeout)
+			c.probeFastOpen(probeCtx, addr, addrTestReq.ServerTCPPort)
+			probeCancel()
+		}
 
 		var result *common.TestResult
 		var err error
@@ -578,14 +587,8 @@ func (c *Client) runTLSFastOpenTestSingleAddress(testReq *common.TestRequest, pr
 func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestRequest, data []byte, stats *tcpRunStats, prog *tcpProgress) (tcpStreamResult, error) {
 	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerTCPPort)
 
-	dialer := &net.Dialer{
-		Timeout: dialTimeout,
-	}
-	setupTCPFastOpenDialer(dialer)
-
-	startTime := time.Now()
-	conn, err := dialer.Dial("tcp", serverAddr)
-	connectTime := time.Since(startTime)
+	conn, dial, err := c.dialTCPTestConn(c.baseContext(), testReq, false, true)
+	connectTime := time.Since(dial.Start)
 
 	if err != nil {
 		return tcpStreamResult{}, fmt.Errorf("failed to connect to server: %w", err)
@@ -631,21 +634,31 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 		testParams.DownloadDuration = testReq.DownloadDurationSeconds()
 	}
 
-	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to send test parameters: %w", err)
+	paramBytes, err := json.Marshal(testParams)
+	if err != nil {
+		return tcpStreamResult{}, fmt.Errorf("failed to encode test parameters: %w", err)
+	}
+	paramBytes = append(paramBytes, '\n')
+	if !dial.TLS {
+		dial.SYNBytes = len(paramBytes)
+	}
+	if err := writeTestRequest(c.baseContext(), conn, dial, paramBytes); err != nil {
+		return tcpStreamResult{}, err
 	}
 
 	dec := json.NewDecoder(conn)
 	var ack map[string]string
 	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
 	if err := dec.Decode(&ack); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+		return tcpStreamResult{}, ackReadError(dial, err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
 	if ack["status"] != "ready" {
 		return tcpStreamResult{}, fmt.Errorf("server not ready: %s", ack["status"])
 	}
+	dial.Ready = time.Now()
+	dial.InitialSndWnd = initialSndWnd(conn)
 
 	mss := tcpEffectiveMSS(c, conn)
 	sendChunk := data
@@ -701,12 +714,12 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 		result.TCPSendBufferKB = sendBufferKB
 		result.TCPSendBufferIsOSDefault = testReq.BufferSize <= 0
 	}
-
-	if used, known := tcpFastOpenUsed(conn); known {
-		fastOpenSuccessful = used
-		result.FastOpenSuccessful = used
+	if retransmitStats := c.collectTCPRetransmissions(conn); retransmitStats != nil {
+		retransmitStats.applyToTestResult(&result)
 	}
-	result.FastOpenAttempted = true
+
+	applyStreamDiag(&result, conn, connID, dial)
+	fastOpenSuccessful = result.FastOpenSuccessful
 	result.FastOpenDataSent = out.bytesSent
 	result.TCPConnectTime = float64(connectTime) / float64(time.Millisecond)
 	result.MTUHint = testReq.MTUHint
@@ -731,11 +744,6 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 	}
 	serverAddr := joinHostPort(testReq.ServerAddr, port)
 
-	dialer := &net.Dialer{
-		Timeout: dialTimeout,
-	}
-	setupTCPFastOpenDialer(dialer)
-
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify:     !c.tlsVerifyCert, //nolint:gosec // configurable; self-signed test servers are the default workflow
 		ServerName:             stripBrackets(testReq.ServerAddr),
@@ -745,38 +753,40 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		ClientSessionCache:     tls.NewLRUClientSessionCache(64),
 	}
 
+	ctx := c.baseContext()
 	var conn *tls.Conn
+	var dial tcpDialInfo
 	var err error
 	var sessionResumed bool
 	var fastOpenSuccessful bool
 	var connectTime time.Duration
-	var startTime time.Time
 
 	switch {
 	case c.tlsSessionResume:
-		startTime = time.Now()
-		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
-		firstConnectTime := time.Since(startTime)
+		first, firstDial, err := c.dialTCPTestConnWith(ctx, testReq, tlsConfig, true)
+		firstConnectTime := time.Since(firstDial.Start)
 
 		if err != nil {
 			return tcpStreamResult{}, fmt.Errorf("failed to establish initial TLS connection: %w", err)
 		}
+		firstConn := first.(*tls.Conn)
 
-		firstState := conn.ConnectionState()
+		firstState := firstConn.ConnectionState()
 		iqlog.Debugf("Connection %d: Initial TLS connection established (Version: %x, Connect Time: %v)",
 			connID, firstState.Version, firstConnectTime)
 
-		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		_, _ = conn.Read(make([]byte, 1))
-		conn.Close()
+		_ = firstConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = firstConn.Read(make([]byte, 1))
+		firstConn.Close()
 
-		startTime = time.Now()
-		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
-		connectTime = time.Since(startTime)
+		var nc net.Conn
+		nc, dial, err = c.dialTCPTestConnWith(ctx, testReq, tlsConfig, true)
+		connectTime = time.Since(dial.Start)
 
 		if err != nil {
 			return tcpStreamResult{}, fmt.Errorf("failed to establish TLS connection with resumption: %w", err)
 		}
+		conn = nc.(*tls.Conn)
 
 		tlsState := conn.ConnectionState()
 		sessionResumed = tlsState.DidResume
@@ -795,13 +805,14 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		}
 
 	default:
-		startTime = time.Now()
-		conn, err = tls.DialWithDialer(dialer, "tcp", serverAddr, tlsConfig)
-		connectTime = time.Since(startTime)
+		var nc net.Conn
+		nc, dial, err = c.dialTCPTestConnWith(ctx, testReq, tlsConfig, true)
+		connectTime = time.Since(dial.Start)
 
 		if err != nil {
 			return tcpStreamResult{}, fmt.Errorf("failed to connect to server with TLS: %w", err)
 		}
+		conn = nc.(*tls.Conn)
 
 		tlsState := conn.ConnectionState()
 		sessionResumed = tlsState.DidResume
@@ -847,21 +858,31 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		testParams.DownloadDuration = testReq.DownloadDurationSeconds()
 	}
 
-	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to send test parameters: %w", err)
+	paramBytes, err := json.Marshal(testParams)
+	if err != nil {
+		return tcpStreamResult{}, fmt.Errorf("failed to encode test parameters: %w", err)
+	}
+	paramBytes = append(paramBytes, '\n')
+	if !dial.TLS {
+		dial.SYNBytes = len(paramBytes)
+	}
+	if err := writeTestRequest(c.baseContext(), conn, dial, paramBytes); err != nil {
+		return tcpStreamResult{}, err
 	}
 
 	dec := json.NewDecoder(conn)
 	var ack map[string]string
 	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
 	if err := dec.Decode(&ack); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+		return tcpStreamResult{}, ackReadError(dial, err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
 	if ack["status"] != "ready" {
 		return tcpStreamResult{}, fmt.Errorf("server not ready: %s", ack["status"])
 	}
+	dial.Ready = time.Now()
+	dial.InitialSndWnd = initialSndWnd(conn)
 
 	mss := tcpEffectiveMSS(c, conn)
 	sendChunk := data
@@ -917,12 +938,12 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		result.TCPSendBufferKB = sendBufferKB
 		result.TCPSendBufferIsOSDefault = testReq.BufferSize <= 0
 	}
-
-	if used, known := tcpFastOpenUsed(conn); known {
-		fastOpenSuccessful = used
-		result.FastOpenSuccessful = used
+	if retransmitStats := c.collectTCPRetransmissions(conn); retransmitStats != nil {
+		retransmitStats.applyToTestResult(&result)
 	}
-	result.FastOpenAttempted = true
+
+	applyStreamDiag(&result, conn, connID, dial)
+	fastOpenSuccessful = result.FastOpenSuccessful
 	result.FastOpenDataSent = out.bytesSent
 	result.TCPConnectTime = float64(connectTime) / float64(time.Millisecond)
 	result.MTUHint = testReq.MTUHint
@@ -940,42 +961,22 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 	return res, nil
 }
 
+// runSingleTCPTestWithIntervals runs one stream of a parallel TCP run: the
+// upload under ctx, then, unless the run is one-way, the download under
+// downloadCtx on the same connection. The two contexts differ because an
+// auto-mode plateau ends the upload early without touching the download.
+// Bytes are accounted to the run's shared stats; prog, the run's reporter
+// (nil when nobody listens), is told when this stream's upload has
+// completed, so the upload leg closes once every stream's has.
 func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context, connID int, testReq *common.TestRequest, data []byte, stats *tcpRunStats, prog *tcpProgress) (tcpStreamResult, error) {
-	var serverAddr string
-	var port int
-	switch {
-	case testReq.UseTLS:
-		port = testReq.ServerTLSPort
-
-	default:
-		port = testReq.ServerTCPPort
-	}
-
-	serverAddr = joinHostPort(testReq.ServerAddr, port)
-
-	var conn net.Conn
-	var err error
-
-	dialer := &net.Dialer{Timeout: dialTimeout}
-	switch {
-	case testReq.UseTLS:
-		tlsConfig := &tls.Config{
-			InsecureSkipVerify: !testReq.TLSVerifyCert, //nolint:gosec // configurable; self-signed test servers are the default workflow
-			ServerName:         stripBrackets(testReq.ServerAddr),
-		}
-		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", serverAddr)
-
-	default:
-		conn, err = dialer.DialContext(ctx, "tcp", serverAddr)
-	}
-
+	tfo := c.fastOpenDialEnabled(testReq)
+	conn, dial, err := c.dialTCPTestConn(ctx, testReq, testReq.UseTLS, tfo)
 	if err != nil {
 		return tcpStreamResult{}, fmt.Errorf("failed to connect to server: %w", err)
 	}
 	defer conn.Close()
 
-	iqlog.Debugf("Connection %d: Connected to %s", connID, serverAddr)
+	iqlog.Debugf("Connection %d: Connected to %s (Fast Open: %v, TLS: %v)", connID, conn.RemoteAddr(), tfo, testReq.UseTLS)
 
 	if testReq.BufferSize > 0 {
 		bufSizeBytes := testReq.BufferSize * 1024
@@ -1004,6 +1005,7 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 		Parallel         int             `json:"parallel"`
 		Duration         int             `json:"duration"`
 		Buffer           int             `json:"buffer-size"`
+		UseFastOpen      bool            `json:"use-fast-open,omitempty"`
 		Mode             string          `json:"mode,omitempty"`
 		DownloadDuration int             `json:"download-duration,omitempty"`
 	}{
@@ -1012,6 +1014,8 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 		Parallel: testReq.Parallel,
 		Duration: testReq.Duration,
 		Buffer:   testReq.BufferSize,
+
+		UseFastOpen: dial.FastOpen,
 	}
 
 	if !testReq.OneWay {
@@ -1019,21 +1023,31 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 		testParams.DownloadDuration = testReq.DownloadDurationSeconds()
 	}
 
-	if err := json.NewEncoder(conn).Encode(testParams); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to send test parameters: %w", err)
+	paramBytes, err := json.Marshal(testParams)
+	if err != nil {
+		return tcpStreamResult{}, fmt.Errorf("failed to encode test parameters: %w", err)
+	}
+	paramBytes = append(paramBytes, '\n')
+	if !dial.TLS {
+		dial.SYNBytes = len(paramBytes)
+	}
+	if err := writeTestRequest(ctx, conn, dial, paramBytes); err != nil {
+		return tcpStreamResult{}, err
 	}
 
 	dec := json.NewDecoder(conn)
 	var ack map[string]string
 	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
 	if err := dec.Decode(&ack); err != nil {
-		return tcpStreamResult{}, fmt.Errorf("failed to receive server acknowledgment: %w", err)
+		return tcpStreamResult{}, ackReadError(dial, err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
 	if ack["status"] != "ready" {
 		return tcpStreamResult{}, fmt.Errorf("server not ready: %s", ack["status"])
 	}
+	dial.Ready = time.Now()
+	dial.InitialSndWnd = initialSndWnd(conn)
 	mss := tcpEffectiveMSS(c, conn)
 	sendChunk := data
 	if mss > 0 {
@@ -1095,6 +1109,7 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 	if retransmitStats := c.collectTCPRetransmissions(conn); retransmitStats != nil {
 		retransmitStats.applyToTestResult(&result)
 	}
+	applyStreamDiag(&result, conn, connID, dial)
 
 	res := tcpStreamResult{Upload: result}
 	if !testReq.OneWay {
@@ -3804,68 +3819,27 @@ func (c *Client) fastOpenDisabledByConfig() bool {
 	return false
 }
 
+// fastOpenProbeTimeout bounds the startup TCP Fast Open probe (two short
+// connections) for one address.
+const fastOpenProbeTimeout = 6 * time.Second
+
+// detectAndCacheTFO reports whether the dedicated Fast Open tests can use
+// TFO against testReq's server: not disabled, supported here, and the
+// startup probe (probeFastOpen, cached per address) saw the second
+// connection's SYN data accepted. Where the kernel reports it (Linux
+// TCP_INFO) that verdict is authoritative; a plain listener that never
+// grants a cookie is not reported as capable.
 func (c *Client) detectAndCacheTFO(ctx context.Context, testReq *common.TestRequest) bool {
-	if c.fastOpenDisabledByConfig() {
-		c.detectedTFOMu.Lock()
-		c.detectedTFOEnabled = false
-		c.detectedTFOMu.Unlock()
-		return false
-	}
-	if !isTCPFastOpenSupported() {
-		c.detectedTFOMu.Lock()
-		c.detectedTFOEnabled = false
-		c.detectedTFOMu.Unlock()
-		return false
-	}
-
-	ctxLocal, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-
-	addr := joinHostPort(testReq.ServerAddr, testReq.ServerTCPPort)
-
 	detected := false
-	for attempt := 0; attempt < 2; attempt++ {
-		used, ok := c.probeTFO(ctxLocal, addr)
-		if !ok {
-			c.detectedTFOMu.Lock()
-			res := c.detectedTFOEnabled
-			c.detectedTFOMu.Unlock()
-			return res
-		}
-		detected = used
+	if !c.fastOpenDisabledByConfig() && isTCPFastOpenSupported() {
+		ctxLocal, cancel := context.WithTimeout(ctx, fastOpenProbeTimeout)
+		detected = c.probeFastOpen(ctxLocal, testReq.ServerAddr, testReq.ServerTCPPort).Usable
+		cancel()
 	}
-
 	c.detectedTFOMu.Lock()
 	c.detectedTFOEnabled = detected
 	c.detectedTFOMu.Unlock()
 	return detected
-}
-
-func (c *Client) probeTFO(ctx context.Context, addr string) (used bool, ok bool) {
-	dialer := setupTCPFastOpenDialer(&net.Dialer{Timeout: dialTimeout})
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false, false
-	}
-	defer conn.Close()
-
-	deadline := time.Now().Add(dialTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-
-	if _, err := conn.Write([]byte(`{"type":"probe"}` + "\n")); err != nil {
-		return false, false
-	}
-
-	if _, err := conn.Read(make([]byte, 64)); err != nil {
-		return false, false
-	}
-	if u, known := tcpFastOpenUsed(conn); known {
-		return u, true
-	}
-	return true, true
 }
 
 func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.MultiTestResults, error) {
@@ -3887,9 +3861,9 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 
 	wantsTCP := false
 	for _, tt := range testTypes {
-		if tt == common.TCPTest {
+		switch tt {
+		case common.TCPTest, common.TCPFastOpenTest, common.TLSFastOpenTest:
 			wantsTCP = true
-			break
 		}
 	}
 
@@ -3924,6 +3898,17 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 		switch testType {
 		case common.TCPTest:
 			result, err = c.runTCPTestWithRequest(singleTestReq, nil, nil)
+		case common.TCPFastOpenTest, common.TLSFastOpenTest:
+
+			singleTestReq.TestType = common.TCPTest
+			singleTestReq.UseFastOpen = true
+			if testType == common.TLSFastOpenTest {
+				singleTestReq.UseTLS = true
+			}
+			result, err = c.runTCPTestWithRequest(singleTestReq, nil, nil)
+			if err == nil && result != nil && result.FastOpenAttempted {
+				result.SetType(testType)
+			}
 		case common.UDPTest:
 			result, err = c.runUDPTestWithRequest(singleTestReq, nil, nil)
 		case common.QUICTest:

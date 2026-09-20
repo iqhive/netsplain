@@ -1,6 +1,8 @@
 package client
 
 import (
+	"sort"
+
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
@@ -98,16 +100,59 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 	return total
 }
 
+// applyFastOpenAggregate adds the Fast Open view of the upload streams to
+// their aggregate: whether Fast Open was attempted and whether any SYN
+// carried data, how much data went out through Fast Open in total, and the
+// first path MTU a stream observed.
+//
+// It also carries the per-stream diagnostics up: TCPStreams concatenated
+// in stream order (the streams arrive in completion order), and the counts
+// the tables and the detector read: FastOpenStreams (streams dialled with
+// TFO), FastOpenUsedStreams (the kernel confirmed SYN data) and
+// FastOpenStalledStreams (SYN data confirmed and the upload matched the
+// stall signature). A stream result without diagnostics
+// is counted from its own flags.
 func applyFastOpenAggregate(total *common.TestResult, streams []common.TestResult) {
+	var diags []common.TCPStreamDiag
 	for i := range streams {
 		r := &streams[i]
 		total.FastOpenDataSent += r.FastOpenDataSent
+		if r.FastOpenAttempted {
+			total.FastOpenAttempted = true
+			total.FastOpenStreams++
+		}
 		if r.FastOpenSuccessful {
 			total.FastOpenSuccessful = true
 		}
 		if total.MTU == 0 && r.MTU > 0 {
 			total.MTU = r.MTU
 		}
+		if len(r.TCPStreams) == 0 {
+			if r.FastOpenAttempted && r.FastOpenSuccessful {
+				total.FastOpenUsedStreams++
+			}
+			continue
+		}
+		used, stalled := false, false
+		for _, d := range r.TCPStreams {
+			if d.SYNData != nil && *d.SYNData {
+				used = true
+				if d.Stalled {
+					stalled = true
+				}
+			}
+		}
+		if used {
+			total.FastOpenUsedStreams++
+		}
+		if stalled {
+			total.FastOpenStalledStreams++
+		}
+		diags = append(diags, r.TCPStreams...)
+	}
+	if len(diags) > 0 {
+		sort.SliceStable(diags, func(i, j int) bool { return diags[i].Stream < diags[j].Stream })
+		total.TCPStreams = diags
 	}
 }
 

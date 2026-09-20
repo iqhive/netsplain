@@ -948,6 +948,18 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		Data:   createTTFBDataArray(func(r TestResult) float64 { return r.TimeToFirstByte }),
 	})
 
+	if anyColumn(cols, HasFastOpenInfo) {
+		rows = append(rows, TableRow{
+			Metric: "Fast Open",
+			Data: columnCells(cols, func(c resultColumn) string {
+				if c.Dir == DirectionDownload {
+					return "-"
+				}
+				return FastOpenStatus(*c.R)
+			}),
+		})
+	}
+
 	DisplayTable(title, headers, rows)
 	printDirectionNotes(cols, anyDown)
 
@@ -960,6 +972,67 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 			fmt.Printf("DSCP (top): %s\n", formatTopDSCP(r.DSCPHistogram, 5))
 		}
 	}
+}
+
+// HasFastOpenInfo reports whether a TCP/TLS result has a Fast Open
+// outcome to show: some stream dialled with TCP Fast Open.
+func HasFastOpenInfo(r TestResult) bool {
+	return r.FastOpenStreams > 0 || r.FastOpenAttempted
+}
+
+// FastOpenStatus renders a TCP/TLS result's Fast Open outcome for the
+// result tables (CLI and TUI): "STALLED s/n" when streams whose SYN data
+// was accepted then stalled (the middlebox signature the detector reports),
+// "used k/n" when the kernel confirmed SYN data on k of the n streams that
+// tried, "not used (<reason>) 0/n" when none carried data (reason is the
+// kernel's tcpi_fastopen_client_fail, e.g. cookie-unavailable on the first
+// contact or when a box strips the option), and "n/a (platform)" when the
+// client could not read the verdict. "-" when no stream tried.
+func FastOpenStatus(r TestResult) string {
+	if !HasFastOpenInfo(r) {
+		return "-"
+	}
+	n := r.FastOpenStreams
+	if n == 0 {
+		n = r.Parallel
+		if n <= 0 {
+			n = 1
+		}
+	}
+	if r.FastOpenStalledStreams > 0 {
+		return fmt.Sprintf("STALLED %d/%d", r.FastOpenStalledStreams, n)
+	}
+	if r.FastOpenUsedStreams > 0 {
+		return fmt.Sprintf("used %d/%d", r.FastOpenUsedStreams, n)
+	}
+
+	var attempted, known int
+	fail := FastOpenFailNone
+	for _, d := range r.TCPStreams {
+		if !d.FastOpenAttempted {
+			continue
+		}
+		attempted++
+		if d.SYNData != nil {
+			known++
+		}
+		if fail == FastOpenFailNone && d.FastOpenClientFail != FastOpenFailNone {
+			fail = d.FastOpenClientFail
+		}
+	}
+	switch {
+	case attempted > 0 && known == 0:
+		return "n/a (platform)"
+	case attempted == 0 && len(r.TCPStreams) == 0:
+
+		if r.FastOpenSuccessful {
+			return "used"
+		}
+		return "not used"
+	case fail != FastOpenFailNone:
+		return fmt.Sprintf("not used (%s) 0/%d", fail, n)
+	}
+	return fmt.Sprintf("not used 0/%d", n)
 }
 
 func DisplayQUICResults(results []TestResult) {

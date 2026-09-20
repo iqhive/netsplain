@@ -31,6 +31,9 @@ func printEnhancedTCPResults(results []TestResult) {
 	printEnhancedTCPResultsTitled("ENHANCED TCP TEST RESULTS", results)
 }
 
+// printEnhancedTCPResultsTitled renders the enhanced TCP sections under the
+// given banner title; shared by the TCP, TCP Fast Open and TLS Fast Open
+// groups.
 func printEnhancedTCPResultsTitled(title string, results []TestResult) {
 	printEnhancedBanner(title)
 
@@ -44,6 +47,78 @@ func printEnhancedTCPResultsTitled(title string, results []TestResult) {
 		printEnhancedTCPBlocks(down, downSuffix)
 		printDownloadFailures(failed)
 	}
+	printFastOpenStreams(results)
+}
+
+// printFastOpenStreams lists the per-stream TCP Fast Open diagnostics of a
+// result group (the enhanced view only; nothing is printed when no stream
+// dialled with TFO): what the kernel said about the SYN data, how soon the
+// server answered, and the upload's loss figures the stall rule reads.
+func printFastOpenStreams(results []TestResult) {
+	headers := []string{"Stream", "SYN data", "Ready (ms)", "Early", "Retrans (%)", "RTOs", "cwnd/ssthresh", "Upload (Mbps)", "Verdict"}
+	var rows []TableRow
+	for _, size := range []TestSize{SmallTest, MediumTest, LargeTest} {
+		for _, r := range results {
+			if r.Size != size {
+				continue
+			}
+			for _, d := range r.TCPStreams {
+				if !d.FastOpenAttempted {
+					continue
+				}
+				rows = append(rows, TableRow{Metric: fmt.Sprintf("%s #%d", sizeLabel(size), d.Stream), Data: fastOpenStreamCells(d)})
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	fmt.Println()
+	DisplayTable("TCP FAST OPEN STREAMS (UPLOAD)", headers, rows)
+}
+
+// fastOpenStreamCells renders one stream's row of printFastOpenStreams.
+func fastOpenStreamCells(d TCPStreamDiag) []string {
+	syn := "n/a"
+	if d.SYNData != nil {
+		syn = "no"
+		switch {
+		case *d.SYNData:
+			syn = fmt.Sprintf("yes (%dB)", d.SYNBytes)
+			if d.SYNBytes == 0 {
+				syn = "yes"
+			}
+
+		case d.FastOpenClientFail != FastOpenFailNone:
+			syn = "no (" + d.FastOpenClientFail.String() + ")"
+		}
+	}
+	early := "-"
+	if d.EarlyResponse {
+		early = "yes"
+	}
+	retrans, rtos, cwnd := "-", "-", "-"
+	if k := d.Kernel; k != nil {
+		retrans = fmt.Sprintf("%.1f", 100*k.RetransRatio())
+		rtos = strconv.Itoa(int(k.TotalRTO))
+		if k.NoRTOCounts {
+			rtos = "?"
+		}
+
+		ssthresh := "-"
+		if k.SndSSThresh > 0 && k.SndSSThresh < 0x7fffffff {
+			ssthresh = strconv.Itoa(int(k.SndSSThresh))
+		}
+		cwnd = fmt.Sprintf("%d/%s", k.SndCwnd, ssthresh)
+	}
+	verdict := "ok"
+	if d.Stalled {
+		verdict = "STALLED"
+		if d.StallReason != "" {
+			verdict += ": " + d.StallReason
+		}
+	}
+	return []string{syn, getTTFBOrDash(d.ReadyMs), early, retrans, rtos, cwnd, getValueOrDash(d.UploadMbps), verdict}
 }
 
 // directionSuffixes returns the section-title suffixes for the upload and
