@@ -13,7 +13,7 @@ const (
 	maxFlows = 200_000
 	// tcpReuseIdle is how long a TCP flow without a finished handshake,
 	// FIN or RST must be idle before a new SYN on its 4-tuple starts a new
-	// connection.
+	// connection; investigations reuse ports within seconds.
 	tcpReuseIdle = 30 * time.Second
 	// udpReuseIdle splits a UDP 4-tuple into a new flow after this much
 	// silence.
@@ -43,8 +43,11 @@ type Flow struct {
 	// Packets and Bytes are per direction: [0] client->server, [1]
 	// server->client; Bytes counts wire payload bytes.
 	Packets, Bytes [2]int64
-	// Label names the test in Options.Labels.
-	Label string
+	// Label names the test the flow belongs to (from Options.Labels);
+	// Investigation marks a flow of an investigation (its trials, hop
+	// walks).
+	Label         string
+	Investigation bool
 	// SYNTTL is the first client SYN's TTL, SYNs how many client SYNs were
 	// seen, Answered whether the server answered with a SYN-ACK or a RST.
 	SYNTTL   uint8
@@ -182,7 +185,7 @@ func (t *flowTable) label(f *Flow) {
 	for i := range t.labels {
 		l := &t.labels[i]
 		if l.Local.IsValid() && match(l) && netip.AddrPortFrom(l.Local.Addr().Unmap(), l.Local.Port()) == f.Client {
-			f.Label = l.Label
+			f.Label, f.Investigation = l.Label, l.Investigation
 			return
 		}
 	}
@@ -197,7 +200,7 @@ func (t *flowTable) label(f *Flow) {
 		if !l.To.IsZero() && f.First.After(l.To.Add(labelSlack)) {
 			continue
 		}
-		f.Label = l.Label
+		f.Label, f.Investigation = l.Label, l.Investigation
 		return
 	}
 }

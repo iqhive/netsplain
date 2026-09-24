@@ -46,12 +46,18 @@ type Result struct {
 	Detail   any
 }
 
-// FlowLabel associates a captured flow with a test.
+// FlowLabel names the flows a test or an investigation made, so findings
+// say "tcp large" instead of a 4-tuple and investigation traffic (resets
+// on purpose, TTL-limited SYNs) is not reported as loss.
 type FlowLabel struct {
 	Label string
+	// Investigation marks flows of an investigation (trials, walks); they
+	// are excluded from loss findings.
+	Investigation bool
 	// Proto is 6 or 17; 0 matches either.
 	Proto uint8
-	// Local is the exact client-side ip:port when known.
+	// Local is the exact client-side ip:port (TCPStreamDiag.LocalAddr),
+	// optional.
 	Local netip.AddrPort
 	// ServerPort, optional, must be the flow's server port.
 	ServerPort uint16

@@ -93,9 +93,15 @@ func (e *Env) FlowName(f *Flow) string {
 	return f.Label + " (" + f.Client.String() + " > " + f.Server.String() + ")"
 }
 
-// Excluded identifies flows used for TTL-limited probing.
+// Excluded says why f must not count towards loss and performance
+// findings, "" when it counts: an investigation trial (deliberately reset),
+// any other investigation flow, or a TTL-limited probe from netsplain's
+// SYN TTL walk and MSS-clamp hop walk (its SYNs expire on the path on
+// purpose).
 func (e *Env) Excluded(f *Flow) string {
 	switch {
+	case f.Investigation:
+		return "investigation"
 	case f.probe:
 		return "TTL-limited probe"
 	}

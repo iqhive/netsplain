@@ -120,7 +120,7 @@ func TestFlowLabels(t *testing.T) {
 
 	opts := analyze.Options{Labels: []analyze.FlowLabel{
 		{Label: "tcp large", Proto: 6, Local: netip.MustParseAddrPort("192.0.2.5:40002")},
-		{Label: "tcp upload", From: testEnd.Add(10 * time.Second), To: c.Now()},
+		{Label: "tfo-path investigation", Investigation: true, From: testEnd.Add(10 * time.Second), To: c.Now()},
 		{Label: "tcp medium", Proto: 6, ServerPort: 5201, From: testStart, To: testEnd},
 		{Label: "udp small", Proto: 17, ServerPort: 5201, From: testStart, To: testEnd},
 	}}
@@ -135,7 +135,7 @@ func TestFlowLabels(t *testing.T) {
 		{"tcp large", ""},
 		{"tcp medium", ""},
 		{"udp small", ""},
-		{"tcp upload", ""},
+		{"tfo-path investigation", "investigation"},
 	}
 	for i, w := range want {
 		f := flows[i]
