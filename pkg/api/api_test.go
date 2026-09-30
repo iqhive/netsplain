@@ -205,6 +205,8 @@ func TestHTTPHandlerMethodNotAllowed(t *testing.T) {
 	}
 }
 
+// runFullTestAgainstNothing runs RunFullTest against ports nothing listens
+// on, so every individual test fails.
 func runFullTestAgainstNothing(t *testing.T, runTCP, runUDP, runMTU bool) (*common.TestSummary, error) {
 	t.Helper()
 	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
@@ -231,6 +233,8 @@ func runFullTestAgainstNothing(t *testing.T, runTCP, runUDP, runMTU bool) (*comm
 		false,
 		false,
 		false,
+		false,
+		common.InvestigateOff,
 	)
 }
 
@@ -346,6 +350,7 @@ func TestRunTCPTest(t *testing.T) {
 		0,
 		0,
 		0,
+		false,
 		false,
 	)
 
@@ -633,6 +638,8 @@ func TestStartServerFailureAllowsRetry(t *testing.T) {
 	}
 }
 
+// RunSingleTestWithRequest and RunTestsWithRequest must build each client
+// from the current request, including its server address and ports.
 func TestRunWithRequestBuildsClientFromRequest(t *testing.T) {
 	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
 	if err != nil {
@@ -640,7 +647,7 @@ func TestRunWithRequestBuildsClientFromRequest(t *testing.T) {
 	}
 	a := NewAPI(authManager)
 
-	if _, err := a.RunTCPTest(context.Background(), "127.0.0.1", 59999, 59999, common.SmallTest, 1, 1, 1, 1024, false, false, false, 0, 0, 0, false); err == nil {
+	if _, err := a.RunTCPTest(context.Background(), "127.0.0.1", 59999, 59999, common.SmallTest, 1, 1, 1, 1024, false, false, false, 0, 0, 0, false, false); err == nil {
 		t.Fatal("expected the seed TCP test to fail without a server")
 	}
 	stale := a.client

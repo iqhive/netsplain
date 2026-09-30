@@ -12,7 +12,8 @@ Status legend:
 | Feature | Status | Purpose | Key Files | Flags / API |
 |---|---|---|---|---|
 | TCP Throughput Testing | COMPLETED | Measure TCP throughput across sizes and parallelism | pkg/client, pkg/server, pkg/common | --tcp, --duration, --parallel, --tcp-buffer |
-| TCP Fast Open (TFO) | COMPLETED | Reduce connection latency; compare vs normal TCP | pkg/client, pkg/server, pkg/api | --tcp-fastopen, --tls-fastopen, --mtu-hint |
+| TCP Fast Open (TFO) | COMPLETED | Reduce connection latency; compare vs normal TCP. The plain TCP and TLS tests dial with TFO too | pkg/client, pkg/server, pkg/api | --tcp-fastopen, --tls-fastopen, --use-tcp-fast-open, --mtu-hint; API `no_fast_open` |
+| TCP Fast Open Diagnostics & Investigations | COMPLETED | Per-stream TFO status, cheap problem detectors, and investigations that find where on the path TFO breaks and how often | pkg/client/{fastopen_probe,tcp_dial,tcp_stream_diag,fastopen_detect,investigate*}.go, pkg/common/{diagnostics,investigation,tcpinfo*,hoststats*,syn,stats_ci,display_investigation}.go, pkg/server (probe info, server_conn) | --investigate, --use-tcp-fast-open; API `investigate`, `POST /api/investigate` |
 | UDP Performance Testing | COMPLETED | Measure bandwidth, loss (never-arrived / out-of-order / payload corruption), jitter | pkg/client, pkg/server | --udp, --udp-packet, --udp-bandwidth |
 | QUIC Protocol Testing | COMPLETED | Test HTTP/3 transport with TLS 1.3 | pkg/client, pkg/server | --quic, --duration |
 | Bidirectional Throughput (Up/Down) | COMPLETED | Measure the download direction (server to client) on the same connection right after the upload leg, for TCP, TCP/TLS Fast Open, UDP and QUIC; never combined into one figure | pkg/client/{tcp,udp,quic}_download.go, pkg/server/{tcp,udp}_download.go, pkg/server/quic.go, pkg/server/download_limits.go, pkg/common/{frame,udp,display_direction}.go | --one-way (default false = bidirectional); API `one_way` |
@@ -20,7 +21,7 @@ Status legend:
 | Bufferbloat Testing | COMPLETED | Compare baseline vs under-load latency and jitter | pkg/client, pkg/common, pkg/api | --bufferbloat, --bb-duration, --bb-probe-hz, --bb-bandwidth, --bb-packet |
 | QoS/DSCP Validation | COMPLETED | Verify DSCP marking/remarking and treatment | pkg/common, pkg/client, pkg/server, pkg/api | --qos, --qos-mode, --qos-dscp, --qos-bandwidth, --num-dscp-packets |
 | IPv4/IPv6 Dual Stack | COMPLETED | Resolve and test both IP versions | pkg/config/config.go | --use-ipv6 |
-| TLS/SSL | COMPLETED | Encrypt tests (TCP, QUIC) and TLS Fast Open | pkg/client, pkg/server, pkg/api | --use-tls, --tls-cert, --tls-key, --tls-session-resume |
+| TLS/SSL | COMPLETED | Encrypt tests (TCP, QUIC) and TLS Fast Open; the server's TLS listener is on by default | pkg/client, pkg/server, pkg/api | --tls-listener, --use-tls, --tls-cert, --tls-key, --tls-session-resume |
 | Result Export (JSON) | COMPLETED | Export machine-readable results | pkg/common, pkg/config | --json, --export-results |
 | Configuration Management | COMPLETED | Rich config via cfggo, autosave | pkg/config/config.go | all flags, netsplain.json |
 | REST API + Auth | COMPLETED | Programmatic control with API keys, rate limit, audit log | pkg/api/api.go, pkg/auth/auth.go | --api-address, --api-key, --api-rate-limit, --api-audit-log, --api-admin-key |
@@ -45,11 +46,31 @@ Status legend:
   - Verification: Average throughput equals total bytes / total duration; median kept separate if present. The top-level figures are always the upload leg; the download leg is the nested `download` object.
 
 ### TCP Fast Open (including TLS Fast Open)
-- Purpose: Reduce time-to-first-byte by sending data with SYN; measure improvement vs traditional handshake.
+- Purpose: Reduce time-to-first-byte by sending data with SYN; measure improvement vs traditional handshake. TFO is not TLS-only: the plain TCP test (`--tcp`) and the TLS TCP test (`--use-tls --tcp`) dial every stream with TCP_FASTOPEN_CONNECT by default, so the request (or the ClientHello) rides in the SYN, next to the dedicated `--tcp-fastopen`/`--tls-fastopen` tests.
+- Behaviour:
+  - TFO is used unless `--use-tcp-fast-open=false`, the request's `NoFastOpen` (API `no_fast_open`), the platform (Linux-only client support) or the startup probe (SYN data not acknowledged, or the SYN retransmitted) rules it out. A probe that only saw no cookie does not turn it off: a cookie request costs nothing and keeps collecting evidence.
+  - The startup probe (`probeFastOpen`, cached per address per client) sends `{"type":"probe","want-info":true}` on two TFO connections; a server supporting diagnostic replies answers with its readiness (`ServerInfo`: protocol version, `net.ipv4.tcp_fastopen`, which listeners have TFO, TLS port, capabilities, and the probe's own SYN as received); a ready-only `{"status":"ready"}` reply leaves diagnostics unavailable. The CLI prints one readiness line per address.
+  - The dedicated tests stay. When their detection fails they fall back to the plain path with `NoFastOpen`, so the result carries no `fast_open_attempted` and the CLI reports it as a plain result with a warning.
+  - The default CLI test set includes the TLS Fast Open test even without `--use-tls`; against a server without a TLS listener (for example, `--tls-listener=false`) it is skipped with a message rather than failed. The client checks the TLS listener status in the server’s probe reply, so another service holding the TLS port is not tested by mistake.
+- Result model: `fast_open_attempted`/`fast_open_successful` on the aggregate (the latter is the kernel's TCPI_OPT_SYN_DATA verdict on Linux), `fast_open_streams`/`fast_open_used_streams`/`fast_open_stalled_streams` counts, and `tcp_streams[]` with one `TCPStreamDiag` per stream (dial facts, SYN payload size, ready time, early-response flag, the client's TCP_INFO and the server's view). The tables show a `Fast Open` row (`used k/n`, `not used (<reason>) 0/n`, `STALLED s/n`, `n/a (platform)`) only when a stream tried TFO, so goldens and non-TFO output are unchanged.
 - Developer notes:
-  - Integrated via TCP test parameters; unified code paths for normal/TFO.
-  - Flags: --tcp-fastopen, --tls-fastopen, --mtu-hint, --tls-session-resume.
-  - Verification: Detect actual TFO usage vs fallback; compare latency.
+  - Client: `pkg/client/tcp_dial.go` (`fastOpenDialEnabled`, `dialTCPTestConn`, `writeTestRequest`: with TFO the first write is the connect, bounded like the dial), `tcp_stream_diag.go` (`captureTCPStreamDiag`, `applyStreamDiag`), `fastopen_probe.go` (`probeFastOpen`, `FastOpenReadiness`, `DescribeFastOpenReadiness`), `tcp_aggregate.go` (`applyFastOpenAggregate`), `tls_reachability.go` (`CheckTLSReachability`). Kernel readers: `pkg/common/tcpinfo*.go` (TCP_INFO incl. window scales and `tcpi_fastopen_client_fail`).
+  - Flags: --tcp-fastopen, --tls-fastopen, --use-tcp-fast-open, --mtu-hint, --tls-session-resume.
+  - Verification: `pkg/client` (`TestPlainTCPTestDialsFastOpen`, `TestPlainTCPTestWithoutFastOpen`, `TestTLSTestDialsFastOpen`, `TestFastOpenTestFallbackDisablesTFO`, `TestProbeFastOpen*`, `TestDescribeFastOpenReadiness`, `TestFastOpenDialEnabled`, `TestDialTCPTestConn`, `TestCheckTLSReachability`, `TestApplyFastOpenAggregateStreams`, `TestStartupTFO_*`); `pkg/common` (`TestFastOpenStatus`, `TestTCPTableFastOpenRow`, `TestEnhancedFastOpenStreams`, the one-way goldens); `cmd/netsplain` (`TestSelectClientTests`, `TestLabelFastOpenResultFallback`, `TestNoteFastOpenStall`).
+
+### TCP Fast Open Diagnostics and Investigations
+- Purpose: Diagnose, report and help fix networks that mishandle TCP Fast Open: find where on the path it breaks and what share of connections it hits.
+- Value: A middlebox that mishandles TFO (for example one that loses the window scale when the server answers before the client's handshake ACK has passed it) collapses a share of uploads to well under 1 Mbps while plain TCP is fine. Ordinary throughput tests either never see it (no TFO) or report it as random slowness.
+- Behaviour:
+  - Detectors (no traffic) read the probe, the per-stream diagnostics and this host's TCP counters after each address's tests. Host-configuration kinds (`client-disabled`, `server-disabled`) carry a fix hint only; path kinds (`cookie-never-granted`, `syn-data-dropped`, `kernel-blackhole`, `stall-after-handshake`) trigger the investigation. The stall problem fires only when TFO streams stall and plain streams do not (or there are none, which its summary says), so ordinary path loss is not blamed on TFO. On kernels before Linux 6.7, which do not count RTOs in TCP_INFO, the stall rule uses the retransmitted share with a collapsed cwnd/ssthresh instead. The host-wide `TCPFastOpenActiveFail` counter only corroborates a per-connection SYN-data verdict: netsplain's own probes bump it. Nothing is reported for an address where no TCP/TLS test ran.
+  - Investigations run after an address's tests: in the CLI and TUI automatically when a path problem was detected (`auto`), every mode with `--investigate` (`all`); API and scheduler requests default to `off`. Each (address, mode) runs at most once per client within a 2-minute budget per address; Ctrl-C stops them. Modes: `tfo-path` (auto-triggered), `mss-clamp` and `dscp-map` (forced only, wrapping the existing tests). Every technique reports ran/skipped/unavailable with a reason.
+  - `tfo-path` layers randomised TFO vs plain trials (failure rates with Wilson 95% intervals and a one-sided Fisher test), mechanism arms (request split, delayed handshake ACK, cookie only, no cookie), localisation (TTL-limited SYN walk with IP_RECVERR, a handshake-ACK TTL test, the server's view, privileged pcap race timing, tcp_metrics), flow stickiness, and a verdict with fixes.
+- Output: the CLI prints `DETECTED PROBLEMS` and `INVESTIGATIONS` after `TEST RESULTS SUMMARY`; `--json`/`--export-results` carry `problems[]` and `investigations[]` (`TestSummary.Problems`/`Investigations`, `MultiTestResults.Problems`/`Investigations`), separate from `results` so they never collide with a test of the same type and change neither `Total tests` nor the exit status. The TUI shows `Problems` and `Investigations` sections after the grouped results.
+- API: `no_fast_open` on `/api/test/tcp`, `/api/test/full` and scheduled jobs; `investigate` (`off`|`auto`|`all`) on `/api/test/full` and scheduled TCP jobs; `POST /api/investigate` returns `{problems, investigations}`.
+- Limitations: TFO client support and the TTL/pcap techniques are Linux-only; the device location is inferred, not verified on the device; the stall is a race, so its rate depends on server speed and client load and is always reported with a confidence interval; server-assisted evidence needs a server that reports socket diagnostics; investigations send real traffic (up to about 60 MB per address).
+- Developer notes:
+  - Contract: `pkg/common/diagnostics.go`, `investigation.go`, `types.go` (`TCPStreams`, `ServerConn`, `Investigation`, `NoFastOpen`, `Investigate`, `Problems`, `Investigations`). Engine: `pkg/client/investigate.go` (registry, `RunInvestigations`, `DetectProblems`), `fastopen_detect.go`, `investigate_tfo.go`, `investigate_modes.go`. Rendering: `pkg/common/display_investigation.go`. CLI: `cmd/netsplain/main.go` (`investigateAddress`, `printFastOpenReadiness`, `selectClientTests`); TUI: `pkg/ui/ui.go` (`formatInvestigationSections`).
+  - Verification: `pkg/client` (`TestRunTestsWithRequestInvestigations`, the investigation and detector tests), `pkg/ui` (`TestResultsViewShowsProblemsAndInvestigations`), `cmd/netsplain` (`TestInvestigationReason`).
 
 ### UDP Performance Testing
 - Purpose: Measure bandwidth, loss, jitter for real-time profiles.
@@ -115,9 +136,10 @@ Status legend:
 
 ### TLS/SSL
 - Purpose: Encrypt tests and support TLS Fast Open and session resumption.
+- Behaviour: the server listens for TLS-over-TCP tests on `--tls-port` by default (`--tls-listener`, default true), with TCP Fast Open like the TCP port and an in-memory self-signed certificate (shared with QUIC) unless `--tls-cert`/`--tls-key` are given. If the optional listener cannot open, the server warns and keeps serving TCP/UDP/QUIC; `--use-tls` makes it required. On the client, `--use-tls` runs the TCP test over TLS (with TFO, the ClientHello in the SYN). `POST /api/server/start` opens the TLS listener unless `use_tls` or `tls_listener` is explicitly false.
 - Developer notes:
   - TLS config via flags; QUIC uses TLS 1.3.
-  - Flags: --use-tls, --tls-cert, --tls-key, --tls-verify-cert, --tls-session-resume.
+  - Flags: --tls-listener, --use-tls, --tls-cert, --tls-key, --tls-verify-cert, --tls-session-resume.
 
 ### Result Export (JSON)
 - Purpose: Integrations and automation via machine-readable output and file export.

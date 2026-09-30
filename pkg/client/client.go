@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type Client struct {
 	detectedTFOEnabled bool
 
 	foProbes fastOpenProbeCache
+	inv      investigationState
 }
 
 // NewClient constructs a client for the configured measurement endpoint.
@@ -3936,8 +3938,36 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 		}
 	}
 
+	if testReq.Investigate != common.InvestigateOff {
+		problems, invs := c.RunInvestigations(c.baseContext(), InvestigationOptions{
+			Mode:    testReq.Investigate,
+			Address: testReq.ServerAddr,
+			Results: resultsInTypeOrder(results.Results),
+		})
+		results.Problems = problems
+		if results.Problems == nil {
+			results.Problems = []common.DetectedProblem{}
+		}
+		results.Investigations = invs
+	}
+
 	results.EndTime = time.Now()
 	return results, nil
+}
+
+// resultsInTypeOrder returns a results map's values sorted by test type, so
+// the detector sees the same order on every run.
+func resultsInTypeOrder(m map[common.TestType]common.TestResult) []common.TestResult {
+	types := make([]string, 0, len(m))
+	for t := range m {
+		types = append(types, string(t))
+	}
+	sort.Strings(types)
+	out := make([]common.TestResult, 0, len(types))
+	for _, t := range types {
+		out = append(out, m[common.TestType(t)])
+	}
+	return out
 }
 
 func (c *Client) RunSingleTestWithRequest(testReq *common.TestRequest) (*common.TestResult, error) {

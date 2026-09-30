@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -155,9 +156,20 @@ func runServer(cfg *config.Config) {
 		fmt.Println("TLS encryption enabled")
 	}
 
-	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.UseTLS(), cfg.TLSCertFile(), cfg.TLSKeyFile())
+	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.ServerTLSListener(), cfg.TLSCertFile(), cfg.TLSKeyFile())
+	s.SetTLSRequired(cfg.UseTLS())
 	if err := s.Start(); err != nil {
 		iqlog.Fatalf("Failed to start server: %v", err)
+	}
+	switch {
+	case s.TLSListening():
+		fmt.Printf("TLS listener: on port %d\n", s.GetTLSPort())
+
+	case cfg.ServerTLSListener():
+		fmt.Println("TLS listener: off (see warning above)")
+
+	default:
+		fmt.Println("TLS listener: off (--tls-listener=false)")
 	}
 
 	{
@@ -253,6 +265,57 @@ func testEnabled(tests []common.TestType, test common.TestType) bool {
 	return false
 }
 
+func selectClientTests(cfg *config.Config) (tests []common.TestType, implicitTLS bool) {
+	if cfg.TCPTest() {
+		tests = append(tests, common.TCPTest)
+	}
+	if cfg.TCPFastOpenTest() {
+		tests = append(tests, common.TCPFastOpenTest)
+	}
+	if cfg.TLSFastOpenTest() {
+		tests = append(tests, common.TLSFastOpenTest)
+	}
+	if cfg.MTUDiscovery() && cfg.MTU() == 0 {
+		tests = append(tests, common.MTUTest)
+	}
+	if cfg.UDPTest() {
+		tests = append(tests, common.UDPTest)
+	}
+	if cfg.QUICTest() {
+		tests = append(tests, common.QUICTest)
+	}
+	if cfg.HTTPTest() {
+		tests = append(tests, common.HTTPTest)
+	}
+	if cfg.BufferbloatTest() {
+		tests = append(tests, common.BufferbloatTest)
+	}
+	if cfg.DNSTest() {
+		tests = append(tests, common.DNSTest)
+	}
+	if cfg.QoSTest() {
+		tests = append(tests, common.QoSTest)
+	}
+	if cfg.TCPMSSClampDetect() {
+		tests = append(tests, common.MSSClampTest)
+	}
+	if len(tests) == 0 && cfg.AllTests() {
+		if cfg.MTU() == 0 {
+			tests = append(tests, common.MTUTest)
+		}
+		tests = append(tests, common.QoSTest)
+		tests = append(tests, common.DNSTest)
+		tests = append(tests, common.TCPFastOpenTest)
+		tests = append(tests, common.TLSFastOpenTest)
+		implicitTLS = !cfg.UseTLS()
+		tests = append(tests, common.UDPTest)
+		tests = append(tests, common.QUICTest)
+		tests = append(tests, common.HTTPTest)
+		tests = append(tests, common.BufferbloatTest)
+	}
+	return tests, implicitTLS
+}
+
 func runClient(cfg *config.Config) {
 	if cfg.Client() == "" && !cfg.DNSTest() && !cfg.HTTPTest() {
 		fmt.Println("\nError: --client <server:port> is required to run in client mode.")
@@ -308,59 +371,13 @@ func runClient(cfg *config.Config) {
 	summary.ServerQUICPort = cfg.QUICPort()
 	summary.StartTime = time.Now()
 
-	var enabledTests []common.TestType
-	if cfg.TCPTest() {
-		enabledTests = append(enabledTests, common.TCPTest)
-	}
-	if cfg.TCPFastOpenTest() {
-		enabledTests = append(enabledTests, common.TCPFastOpenTest)
-	}
-	if cfg.TLSFastOpenTest() {
-		enabledTests = append(enabledTests, common.TLSFastOpenTest)
-	}
-	baseMTUHint := cfg.MTUHint()
-	switch {
-	case cfg.MTUDiscovery() && cfg.MTU() == 0:
-		enabledTests = append(enabledTests, common.MTUTest)
+	var testsEnd time.Time
+	var invElapsed, invBeforeTestsEnd time.Duration
 
-	case cfg.MTU() > 0:
+	enabledTests, implicitTLSFastOpen := selectClientTests(cfg)
+	baseMTUHint := cfg.MTUHint()
+	if cfg.MTU() > 0 {
 		baseMTUHint = cfg.MTU()
-	}
-	if cfg.UDPTest() {
-		enabledTests = append(enabledTests, common.UDPTest)
-	}
-	if cfg.QUICTest() {
-		enabledTests = append(enabledTests, common.QUICTest)
-	}
-	if cfg.HTTPTest() {
-		enabledTests = append(enabledTests, common.HTTPTest)
-	}
-	if cfg.BufferbloatTest() {
-		enabledTests = append(enabledTests, common.BufferbloatTest)
-	}
-	if cfg.DNSTest() {
-		enabledTests = append(enabledTests, common.DNSTest)
-	}
-	if cfg.QoSTest() {
-		enabledTests = append(enabledTests, common.QoSTest)
-	}
-	if cfg.TCPMSSClampDetect() {
-		enabledTests = append(enabledTests, common.MSSClampTest)
-	}
-	if len(enabledTests) == 0 && cfg.AllTests() {
-		if cfg.MTU() == 0 {
-			enabledTests = append(enabledTests, common.MTUTest)
-		}
-		enabledTests = append(enabledTests, common.QoSTest)
-		enabledTests = append(enabledTests, common.DNSTest)
-		enabledTests = append(enabledTests, common.TCPFastOpenTest)
-		if cfg.UseTLS() {
-			enabledTests = append(enabledTests, common.TLSFastOpenTest)
-		}
-		enabledTests = append(enabledTests, common.UDPTest)
-		enabledTests = append(enabledTests, common.QUICTest)
-		enabledTests = append(enabledTests, common.HTTPTest)
-		enabledTests = append(enabledTests, common.BufferbloatTest)
 	}
 
 	interrupted := make(chan struct{})
@@ -460,6 +477,7 @@ func runClient(cfg *config.Config) {
 		userSmallPayload := cfg.SmallPayloadSize()
 		userMediumPayload := cfg.MediumPayloadSize()
 		userLargePayload := cfg.LargePayloadSize()
+		announcedInvestigate := false
 
 		for addrIdx, a := range addresses {
 			if a.addr == "<invalid>" || a.addr == "" || a.addr == "invalid IP" {
@@ -599,6 +617,10 @@ func runClient(cfg *config.Config) {
 			legs := throughputLegs(oneWay)
 			progress := legProgress(oneWay, common.PrintProgress)
 
+			if shouldRun(common.TCPTest) || shouldRun(common.TCPFastOpenTest) || shouldRun(common.TLSFastOpenTest) {
+				printFastOpenReadiness(c, a.addr)
+			}
+
 			if shouldRun(common.TCPTest) {
 				fmt.Printf("\nRunning TCP tests (%s)...\n", legs)
 
@@ -619,6 +641,7 @@ func runClient(cfg *config.Config) {
 					default:
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Small TCP test completed\n")
+						noteFastOpenStall(result)
 					}
 
 					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
@@ -637,6 +660,7 @@ func runClient(cfg *config.Config) {
 					default:
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Medium TCP test completed\n")
+						noteFastOpenStall(result)
 					}
 				}
 
@@ -656,6 +680,7 @@ func runClient(cfg *config.Config) {
 				default:
 					summary.Results = append(summary.Results, *result)
 					fmt.Printf("✓ Large TCP test completed\n")
+					noteFastOpenStall(result)
 				}
 			}
 
@@ -681,6 +706,7 @@ func runClient(cfg *config.Config) {
 						labelFastOpenResult(result, common.TCPFastOpenTest)
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Small TCP Fast Open test completed\n")
+						noteFastOpenStall(result)
 					}
 
 					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
@@ -701,6 +727,7 @@ func runClient(cfg *config.Config) {
 						labelFastOpenResult(result, common.TCPFastOpenTest)
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Medium TCP Fast Open test completed\n")
+						noteFastOpenStall(result)
 					}
 				}
 
@@ -722,10 +749,18 @@ func runClient(cfg *config.Config) {
 					labelFastOpenResult(result, common.TCPFastOpenTest)
 					summary.Results = append(summary.Results, *result)
 					fmt.Printf("✓ Large TCP Fast Open test completed\n")
+					noteFastOpenStall(result)
 				}
 			}
 
-			if shouldRun(common.TLSFastOpenTest) {
+			runTLSFastOpen := shouldRun(common.TLSFastOpenTest)
+			if runTLSFastOpen && implicitTLSFastOpen {
+				if err := c.CheckTLSReachability(); err != nil {
+					fmt.Printf("\nSkipping TLS Fast Open tests for %s: %v\n", a.label, err)
+					runTLSFastOpen = false
+				}
+			}
+			if runTLSFastOpen {
 				fmt.Printf("\nRunning TLS Fast Open tests (%s)...\n", legs)
 
 				if cfg.AllTestSizes() {
@@ -748,6 +783,7 @@ func runClient(cfg *config.Config) {
 						labelFastOpenResult(result, common.TLSFastOpenTest)
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Small TLS Fast Open test completed\n")
+						noteFastOpenStall(result)
 					}
 
 					result, err = c.RunTCPTestWithProgress(common.TCPTestParams{
@@ -769,6 +805,7 @@ func runClient(cfg *config.Config) {
 						labelFastOpenResult(result, common.TLSFastOpenTest)
 						summary.Results = append(summary.Results, *result)
 						fmt.Printf("✓ Medium TLS Fast Open test completed\n")
+						noteFastOpenStall(result)
 					}
 				}
 
@@ -791,6 +828,7 @@ func runClient(cfg *config.Config) {
 					labelFastOpenResult(result, common.TLSFastOpenTest)
 					summary.Results = append(summary.Results, *result)
 					fmt.Printf("✓ Large TLS Fast Open test completed\n")
+					noteFastOpenStall(result)
 				}
 			}
 
@@ -974,6 +1012,24 @@ func runClient(cfg *config.Config) {
 				}
 			}
 
+			resultsMutex.Lock()
+			stampResultAddresses(summary.Results[firstResultForAddr:], a.addr)
+			resultsMutex.Unlock()
+
+			testsEnd, invBeforeTestsEnd = time.Now(), invElapsed
+
+			if !wasInterrupted() {
+				if cfg.Investigate() && !announcedInvestigate {
+					fmt.Println("\nInvestigations: --investigate set, running all modes")
+					announcedInvestigate = true
+				}
+				invStart := time.Now()
+				problems, invs := investigateAddress(c, investigateMode(cfg), a.addr, summary.Results[firstResultForAddr:], interrupted)
+				invElapsed += time.Since(invStart)
+				summary.Problems = append(summary.Problems, problems...)
+				summary.Investigations = append(summary.Investigations, invs...)
+			}
+
 			if c.IsPCAPActive() {
 				switch err := c.StopPCAPCapture(); {
 				case err != nil:
@@ -983,14 +1039,13 @@ func runClient(cfg *config.Config) {
 					fmt.Printf("Stopped PCAP capture\n")
 				}
 			}
-
-			resultsMutex.Lock()
-			stampResultAddresses(summary.Results[firstResultForAddr:], a.addr)
-			resultsMutex.Unlock()
 		}
 	}
 
 	summary.EndTime = time.Now()
+	if !testsEnd.IsZero() {
+		summary.EndTime = testsEnd
+	}
 
 	if len(summary.Results) > 0 {
 		fmt.Println("\n" + strings.Repeat("=", 100))
@@ -1007,9 +1062,14 @@ func runClient(cfg *config.Config) {
 		}
 
 		fmt.Printf("Total tests completed: %d\n", len(summary.Results))
-		fmt.Printf("Total test duration: %.1f seconds\n", summary.EndTime.Sub(summary.StartTime).Seconds())
+		fmt.Printf("Total test duration: %.1f seconds\n", testDuration(summary.StartTime, summary.EndTime, invBeforeTestsEnd).Seconds())
+		if invElapsed > 0 && len(summary.Investigations) > 0 {
+			fmt.Printf("Investigations took another %.1f seconds\n", invElapsed.Seconds())
+		}
 		fmt.Println()
 	}
+
+	common.PrintInvestigationResults(summary.Problems, summary.Investigations)
 
 	if cfg.ExportResults() != "" {
 		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {
@@ -1177,4 +1237,97 @@ func applyClientPort(cfg *config.Config) {
 func pcapPathForAddress(path, label string) string {
 	ext := filepath.Ext(path)
 	return strings.TrimSuffix(path, ext) + "_" + strings.ToLower(label) + ext
+}
+
+// investigateMode is the CLI's investigation mode: detector-triggered
+// (auto) by default, every mode with --investigate.
+func investigateMode(cfg *config.Config) common.InvestigateMode {
+	if cfg.Investigate() {
+		return common.InvestigateAll
+	}
+	return common.InvestigateAuto
+}
+
+// testDuration is the run's test time: start to end of the tests, less
+// the investigations that ran in between (an earlier address's).
+func testDuration(start, end time.Time, investigations time.Duration) time.Duration {
+	return max(end.Sub(start)-investigations, 0)
+}
+
+func investigateAddress(c *client.Client, mode common.InvestigateMode, addr string, results []common.TestResult, interrupted <-chan struct{}) ([]common.DetectedProblem, []common.TestResult) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-interrupted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	c.SetContext(ctx)
+	defer c.SetContext(nil)
+
+	reason := investigationReason(mode, c.DetectProblems(addr, results))
+	var mu sync.Mutex
+	announced := false
+	return c.RunInvestigations(ctx, client.InvestigationOptions{
+		Mode:    mode,
+		Address: addr,
+		Results: results,
+		Progress: func(mode, status string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !announced {
+				fmt.Printf("\n--- Investigating %s (%s) ---\n", addr, reason)
+				announced = true
+			}
+			fmt.Printf("  [investigate %s] %s\n", mode, status)
+		},
+	})
+}
+
+// investigationReason says why an address is being investigated: the
+// path problems that triggered it, or --investigate.
+func investigationReason(mode common.InvestigateMode, problems []common.DetectedProblem) string {
+	if mode == common.InvestigateAll {
+		return "--investigate"
+	}
+	var kinds []string
+	seen := map[string]bool{}
+	for _, p := range problems {
+		if !p.Investigate || seen[p.Kind] {
+			continue
+		}
+		seen[p.Kind] = true
+		kinds = append(kinds, p.Kind)
+	}
+	if len(kinds) == 0 {
+		return "problem detected"
+	}
+	return strings.Join(kinds, ", ")
+}
+
+// printFastOpenReadiness prints the per-address TCP Fast Open readiness
+// line from the startup probe (run here when not cached yet), followed by
+// any host-configuration warning with its fix.
+func printFastOpenReadiness(c *client.Client, addr string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	summary, warnings := client.DescribeFastOpenReadiness(c.FastOpenReadiness(ctx, addr))
+	fmt.Printf("\nTCP Fast Open: %s\n", summary)
+	for _, w := range warnings {
+		fmt.Printf("  Warning: %s\n", w)
+	}
+}
+
+// noteFastOpenStall flags, right after a TCP/TLS test, streams whose TCP
+// Fast Open upload stalled after the handshake, so the operator watching
+// the run knows why the figure is low before the summary explains it.
+func noteFastOpenStall(result *common.TestResult) {
+	if result.FastOpenStalledStreams == 0 {
+		return
+	}
+	fmt.Printf("  ! TCP Fast Open: %d of %d streams stalled after the handshake\n",
+		result.FastOpenStalledStreams, result.FastOpenStreams)
 }

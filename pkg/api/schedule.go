@@ -17,6 +17,7 @@ import (
 	"bitbucket.org/iqhive/iqlog/v3"
 
 	"github.com/iqhive/netsplain/pkg/anomaly"
+	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/trend"
 )
@@ -26,6 +27,10 @@ import (
 // unbounded query cost as a job accumulates months of history.
 const anomalyHistoryWindow = 50
 
+// scheduledJobConfig is a scheduled job's immutable definition: everything
+// needed to run it again, and the only part persisted to jobsFilePath so a
+// restarted process can resume every job it had before, rather than losing
+// the schedule along with the process.
 type scheduledJobConfig struct {
 	ID              string          `json:"id"`
 	TestType        common.TestType `json:"test_type"`
@@ -43,19 +48,36 @@ type scheduledJobConfig struct {
 	UseTLS          bool            `json:"use_tls"`
 	UseIPv6         bool            `json:"use_ipv6"`
 	IntervalSeconds int             `json:"interval_seconds"`
-
+	// OneWay runs the test upload-only. The default (false) also measures
+	// the download leg on the same connection, so each run takes about
+	// twice Duration and its trend record carries the Down* fields.
 	OneWay bool `json:"one_way"`
-
+	// MaxRuns stops scheduling further runs once reached; 0 means
+	// unlimited.
 	MaxRuns int `json:"max_runs"`
+	// NoFastOpen disables TCP Fast Open for this job's TCP streams.
+	NoFastOpen bool `json:"no_fast_open,omitempty"`
+	// Investigate selects off, auto (detector-triggered) or all for TCP jobs.
+	// Results stay on the job rather than in the trend store. Omitted means off.
+	Investigate common.InvestigateMode `json:"investigate,omitempty"`
 
+	// AlertWebhook overrides the server's --alert-webhook default for this
+	// job alone (e.g. to route it to a different Slack channel); empty
+	// means use the server default. AnomalyThreshold likewise overrides
+	// --anomaly-threshold; 0 means use the server default. Both are inert
+	// unless anomaly alerting is enabled server-wide via --anomaly-alert.
 	AlertWebhook     string  `json:"alert_webhook,omitempty"`
 	AnomalyThreshold float64 `json:"anomaly_threshold,omitempty"`
 }
 
+// scheduledJob is a job's runtime state: cfg plus the mutable counters a
+// caller can query and the cancel func that stops its goroutine.
 type scheduledJob struct {
 	cfg    scheduledJobConfig
 	cancel context.CancelFunc
-
+	// stopped is closed when the job's goroutine has returned, so a delete
+	// can wait for an in-flight run to stop instead of leaving it writing to
+	// a trend store the caller may be about to remove.
 	stopped chan struct{}
 
 	mu            sync.Mutex
@@ -63,11 +85,17 @@ type scheduledJob struct {
 	runCount      int
 	lastRun       time.Time
 	lastError     string
-	done          bool
+	done          bool // true once MaxRuns has been reached
 	lastAnomalyAt time.Time
 	lastFindings  []anomaly.Finding
+	// lastProblems and lastInvestigations are the latest run's detected
+	// problems and investigation results (Investigate jobs only).
+	lastProblems       []common.DetectedProblem
+	lastInvestigations []common.TestResult
 }
 
+// scheduledJobSummary is what /api/schedule/list and /api/schedule/create
+// report: cfg plus a snapshot of the mutable state.
 type scheduledJobSummary struct {
 	scheduledJobConfig
 	CreatedAt     time.Time         `json:"created_at"`
@@ -77,6 +105,9 @@ type scheduledJobSummary struct {
 	Done          bool              `json:"done"`
 	LastAnomalyAt *time.Time        `json:"last_anomaly_at,omitempty"`
 	LastFindings  []anomaly.Finding `json:"last_findings,omitempty"`
+	// LastProblems / LastInvestigations: see scheduledJob.
+	LastProblems       []common.DetectedProblem `json:"last_problems,omitempty"`
+	LastInvestigations []common.TestResult      `json:"last_investigations,omitempty"`
 }
 
 func (j *scheduledJob) summary() scheduledJobSummary {
@@ -89,6 +120,8 @@ func (j *scheduledJob) summary() scheduledJobSummary {
 		LastError:          j.lastError,
 		Done:               j.done,
 		LastFindings:       j.lastFindings,
+		LastProblems:       j.lastProblems,
+		LastInvestigations: j.lastInvestigations,
 	}
 	if !j.lastRun.IsZero() {
 		lastRun := j.lastRun
@@ -139,6 +172,8 @@ func randomJobID() (string, error) {
 	return fmt.Sprintf("job-%x", b), nil
 }
 
+// validateScheduledJobConfig rejects a config the scheduler could not run,
+// before it is ever persisted or started.
 func validateScheduledJobConfig(cfg scheduledJobConfig) error {
 	switch cfg.TestType {
 	case common.TCPTest, common.UDPTest:
@@ -160,6 +195,14 @@ func validateScheduledJobConfig(cfg scheduledJobConfig) error {
 	if cfg.AnomalyThreshold < 0 {
 		return fmt.Errorf("anomaly_threshold must not be negative")
 	}
+	investigate, err := common.ParseInvestigateMode(string(cfg.Investigate))
+	if err != nil {
+		return fmt.Errorf("investigate: %w", err)
+	}
+
+	if cfg.TestType != common.TCPTest && investigate != common.InvestigateOff {
+		return fmt.Errorf("investigate is only supported for %q jobs", common.TCPTest)
+	}
 	return validateTestLimits(cfg.Duration, cfg.PayloadSize)
 }
 
@@ -171,10 +214,14 @@ func (a *API) createScheduledJob(cfg scheduledJobConfig) (*scheduledJob, error) 
 	return a.startScheduledJob(cfg, true)
 }
 
+// Restoring definitions starts jobs without rewriting the source file while
+// it is still being loaded, or discarding definitions rejected by this binary.
 func (a *API) startScheduledJob(cfg scheduledJobConfig, persist bool) (*scheduledJob, error) {
 	if err := validateScheduledJobConfig(cfg); err != nil {
 		return nil, err
 	}
+
+	cfg.Investigate, _ = common.ParseInvestigateMode(string(cfg.Investigate))
 	a.scheduleMu.Lock()
 	if a.trendStore == nil {
 		a.scheduleMu.Unlock()
@@ -285,13 +332,31 @@ func (j *scheduledJob) reachedMaxRuns() bool {
 	return false
 }
 
+// scheduledRunBudget is how long one run of cfg may take before it is
+// abandoned: the measurement itself plus generous headroom for connection
+// setup, the result exchange and the client's own grace periods. A
+// bidirectional run measures two legs of Duration each, and its download
+// leg adds a handshake (UDP) or trailer exchange, so it gets twice the
+// measurement time and extra headroom.
 func scheduledRunBudget(cfg scheduledJobConfig) time.Duration {
+	budget := time.Duration(2*cfg.Duration+40) * time.Second
 	if cfg.OneWay {
-		return time.Duration(cfg.Duration+30) * time.Second
+		budget = time.Duration(cfg.Duration+30) * time.Second
 	}
-	return time.Duration(2*cfg.Duration+40) * time.Second
+
+	if cfg.Investigate != common.InvestigateOff {
+		budget += client.DefaultInvestigationBudget
+	}
+	return budget
 }
 
+// runScheduledJobOnce runs cfg's test exactly once and records the outcome,
+// success or failure, to the trend store. A foreground test already holding
+// the test slot is not interrupted: this run is skipped and retried on the
+// next tick instead of corrupting either measurement by sharing the NIC and
+// CPU. jobCtx is the job's lifetime: deleting the job cancels a run in
+// flight, and such an aborted run is not recorded (it is not a measurement
+// of the target, and the job it would be filed under no longer exists).
 func (a *API) runScheduledJobOnce(jobCtx context.Context, job *scheduledJob) {
 	release, ok := a.tryAcquireTestSlot()
 	if !ok {
@@ -305,9 +370,19 @@ func (a *API) runScheduledJobOnce(jobCtx context.Context, job *scheduledJob) {
 
 	var result *common.TestResult
 	var err error
+	var problems []common.DetectedProblem
+	var investigations []common.TestResult
 	switch cfg.TestType {
 	case common.TCPTest:
-		result, err = a.RunTCPTest(ctx, cfg.ServerAddr, cfg.ServerTCPPort, cfg.ServerTLSPort, cfg.Size, cfg.PayloadSize, cfg.Parallel, cfg.Duration, cfg.BufferSize, cfg.Verbose, cfg.UseTLS, cfg.UseIPv6, 0, 0, 0, cfg.OneWay)
+		var c *client.Client
+		c, result, err = a.runTCPTest(ctx, cfg.ServerAddr, cfg.ServerTCPPort, cfg.ServerTLSPort, cfg.Size, cfg.PayloadSize, cfg.Parallel, cfg.Duration, cfg.BufferSize, cfg.Verbose, cfg.UseTLS, cfg.UseIPv6, 0, 0, 0, cfg.OneWay, cfg.NoFastOpen)
+		if err == nil && result != nil && cfg.Investigate != common.InvestigateOff {
+			problems, investigations = c.RunInvestigations(ctx, client.InvestigationOptions{
+				Mode:    cfg.Investigate,
+				Address: result.Address,
+				Results: []common.TestResult{*result},
+			})
+		}
 	case common.UDPTest:
 		result, err = a.RunUDPTest(ctx, cfg.ServerAddr, cfg.ServerUDPPort, cfg.Size, cfg.PayloadSize, cfg.Duration, cfg.Bandwidth, cfg.Verbose, cfg.UseTLS, cfg.UseIPv6, 0, 0, 0, cfg.OneWay)
 	default:
@@ -327,6 +402,9 @@ func (a *API) runScheduledJobOnce(jobCtx context.Context, job *scheduledJob) {
 	default:
 		job.lastError = ""
 	}
+	if cfg.Investigate != common.InvestigateOff {
+		job.lastProblems, job.lastInvestigations = problems, investigations
+	}
 	job.mu.Unlock()
 
 	a.scheduleMu.Lock()
@@ -345,6 +423,8 @@ func (a *API) runScheduledJobOnce(jobCtx context.Context, job *scheduledJob) {
 		return
 	}
 
+	// History must be read before the new record is appended, or the
+	// baseline would be learning from the very value it is about to judge.
 	var history []trend.Record
 	if alertEnabled && webhook != "" {
 		history, _ = store.Query(cfg.ID, anomalyHistoryWindow)

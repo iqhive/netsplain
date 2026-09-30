@@ -3,6 +3,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -48,31 +49,45 @@ type model struct {
 	selected      map[int]struct{}
 	serverAddr    string
 	testResults   []common.TestResult
-	testErrors    []string
-	running       bool
-	message       string
+	testErrors    []string // per-test failures from the last run, shown on the results screen
+	// testProblems and testInvestigations are what the problem detectors
+	// and the investigations of the last run produced; they are shown in
+	// their own sections after the grouped results, never as tests.
+	testProblems       []common.DetectedProblem
+	testInvestigations []common.TestResult
+	running            bool
+	message            string
 
 	mode        connectionMode
 	apiEndpoint string
 	apiKey      string
 	inputBuffer string
-	inputMode   string
+	inputMode   string // "endpoint" or "key"
 
 	currentTest    string
 	totalTests     int
 	completedTests int
 	testProgress   float64
-	testStatus     string
+	testStatus     string // the current test's last reported Status; see currentTestBar
 	currentStats   string
 
+	// progressCh carries testProgressMsg and the final testCompleteMsg from
+	// the background goroutine running the selected tests to Update, via
+	// waitForActivity; it is created fresh for each run.
 	progressCh chan tea.Msg
 
-	skippedMainMenu bool
+	skippedMainMenu bool // tracks if we skipped main menu due to pre-configured client
 }
 
 type testCompleteMsg struct {
 	results []common.TestResult
-
+	// problems and investigations come from the investigation pass that
+	// follows each address's tests (local runs only).
+	problems       []common.DetectedProblem
+	investigations []common.TestResult
+	// errors lists individual tests that failed ("<test>: <error>") while the
+	// run as a whole still completed; err is reserved for fatal failures that
+	// abort the run and return to the main menu.
 	errors []string
 	err    error
 }
@@ -179,6 +194,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		m.testResults = msg.results
 		m.testErrors = msg.errors
+		m.testProblems = msg.problems
+		m.testInvestigations = msg.investigations
 		m.currentTest = ""
 		m.testProgress = 0.0
 		m.testStatus = ""
@@ -423,6 +440,8 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cursor = 0
 		m.testResults = nil
 		m.testErrors = nil
+		m.testProblems = nil
+		m.testInvestigations = nil
 		m.message = ""
 	}
 	return m, nil
@@ -495,6 +514,8 @@ func countSelectedGroups(selected map[int]struct{}) int {
 func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 	var results []common.TestResult
 	var errs []string
+	var problems []common.DetectedProblem
+	var investigations []common.TestResult
 
 	target := m.serverAddr
 	_, ipv4, ipv6, err := m.cfg.GetAddressesFor(target)
@@ -563,6 +584,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 		}
 
 		c := client.NewClient(a.addr, tcpPort, m.cfg.TLSPort(), udpPort, m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
+		firstResultForAddr := len(results)
 		if _, ok := m.selected[5]; ok {
 			label := fmt.Sprintf("Bufferbloat (%s)", a.label)
 			result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
@@ -687,9 +709,29 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			}
 			completedTests++
 		}
+
+		p, inv := c.RunInvestigations(context.Background(), client.InvestigationOptions{
+			Mode:    tuiInvestigateMode(m.cfg),
+			Address: a.addr,
+			Results: results[firstResultForAddr:],
+			Progress: func(mode, status string) {
+				report(fmt.Sprintf("Investigation %s (%s)", mode, a.label), common.TestProgress{Status: status})
+			},
+		})
+		problems = append(problems, p...)
+		investigations = append(investigations, inv...)
 	}
 
-	ch <- testCompleteMsg{results: results, errors: errs}
+	ch <- testCompleteMsg{results: results, errors: errs, problems: problems, investigations: investigations}
+}
+
+// tuiInvestigateMode is the TUI's investigation mode, as on the CLI:
+// detector-triggered by default, every mode with --investigate.
+func tuiInvestigateMode(cfg *config.Config) common.InvestigateMode {
+	if cfg != nil && cfg.Investigate != nil && cfg.Investigate() {
+		return common.InvestigateAll
+	}
+	return common.InvestigateAuto
 }
 
 func (m model) runRemoteTestsWithProgress(ch chan tea.Msg) {
@@ -732,18 +774,7 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 
 	if _, ok := m.selected[0]; ok {
 		runGroup("TCP", func() {
-			result, err := m.callRemoteAPI("/api/test/tcp", map[string]interface{}{
-				"server-addr":     serverHost(m.serverAddr),
-				"server-tcp-port": m.cfg.TCPPort(),
-				"server-tls-port": m.cfg.TLSPort(),
-				"size":            common.SmallTest,
-				"parallel":        m.cfg.Parallel(),
-				"duration":        m.cfg.Duration(),
-				"buffer-size":     m.cfg.TCPBufferSize(),
-				"verbose":         m.cfg.Verbose(),
-				"use-tls":         m.cfg.UseTLS(),
-				"use-ipv6":        m.cfg.UseIPv6(),
-			})
+			result, err := m.callRemoteAPI("/api/test/tcp", tcpAPIParams(m.cfg, serverHost(m.serverAddr)))
 			record("TCP", result, err)
 		})
 	}
@@ -1148,6 +1179,7 @@ func (m model) viewResults() string {
 	default:
 		s += m.formatGroupedResults() + "\n"
 	}
+	s += m.formatInvestigationSections()
 
 	if len(m.testErrors) > 0 {
 		s += errorStyle.Render("Errors:") + "\n"
@@ -1159,6 +1191,26 @@ func (m model) viewResults() string {
 
 	s += "\n" + helpStyle.Render("Press Enter or Esc to return to main menu")
 	return s
+}
+
+// formatInvestigationSections renders the detected problems and the
+// investigations of the last run, each under its own heading, after the
+// grouped test results ("" when there are neither).
+func (m model) formatInvestigationSections() string {
+	var s strings.Builder
+	if len(m.testProblems) > 0 {
+		s.WriteString("\nProblems:\n")
+		s.WriteString(strings.Repeat("=", 80) + "\n")
+		s.WriteString(common.FormatProblemsInvestigated(m.testProblems, m.testInvestigations))
+		s.WriteString("\n")
+	}
+	if len(m.testInvestigations) > 0 {
+		s.WriteString("\nInvestigations:\n")
+		s.WriteString(strings.Repeat("=", 80) + "\n")
+		s.WriteString(common.FormatInvestigationResults(m.testInvestigations))
+		s.WriteString("\n")
+	}
+	return s.String()
 }
 
 func (m model) formatResult(result common.TestResult) string {
@@ -1446,6 +1498,19 @@ func (m model) formatThroughputTableFor(testType common.TestType, results []comm
 		}
 	}
 
+	var fo []string
+	for _, size := range orderedSizes(results) {
+		for _, r := range results {
+			if r.Size == size && common.HasFastOpenInfo(r) {
+				fo = append(fo, fmt.Sprintf("%s %s", sizeRowLabel(testType, size), common.FastOpenStatus(r)))
+				break
+			}
+		}
+	}
+	if len(fo) > 0 {
+		s.WriteString("Fast Open: " + strings.Join(fo, ", ") + "\n")
+	}
+
 	return s.String()
 }
 
@@ -1717,6 +1782,26 @@ func progressPhase(status string) string {
 		return ""
 	}
 	return status
+}
+
+// tcpAPIParams builds the request body for /api/test/tcp. The API server
+// dials every stream with TCP Fast Open unless told otherwise, so
+// --use-tcp-fast-open=false travels as no-fast-open (the handler folds
+// '-' to '_'), as it is honoured in local mode.
+func tcpAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} {
+	return map[string]interface{}{
+		"server-addr":     serverAddr,
+		"server-tcp-port": cfg.TCPPort(),
+		"server-tls-port": cfg.TLSPort(),
+		"size":            common.SmallTest,
+		"parallel":        cfg.Parallel(),
+		"duration":        cfg.Duration(),
+		"buffer-size":     cfg.TCPBufferSize(),
+		"verbose":         cfg.Verbose(),
+		"use-tls":         cfg.UseTLS(),
+		"use-ipv6":        cfg.UseIPv6(),
+		"no-fast-open":    !cfg.RequestUseTCPFastOpen(),
+	}
 }
 
 // bufferbloatAPIParams builds the /api/test/bufferbloat body using the

@@ -13,6 +13,8 @@ import (
 	"github.com/iqhive/netsplain/pkg/server"
 )
 
+// RunTCPTest must preserve the TLS port. Both legs of a bidirectional
+// use-tls request must complete over TLS.
 func TestRunTCPTestUsesTLSPort(t *testing.T) {
 	s := server.NewServer("127.0.0.1", 0, 0, 0, 0, false, true, "", "")
 	if err := s.Start(); err != nil {
@@ -30,7 +32,7 @@ func TestRunTCPTestUsesTLSPort(t *testing.T) {
 	var result *common.TestResult
 	go func() {
 		defer close(done)
-		result, err = a.RunTCPTest(context.Background(), "127.0.0.1", s.GetTCPPort(), s.GetTLSPort(), common.SmallTest, 1024, 1, 1, 64, false, true, false, 0, 0, 0, false)
+		result, err = a.RunTCPTest(context.Background(), "127.0.0.1", s.GetTCPPort(), s.GetTLSPort(), common.SmallTest, 1024, 1, 1, 64, false, true, false, 0, 0, 0, false, false)
 	}()
 	select {
 	case <-done:

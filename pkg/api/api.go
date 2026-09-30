@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,10 @@ func (a *API) tryAcquireTestSlot() (release func(), ok bool) {
 }
 
 func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
+	return a.startServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, false, tlsCertFile, tlsKeyFile)
+}
+
+func (a *API) startServer(address string, tcpPort, tlsPort, udpPort, quicPort int, verbose, tlsListener, tlsRequired bool, tlsCertFile, tlsKeyFile string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -159,12 +164,30 @@ func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsP
 		return fmt.Errorf("server already running")
 	}
 
-	srv := server.NewServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, tlsCertFile, tlsKeyFile)
+	srv := server.NewServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, tlsListener || tlsRequired, tlsCertFile, tlsKeyFile)
+	srv.SetTLSRequired(tlsRequired)
 	if err := srv.Start(); err != nil {
 		return err
 	}
 	a.server = srv
 	return nil
+}
+
+// serverTLSSettings decides /api/server/start's TLS listener from the
+// request's optional use_tls and tls_listener: the listener is on unless
+// the request turns it off (tls_listener, else use_tls, else on), and an
+// explicit use_tls:true makes it required, which also opens it, as
+// --use-tls does on the command line.
+func serverTLSSettings(useTLS, tlsListener *bool) (listen, required bool) {
+	listen = true
+	if useTLS != nil {
+		listen = *useTLS
+	}
+	if tlsListener != nil {
+		listen = *tlsListener
+	}
+	required = useTLS != nil && *useTLS
+	return listen || required, required
 }
 
 func (a *API) serverPorts() map[string]interface{} {
@@ -173,12 +196,16 @@ func (a *API) serverPorts() map[string]interface{} {
 	if a.server == nil {
 		return nil
 	}
-	return map[string]interface{}{
+	ports := map[string]interface{}{
 		"tcp_port":  a.server.GetTCPPort(),
-		"tls_port":  a.server.GetTLSPort(),
 		"udp_port":  a.server.GetUDPPort(),
 		"quic_port": a.server.GetQUICPort(),
 	}
+
+	if a.server.TLSListening() {
+		ports["tls_port"] = a.server.GetTLSPort()
+	}
+	return ports
 }
 
 // StopServer stops the measurement server managed by this API. It returns an error if none is running.
@@ -204,10 +231,23 @@ func (a *API) setClient(c *client.Client) *client.Client {
 	return c
 }
 
-func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool, minAutoRunSeconds int, maxTimeToPlateauSeconds int, runAfterPlateauSeconds int, oneWay bool) (*common.TestResult, error) {
+// RunTCPTest runs one TCP throughput test. oneWay skips the download leg;
+// the client here is built without a config, so this argument is the only
+// thing that decides between a bidirectional (default) and upload-only run.
+// noFastOpen likewise is the only way to keep the streams off TCP Fast
+// Open, which the plain TCP and TLS tests dial with by default.
+func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool, minAutoRunSeconds int, maxTimeToPlateauSeconds int, runAfterPlateauSeconds int, oneWay bool, noFastOpen bool) (*common.TestResult, error) {
+	_, result, err := a.runTCPTest(ctx, serverAddr, serverTCPPort, serverTLSPort, size, payloadSize, parallel, duration, bufferSize, verbose, useTLS, useIPv6, minAutoRunSeconds, maxTimeToPlateauSeconds, runAfterPlateauSeconds, oneWay, noFastOpen)
+	return result, err
+}
+
+// runTCPTest is RunTCPTest that also returns the client it ran on, for a
+// caller (a scheduled job) that investigates the result with the same
+// client and its cached TCP Fast Open probe.
+func (a *API) runTCPTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, size common.TestSize, payloadSize int, parallel int, duration int, bufferSize int, verbose bool, useTLS bool, useIPv6 bool, minAutoRunSeconds int, maxTimeToPlateauSeconds int, runAfterPlateauSeconds int, oneWay bool, noFastOpen bool) (*client.Client, *common.TestResult, error) {
 	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, 0, 0, 53, "8.8.8.8", verbose, useTLS, useIPv6, false, true, nil))
 	c.SetContext(ctx)
-	return c.RunTCPTestWithProgress(common.TCPTestParams{
+	result, err := c.RunTCPTestWithProgress(common.TCPTestParams{
 		Size:                    size,
 		PayloadSize:             payloadSize,
 		Parallel:                parallel,
@@ -218,7 +258,9 @@ func (a *API) RunTCPTest(ctx context.Context, serverAddr string, serverTCPPort i
 		MaxTimeToPlateauSeconds: maxTimeToPlateauSeconds,
 		RunAfterPlateauSeconds:  runAfterPlateauSeconds,
 		OneWay:                  oneWay,
+		NoFastOpen:              noFastOpen,
 	}, nil, nil)
+	return c, result, err
 }
 
 // RunUDPTest runs one UDP throughput test; oneWay as for RunTCPTest.
@@ -318,7 +360,7 @@ func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverT
 	}, nil)
 }
 
-func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool, oneWay bool) (*common.TestSummary, error) {
+func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool, oneWay bool, noFastOpen bool, investigate common.InvestigateMode) (*common.TestSummary, error) {
 	if !runTCP && !runUDP && !runMTU {
 		return nil, fmt.Errorf("no tests selected")
 	}
@@ -379,6 +421,7 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 				Duration:   duration,
 				BufferSize: tcpBufferSize,
 				OneWay:     oneWay,
+				NoFastOpen: noFastOpen,
 			})
 			record(fmt.Sprintf("tcp %v", size), result, err)
 			if err == nil && result != nil && result.MTUHint > 0 {
@@ -437,11 +480,169 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 		}
 	}
 
-	summary.EndTime = time.Now()
 	if len(summary.Results) == 0 {
 		return nil, fmt.Errorf("no test produced a result: %w", errors.Join(errs...))
 	}
+	if investigate != common.InvestigateOff {
+		for _, group := range resultsByAddress(serverAddr, summary.Results) {
+			problems, investigations := c.RunInvestigations(ctx, client.InvestigationOptions{
+				Mode:    investigate,
+				Address: group.address,
+				Results: group.results,
+			})
+			summary.Problems = append(summary.Problems, problems...)
+			summary.Investigations = append(summary.Investigations, investigations...)
+		}
+	}
+	summary.EndTime = time.Now()
 	return summary, nil
+}
+
+// RunInvestigation runs the investigations against one server without a
+// test run first: it probes the server's TCP Fast Open readiness (the
+// probe the CLI runs at startup, which the detectors and the TFO
+// investigation read from the client's cache), then runs modes (every
+// registered mode when empty) under mode (auto: only what the probe's
+// problems call for; all: every mode) within budget.
+func (a *API) RunInvestigation(ctx context.Context, serverAddr string, serverTCPPort, serverTLSPort, serverUDPPort int, mode common.InvestigateMode, modes []string, budget time.Duration, verbose, useIPv6 bool) ([]common.DetectedProblem, []common.TestResult) {
+	c := a.setClient(client.NewClient(serverAddr, serverTCPPort, serverTLSPort, serverUDPPort, 0, 53, "8.8.8.8", verbose, false, useIPv6, false, true, nil))
+	c.SetContext(ctx)
+	c.FastOpenReadiness(ctx, serverAddr)
+	return c.RunInvestigations(ctx, client.InvestigationOptions{
+		Mode:    mode,
+		Address: serverAddr,
+		Modes:   modes,
+		Budget:  budget,
+	})
+}
+
+// Budget bounds for /api/investigate, in seconds. The default matches the
+// CLI's per-address budget; the cap keeps one request from holding the
+// test slot (and sending probe traffic) for longer than ten minutes.
+const (
+	defaultInvestigateBudgetSeconds = int(client.DefaultInvestigationBudget / time.Second)
+	maxInvestigateBudgetSeconds     = 600
+)
+
+// handleInvestigate handles POST /api/investigate: run the investigation
+// modes against a server on request, without a test run. The body names
+// the server, optionally the modes (default: all registered), the mode
+// ("all", the default, forces every selected mode; "auto" runs only what a
+// detected problem calls for) and budget_seconds (default 120, max 600).
+// It answers {"problems": [...], "investigations": [...]}.
+func (a *API) handleInvestigate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var params struct {
+		ServerAddr    string   `json:"server_addr"`
+		ServerTCPPort int      `json:"server_tcp_port"`
+		ServerTLSPort int      `json:"server_tls_port"`
+		ServerUDPPort int      `json:"server_udp_port"`
+		Modes         []string `json:"modes"`
+		Mode          string   `json:"mode"`
+		BudgetSeconds int      `json:"budget_seconds"`
+		Verbose       bool     `json:"verbose"`
+		UseIPv6       bool     `json:"use_ipv6"`
+	}
+	if err := decodeJSONBody(w, r, &params); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if params.ServerAddr == "" {
+		http.Error(w, "server_addr is required", http.StatusBadRequest)
+		return
+	}
+
+	if params.ServerTCPPort < 1 || params.ServerTCPPort > 65535 {
+		http.Error(w, "server_tcp_port must be between 1 and 65535", http.StatusBadRequest)
+		return
+	}
+	for name, port := range map[string]int{"server_tls_port": params.ServerTLSPort, "server_udp_port": params.ServerUDPPort} {
+		if port < 0 || port > 65535 {
+			http.Error(w, name+" must be between 0 and 65535", http.StatusBadRequest)
+			return
+		}
+	}
+	if params.Mode == "" {
+		params.Mode = string(common.InvestigateAll)
+	}
+	mode, err := common.ParseInvestigateMode(params.Mode)
+	if err != nil || mode == common.InvestigateOff {
+		http.Error(w, `mode must be "auto" or "all"`, http.StatusBadRequest)
+		return
+	}
+	known := client.InvestigationModeNames()
+	for _, m := range params.Modes {
+		if !slices.Contains(known, m) {
+			http.Error(w, fmt.Sprintf("unknown investigation mode %q (known: %s)", m, strings.Join(known, ", ")), http.StatusBadRequest)
+			return
+		}
+	}
+	if params.BudgetSeconds == 0 {
+		params.BudgetSeconds = defaultInvestigateBudgetSeconds
+	}
+	if params.BudgetSeconds < 0 || params.BudgetSeconds > maxInvestigateBudgetSeconds {
+		http.Error(w, fmt.Sprintf("budget_seconds must be between 1 and %d", maxInvestigateBudgetSeconds), http.StatusBadRequest)
+		return
+	}
+	release, ok := a.acquireTestSlot(w)
+	if !ok {
+		return
+	}
+	defer release()
+
+	problems, investigations := a.RunInvestigation(r.Context(), params.ServerAddr, params.ServerTCPPort, params.ServerTLSPort, params.ServerUDPPort,
+		mode, params.Modes, time.Duration(params.BudgetSeconds)*time.Second, params.Verbose, params.UseIPv6)
+
+	if problems == nil {
+		problems = []common.DetectedProblem{}
+	}
+	if investigations == nil {
+		investigations = []common.TestResult{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"problems": problems, "investigations": investigations})
+}
+
+// addressResults is one tested address's share of a run's results.
+type addressResults struct {
+	address string
+	results []common.TestResult
+}
+
+// resultsByAddress groups results by the server address each was measured
+// against, in first-seen order: the investigations run once per address,
+// against that address's results only. A result without an address (MTU
+// discovery describes the run, not one family) joins every group; when no
+// result carries an address there is one group, for fallback (the address
+// the run was asked to test). Filing address-less results under fallback
+// as a group of their own would investigate a hostname a second time
+// alongside the IPs it resolved to.
+func resultsByAddress(fallback string, results []common.TestResult) []addressResults {
+	var groups []addressResults
+	var shared []common.TestResult
+	index := make(map[string]int)
+	for _, r := range results {
+		if r.Address == "" {
+			shared = append(shared, r)
+			continue
+		}
+		i, ok := index[r.Address]
+		if !ok {
+			i = len(groups)
+			index[r.Address] = i
+			groups = append(groups, addressResults{address: r.Address})
+		}
+		groups[i].results = append(groups[i].results, r)
+	}
+	if len(groups) == 0 {
+		return []addressResults{{address: fallback, results: shared}}
+	}
+	for i := range groups {
+		groups[i].results = append(groups[i].results, shared...)
+	}
+	return groups
 }
 
 // HTTPHandler returns the handler for server control and measurement requests. It can be mounted on an existing HTTP server.
@@ -459,13 +660,15 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 
 		var params struct {
-			Address     string `json:"address"`
-			TCPPort     int    `json:"tcp_port"`
-			TLSPort     int    `json:"tls_port"`
-			UDPPort     int    `json:"udp_port"`
-			QUICPort    int    `json:"quic_port"`
-			Verbose     bool   `json:"verbose"`
-			UseTLS      bool   `json:"use_tls"`
+			Address  string `json:"address"`
+			TCPPort  int    `json:"tcp_port"`
+			TLSPort  int    `json:"tls_port"`
+			UDPPort  int    `json:"udp_port"`
+			QUICPort int    `json:"quic_port"`
+			Verbose  bool   `json:"verbose"`
+
+			UseTLS      *bool  `json:"use_tls"`
+			TLSListener *bool  `json:"tls_listener"`
 			TLSCertFile string `json:"tls_cert_file"`
 			TLSKeyFile  string `json:"tls_key_file"`
 		}
@@ -475,7 +678,8 @@ func (a *API) HTTPHandler() http.Handler {
 			return
 		}
 
-		if err := a.StartServer(r.Context(), params.Address, params.TCPPort, params.TLSPort, params.UDPPort, params.QUICPort, params.Verbose, params.UseTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
+		listenTLS, requireTLS := serverTLSSettings(params.UseTLS, params.TLSListener)
+		if err := a.startServer(params.Address, params.TCPPort, params.TLSPort, params.UDPPort, params.QUICPort, params.Verbose, listenTLS, requireTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -527,6 +731,8 @@ func (a *API) HTTPHandler() http.Handler {
 			RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds"`
 
 			OneWay bool `json:"one_way"`
+
+			NoFastOpen bool `json:"no_fast_open"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -560,6 +766,7 @@ func (a *API) HTTPHandler() http.Handler {
 			params.MaxTimeToPlateauSeconds,
 			params.RunAfterPlateauSeconds,
 			params.OneWay,
+			params.NoFastOpen,
 		)
 
 		if err != nil {
@@ -1212,6 +1419,9 @@ func (a *API) HTTPHandler() http.Handler {
 			UseTLS         bool   `json:"use_tls"`
 			UseIPv6        bool   `json:"use_ipv6"`
 			OneWay         bool   `json:"one_way"`
+			NoFastOpen     bool   `json:"no_fast_open"`
+
+			Investigate string `json:"investigate"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
@@ -1220,6 +1430,11 @@ func (a *API) HTTPHandler() http.Handler {
 		}
 		if err := validateTestLimits(params.Duration, 0); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		investigate, err := common.ParseInvestigateMode(params.Investigate)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("investigate: %v", err), http.StatusBadRequest)
 			return
 		}
 		release, ok := a.acquireTestSlot(w)
@@ -1247,6 +1462,8 @@ func (a *API) HTTPHandler() http.Handler {
 			params.UseTLS,
 			params.UseIPv6,
 			params.OneWay,
+			params.NoFastOpen,
+			investigate,
 		)
 
 		if err != nil {
@@ -1256,6 +1473,8 @@ func (a *API) HTTPHandler() http.Handler {
 
 		writeJSON(w, http.StatusOK, summary)
 	})
+
+	mux.HandleFunc("/api/investigate", a.handleInvestigate)
 
 	mux.HandleFunc("/api/schedule/create", a.handleScheduleCreate)
 	mux.HandleFunc("/api/schedule/list", a.handleScheduleList)
@@ -1521,6 +1740,9 @@ func (a *API) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"udp-packet":        1400,
 		"udp-bandwidth":     1000,
 		"use-tls":           false,
+		"tls-listener":      true,
+		"use-tcp-fast-open": true,
+		"investigate":       false,
 		"tls-cert":          "",
 		"tls-key":           "",
 		"use-ipv6":          true,
@@ -1590,6 +1812,9 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		"udp_packet":        true,
 		"udp_bandwidth":     true,
 		"use_tls":           true,
+		"tls_listener":      true,
+		"use_tcp_fast_open": true,
+		"investigate":       true,
 		"tls_cert":          true,
 		"tls_key":           true,
 		"use_ipv6":          true,

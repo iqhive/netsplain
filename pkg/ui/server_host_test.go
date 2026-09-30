@@ -30,3 +30,23 @@ func TestServerHost(t *testing.T) {
 		t.Errorf("bufferbloat params server_addr = %v, want localhost", got)
 	}
 }
+
+// Remote TCP requests must forward --use-tcp-fast-open=false through
+// no_fast_open.
+func TestTCPAPIParamsFastOpen(t *testing.T) {
+	cfg := &config.Config{}
+	if err := cfg.Init(cfg); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if got := tcpAPIParams(cfg, "localhost")["no-fast-open"]; got != false {
+		t.Errorf("default no-fast-open = %v, want false", got)
+	}
+	cfg.UseTCPFastOpen = func() bool { return false }
+	params := tcpAPIParams(cfg, "localhost")
+	if got := params["no-fast-open"]; got != true {
+		t.Errorf("--use-tcp-fast-open=false sends no-fast-open = %v, want true", got)
+	}
+	if params["server-addr"] != "localhost" {
+		t.Errorf("server-addr %v", params["server-addr"])
+	}
+}

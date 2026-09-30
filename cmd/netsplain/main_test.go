@@ -3,8 +3,10 @@ package main
 import (
 	"os"
 	"testing"
+	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
 )
 
@@ -157,4 +159,133 @@ func TestInitLogging(t *testing.T) {
 			t.Errorf("info level should be enabled after unknown level falls back")
 		}
 	})
+}
+
+// newTestConfig returns an initialised config with the given keys set.
+func newTestConfig(t *testing.T, set map[string]interface{}) *config.Config {
+	t.Helper()
+	cfg := &config.Config{}
+	if err := cfg.Init(cfg); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	for k, v := range set {
+		if err := cfg.Set(k, v); err != nil {
+			t.Fatalf("Set(%s) failed: %v", k, err)
+		}
+	}
+	return cfg
+}
+
+func hasTest(tests []common.TestType, want common.TestType) bool {
+	for _, tt := range tests {
+		if tt == want {
+			return true
+		}
+	}
+	return false
+}
+
+// The default test set includes the TLS Fast Open test even without
+// --use-tls (servers listen for TLS by default), marked implicit so a
+// server without a TLS listener skips it instead of failing it. --use-tls
+// or an explicit --tls-fastopen keeps it a hard failure, and an explicit
+// selection replaces the default set.
+func TestSelectClientTests(t *testing.T) {
+	tests, implicit := selectClientTests(newTestConfig(t, nil))
+	if !hasTest(tests, common.TLSFastOpenTest) || !hasTest(tests, common.TCPFastOpenTest) || !implicit {
+		t.Fatalf("default set %v (implicit TLS %v): want TCP and TLS Fast Open, TLS implicit", tests, implicit)
+	}
+
+	tests, implicit = selectClientTests(newTestConfig(t, map[string]interface{}{"use-tls": true}))
+	if !hasTest(tests, common.TLSFastOpenTest) || implicit {
+		t.Fatalf("default set with --use-tls %v (implicit %v): want TLS Fast Open, not implicit", tests, implicit)
+	}
+
+	tests, implicit = selectClientTests(newTestConfig(t, map[string]interface{}{"tcp": true}))
+	if len(tests) != 1 || tests[0] != common.TCPTest || implicit {
+		t.Fatalf("--tcp selected %v (implicit %v), want only the TCP test", tests, implicit)
+	}
+
+	tests, implicit = selectClientTests(newTestConfig(t, map[string]interface{}{"tls-fastopen": true}))
+	if len(tests) != 1 || tests[0] != common.TLSFastOpenTest || implicit {
+		t.Fatalf("--tls-fastopen selected %v (implicit %v), want the explicit TLS Fast Open test", tests, implicit)
+	}
+}
+
+// A dedicated Fast Open test that fell back to plain TCP (no stream tried
+// TFO) keeps its plain type; one that tried TFO is labelled as Fast Open.
+func TestLabelFastOpenResultFallback(t *testing.T) {
+	fallback := common.TestResult{Type: common.TCPTest}
+	labelFastOpenResult(&fallback, common.TCPFastOpenTest)
+	if fallback.Type != common.TCPTest {
+		t.Fatalf("fallback relabelled as %q", fallback.Type)
+	}
+	tried := common.TestResult{Type: common.TCPTest, FastOpenAttempted: true, FastOpenStreams: 1}
+	labelFastOpenResult(&tried, common.TLSFastOpenTest)
+	if tried.Type != common.TLSFastOpenTest {
+		t.Fatalf("Fast Open result typed %q", tried.Type)
+	}
+}
+
+func TestInvestigationReason(t *testing.T) {
+	problems := []common.DetectedProblem{
+		{Kind: common.FastOpenProblemClientDisabled},
+		{Kind: common.FastOpenProblemStall, Investigate: true},
+		{Kind: common.FastOpenProblemStall, Investigate: true},
+		{Kind: common.FastOpenProblemSYNDataDropped, Investigate: true},
+	}
+	if got := investigationReason(common.InvestigateAuto, problems); got != "stall-after-handshake, syn-data-dropped" {
+		t.Fatalf("auto reason %q", got)
+	}
+	if got := investigationReason(common.InvestigateAll, nil); got != "--investigate" {
+		t.Fatalf("forced reason %q", got)
+	}
+	if investigateMode(newTestConfig(t, nil)) != common.InvestigateAuto {
+		t.Fatalf("default investigate mode is not auto")
+	}
+	if investigateMode(newTestConfig(t, map[string]interface{}{"investigate": true})) != common.InvestigateAll {
+		t.Fatalf("--investigate does not select all modes")
+	}
+}
+
+// A TCP/TLS result with stalled TCP Fast Open streams is flagged right
+// after its test; one without stalls prints nothing.
+func TestNoteFastOpenStall(t *testing.T) {
+	capture := func(r common.TestResult) string {
+		old := os.Stdout
+		rp, wp, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = wp
+		noteFastOpenStall(&r)
+		_ = wp.Close()
+		os.Stdout = old
+		buf := make([]byte, 4096)
+		n, _ := rp.Read(buf)
+		return string(buf[:n])
+	}
+	if out := capture(common.TestResult{FastOpenStreams: 4, FastOpenUsedStreams: 4}); out != "" {
+		t.Fatalf("healthy run printed %q", out)
+	}
+	if out := capture(common.TestResult{FastOpenStreams: 4, FastOpenUsedStreams: 4, FastOpenStalledStreams: 1}); out != "  ! TCP Fast Open: 1 of 4 streams stalled after the handshake\n" {
+		t.Fatalf("stalled run printed %q", out)
+	}
+}
+
+// The summary's test duration leaves out investigations: an earlier
+// address's investigation that ran before the last address's tests ended
+// is subtracted (the last address's own come after the end time).
+func TestTestDuration(t *testing.T) {
+	start := time.Unix(0, 0).UTC()
+	end := start.Add(30 * time.Second)
+	if got := testDuration(start, end, 0); got != 30*time.Second {
+		t.Errorf("no investigation: %v", got)
+	}
+	if got := testDuration(start, end, 12*time.Second); got != 18*time.Second {
+		t.Errorf("12 s of investigation in between: %v", got)
+	}
+	if got := testDuration(start, end, time.Minute); got != 0 {
+		t.Errorf("clamped: %v", got)
+	}
 }

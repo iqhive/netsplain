@@ -10,6 +10,8 @@ import (
 	"github.com/iqhive/netsplain/pkg/server"
 )
 
+// The API passes the caller's context to each client so disconnects,
+// timeouts and cancellation stop the running test.
 func TestAPIContextCancelsRunningTest(t *testing.T) {
 	s := server.NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
@@ -33,7 +35,7 @@ func TestAPIContextCancelsRunningTest(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		result, runErr = a.RunTCPTest(ctx, "127.0.0.1", s.GetTCPPort(), 0, common.SmallTest, 1024, 1, 30, 64, false, false, false, 0, 0, 0, false)
+		result, runErr = a.RunTCPTest(ctx, "127.0.0.1", s.GetTCPPort(), 0, common.SmallTest, 1024, 1, 30, 64, false, false, false, 0, 0, 0, false, false)
 	}()
 
 	select {

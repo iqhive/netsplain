@@ -13,7 +13,8 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Flexible Operation Modes**: Server/client architecture with REST API integration
 - **Comprehensive Metrics**: Throughput, latency, jitter, and UDP packet loss split into three disjoint receiver-side buckets — never-arrived, out-of-order, and payload corruption (checksum mismatch)
 - **Result Export**: Human-readable CLI output and JSON export for automation
-- **TLS/SSL Encryption**: Secure testing with configurable certificates
+- **TLS/SSL Encryption**: Secure testing with configurable certificates; servers listen for TLS by default
+- **TCP Fast Open diagnostics**: every TCP and TLS test dials with TCP Fast Open, reports per stream whether SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often
 
 ## Features
 
@@ -30,11 +31,14 @@ High-level categories:
 
 ### Server Mode
 ```bash
-# Basic server
+# Basic server: TCP on 5201 and TLS on 5202 (self-signed certificate), both with TCP Fast Open
 netsplain --server
 
-# Server with custom ports and TLS
+# Server with custom ports and your own certificate; --use-tls makes the TLS listener required
 netsplain --server --server-address 0.0.0.0 --tcp-port 5201 --udp-port 5201 --tls-port 5202 --quic-port 5202 --use-tls --tls-cert cert.pem --tls-key key.pem
+
+# Server without the TLS listener
+netsplain --server --tls-listener=false
 
 # Server with API enabled
 netsplain --server --api-address 0.0.0.0:5200 --api-key your-secret-key --verbose
@@ -64,6 +68,9 @@ netsplain --client 192.168.1.10 --tcp-fastopen --mtu-hint 1450 --parallel 2 --du
 # TLS Fast Open with session resumption
 netsplain --client 192.168.1.10 --tls-fastopen --tls-session-resume --duration 10
 
+# Run every investigation (TCP Fast Open path, MSS clamp hop walk, DSCP map) even without a detected problem
+netsplain --client 192.168.1.10 --tcp --investigate
+
 # IPv4-only testing
 netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 ```
@@ -75,7 +82,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--server-address` - Server bind address (default: "0.0.0.0")
 - `--client` - Client mode server target (format: host:port or host). An explicit port overrides the default TCP and UDP ports (5201); `--tcp-port`/`--udp-port` set to non-default values take precedence.
 - `--tcp-port` - TCP port (default: 5201)
-- `--tls-port` - TCP port (default: 5202)
+- `--tls-port` - TLS-over-TCP port (default: 5202)
 - `--udp-port` - UDP port (default: 5201)
 - `--quic-port` - QUIC port (default: 5202); the server firewall must allow this port over UDP.
 - `--use-ipv6` - Enable IPv6 testing (default: true)
@@ -84,12 +91,14 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--mode` - Test mode: auto or timed (default: auto)
 - `--auto-short-term-seconds` - Auto mode: X seconds window for recent performance (default: 3)
 - `--auto-long-term-seconds` - Auto mode: Y seconds window for average baseline (default: 5)
-- `--tcp` - Run TCP tests (default: true)
+- `--tcp` - Run TCP tests (default: false; with no test flag at all the default set runs, see `--all-tests`). The plain TCP test dials with TCP Fast Open (see `--use-tcp-fast-open`); with `--use-tls` it runs over TLS.
+- `--all-tests` - With no test flag given, run the default set: MTU discovery, QoS, DNS, TCP Fast Open, TLS Fast Open (skipped with a message when the server has no TLS listener), UDP, QUIC, HTTP and bufferbloat (default: true)
 - In auto mode, TCP tests use --duration as an upper bound and exit early when throughput converges (the recent window is within 1% of the longer window, in either direction) based on the auto-short-term-seconds/auto-long-term-seconds windows. Timed mode ignores convergence and always runs for the full duration. UDP tests always run for the full duration: their send rate is fixed by --udp-bandwidth, so there is nothing to converge on.
 - `--tcp-fastopen` - Run TCP Fast Open tests (default: false)
-- `--tls-fastopen` - Run TLS with TCP Fast Open tests (default: false). Connects to the server's TLS port, so the server must be started with `--use-tls`.
+- `--tls-fastopen` - Run TLS with TCP Fast Open tests (default: false). Connects to the server's TLS port, which servers open by default (`--tls-listener`). The default test set (no test flag given) includes this test too; against a server without a TLS listener (for example, `--tls-listener=false`) it is skipped with a message instead of failing. An explicit `--tls-fastopen` (or `--use-tls`) keeps the failure.
 - `--bufferbloat` - Run Bufferbloat test (default: false)
-- `--use-tcp-fast-open` - Enable TCP Fast Open auto-detection and global usage (default: true). When enabled, a quick initial probe determines if TFO works between client and server; if successful, all subsequent TCP connections use Fast Open. When disabled, probing is skipped and TFO is not used.
+- `--use-tcp-fast-open` - Use TCP Fast Open for every TCP and TLS test connection (`--tcp`, `--use-tls --tcp`, `--tcp-fastopen`, `--tls-fastopen`) when this host supports it (default: true). A startup probe checks each server address; a TFO problem the probe or the tests detect is reported and triggers the TCP Fast Open investigation. `false` disables TFO, its probe and its detection everywhere. See [TCP Fast Open diagnostics](#tcp-fast-open-diagnostics-and-investigations).
+- `--investigate` - Run every investigation mode for each server address even when no problem was detected (default: false). Without it an investigation runs only when its problem detector fires. See [TCP Fast Open diagnostics](#tcp-fast-open-diagnostics-and-investigations).
 - `--bb-duration` - Bufferbloat test duration in seconds (default: 10)
 - `--bb-probe-hz` - Baseline/loaded probe rate in Hz (default: 5)
 - `--bb-bandwidth` - Load bandwidth for UDP traffic in Mbps (default: 100)
@@ -120,7 +129,8 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--qos-bandwidth` - QoS test bandwidth in Mbps (default: 100)
 
 #### Security Options
-- `--use-tls` - Enable TLS encryption (default: false)
+- `--use-tls` - Client: run the TCP test over TLS (to `--tls-port`), with TCP Fast Open like the plain TCP test. Server: make the TLS listener required, so the server refuses to start when it cannot open it (default: false)
+- `--tls-listener` - Server: also listen for TLS-over-TCP tests on `--tls-port`, with TCP Fast Open and a self-signed in-memory certificate unless `--tls-cert`/`--tls-key` are given (default: true). If the port or certificate fails, the server warns and keeps serving TCP/UDP/QUIC, unless `--use-tls` is set
 - `--tls-cert` - Path to TLS certificate file
 - `--tls-key` - Path to TLS private key file
 - `--tls-verify-cert` - Verify TLS certificates (default: false)
@@ -186,14 +196,25 @@ netsplain --client localhost --tcp --tcp-fastopen --tls-fastopen --udp --quic --
 netsplain --client localhost --tcp --parallel 8 --duration 60 --tcp-buffer 512
 ```
 
-#### Startup capability checks
-When you run tests that include TCP, NetSplain performs a quick startup check to determine if TCP Fast Open (TFO) is usable. A one-line status is printed before bulk tests:
+#### TCP Fast Open readiness
+Before the first TCP or TLS test of each address the CLI prints one line from the TCP Fast Open probe (two short connections to the TCP port, cached and reused by the tests):
+
+```
+TCP Fast Open: client on (sysctl 3); server ready (protocol 1, sysctl 3, TFO on TCP+TLS listeners); cookie granted; SYN data accepted
+TCP Fast Open: client on (sysctl 3); older netsplain server (no readiness info); cookie granted; SYN data accepted
+TCP Fast Open: disabled (--use-tcp-fast-open=false)
+TCP Fast Open: unsupported on this platform (windows); TCP and TLS tests run without it
+```
+
+Host-configuration problems (this host's or the server's `net.ipv4.tcp_fastopen` lacking the client/server bit) follow as warnings with the fix, e.g. `sysctl -w net.ipv4.tcp_fastopen=3`. When the probe saw SYN data dropped (not acknowledged, or the SYN retransmitted) the TCP/TLS tests dial without TFO for that server, so no stream pays a SYN retransmission timeout.
+
+`RunTestsWithRequest` callers (the API's full test) still get the one-line startup status:
 - Startup: TCP Fast Open available; will be used for TCP connections
 - Startup: TCP Fast Open not available for this server; will not be used
 - Startup: TCP Fast Open disabled by configuration (--use-tcp-fast-open=false)
 - Startup: TCP Fast Open unsupported on this platform
 
-You can control this behavior with `--use-tcp-fast-open` (default: true). If disabled, probing is skipped and TFO is not used.
+You can turn TCP Fast Open off with `--use-tcp-fast-open=false`.
 
 ### 3. API Usage
 ```bash
@@ -220,6 +241,24 @@ curl -X POST http://localhost:5200/api/test/tls_fastopen \
   -H "X-API-Key: test-key-123" \
   -H "Content-Type: application/json" \
   -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "medium", "duration": 10, "tls_verify_cert": false, "tls_session_resume": true}'
+
+# Run a TCP test without TCP Fast Open (TFO is on by default for TCP and TLS tests)
+curl -X POST http://localhost:5200/api/test/tcp \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "localhost", "server_tcp_port": 5201, "size": "large", "duration": 10, "no_fast_open": true}'
+
+# Full test with investigations: "auto" runs one only for a detected problem, "all" runs every mode (default "off")
+curl -X POST http://localhost:5200/api/test/full \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "localhost", "server_tcp_port": 5201, "duration": 5, "investigate": "auto"}'
+
+# Investigate a server on demand; answers {"problems": [...], "investigations": [...]}
+curl -X POST http://localhost:5200/api/investigate \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "203.0.113.10", "server_tcp_port": 5201, "server_tls_port": 5202, "modes": ["tfo-path"], "budget_seconds": 120}'
 
 # Run QoS test via API
 curl -X POST http://localhost:5200/api/test/qos \
@@ -253,12 +292,72 @@ NetSplain supports configuration via `netsplain.json`:
   "qos-bandwidth": 100,
   "use-ipv6": true,
   "use-tls": false,
+  "tls-listener": true,
+  "use-tcp-fast-open": true,
+  "investigate": false,
   "api-address": "0.0.0.0:5200",
   "api-key": "",
   "json": false,
   "verbose": false
 }
 ```
+
+The keys are the flag names. The file is optional and read from the working directory; command-line flags override it.
+
+## TCP Fast Open diagnostics and investigations
+
+TCP Fast Open (TFO) lets a client put its first request in the SYN. It is not TLS-only: NetSplain's plain TCP test and its TLS TCP test both dial with TFO by default (the JSON request, or the TLS ClientHello, rides in the SYN), next to the dedicated `--tcp-fastopen`/`--tls-fastopen` tests. That makes every TCP run a TFO measurement too, which matters because middleboxes that mishandle TFO break real traffic in ways ordinary tests never see.
+
+**Per-stream status.** Each TCP/TLS result carries the kernel's view of every stream (`tcp_streams[]` in the JSON: `syn_data`, `fast_open_client_fail`, `ready_ms`, `early_response`, the client's TCP_INFO at the end of the upload and, from a server that reports socket diagnostics, the server's view of the same connection: its TCP_INFO, its TFO verdict and its host counters). The tables gain a `Fast Open` row only when a stream tried TFO:
+
+```
+│ Fast Open                │                used 1/1 │                       - │
+```
+
+Values: `used k/n` (the kernel confirmed SYN data on k of n streams), `not used (cookie-unavailable) 0/n` (first contact, or no cookie ever comes back), `STALLED s/n` (the upload collapsed after a TFO handshake: repeated retransmission timeouts, cwnd pinned at 2), `n/a (platform)`. The enhanced view (`--enhanced-display`) adds a per-stream table. Stalled streams are flagged, not hidden or re-run.
+
+**Detected problems.** After each address's tests, cheap detectors read what the tests already collected (no extra traffic) and the results print after the summary under `DETECTED PROBLEMS`:
+- host configuration, fix hint only: `client-disabled`, `server-disabled`;
+- path problems, which trigger the investigation: `cookie-never-granted`, `syn-data-dropped`, `kernel-blackhole`, `stall-after-handshake` (TFO streams stalled while plain streams did not, or no plain stream ran for comparison).
+
+**Investigations.** An investigation sends its own probe traffic, so it runs only when a path problem was detected, or for every mode with `--investigate`; each runs at most once per address, within a 2-minute budget per address, and Ctrl-C stops it. Results print under `INVESTIGATIONS`:
+- `tfo-path`: how often TFO fails (randomised TFO vs plain trials with a Wilson 95% interval and a Fisher test), which mechanism (early server response, SYN data dropped, option stripped), where on the path (TTL-limited probes, the server's view, and with root a packet-capture race timing), whether it sticks to a flow, and what to fix;
+- `mss-clamp` and `dscp-map` (forced with `--investigate` only): the MSS clamp hop walk and the full 64-value DSCP map.
+
+An illustrative TFO investigation excerpt using synthetic measurements:
+
+```
+TCP Fast Open: client on (sysctl 3); older netsplain server (no readiness info); cookie granted; SYN data accepted
+...
+│ Fast Open                │                STALLED 1/4 │
+...
+[CRITICAL] 203.0.113.50  TCP Fast Open uploads stalled after the handshake: 1 of 4 TFO streams
+    collapsed to repeated timeouts (no plain streams ran for comparison)
+    - stream 3 (tcp, request in SYN, early response): 0.5 Mbps, 30% retransmitted, 5 RTOs, cwnd
+      2/ssthresh 2
+    -> investigating (tfo-path)
+...
+TCP Fast Open path investigation  203.0.113.50:5201  [completed, 12.0 s, 8.0 MB]
+  How often:    TFO, request in SYN           50.0%  [37.7-62.3%]     30/60
+                plain TCP                      0.0%  [0.0-11.4%]       0/30  p < 0.001
+                TFO, 40 B in SYN (split)       0.0%  [0.0-16.1%]       0/20
+                TFO, handshake ACK held back 100.0%  [72.2-100.0%]     10/10
+  Where:        between this host and hop 1 (192.0.2.1), inclusive [handshake-ACK TTL test]
+  Flows:        per-connection
+  Mechanism:    early-response-race
+```
+
+A mode that cannot run here (platform, privileges, missing server capabilities) is reported as skipped with the reason. Problems and investigations are listed in `problems[]` and `investigations[]` of `--json` and `--export-results`; they are not tests, so they change neither `Total tests completed` nor the exit status. The TUI shows them as `Problems` and `Investigations` sections.
+
+**API.** `/api/test/tcp`, `/api/test/full` and scheduled jobs accept `no_fast_open` (keep the streams off TFO); `/api/test/full` and scheduled TCP jobs accept `investigate` (`off`, the default, `auto` or `all`), and `POST /api/investigate` runs investigations on demand. `POST /api/server/start` opens the TLS listener unless `use_tls` or `tls_listener` is explicitly `false`.
+
+**Limitations.**
+- TFO client support is Linux-only (TCP_FASTOPEN_CONNECT, TCP_INFO); other platforms show `n/a (platform)` and skip `tfo-path`. Server readiness sysctls are read on Linux only.
+- The location of a faulty device is inferred from TTL-limited probes and timing, not verified on the device; a firewall on the client's own host bridge cannot be told apart from the first-hop router without the privileged timing.
+- The stall is a race between the server's first response and the client's handshake ACK, so its rate depends on how fast the server answers and how loaded the client is: rates are always reported with their confidence interval, and a faster server changes them. TLS-TFO rarely loses this race (the server's first flight comes late), so the TLS arm may show 0% while plain-TCP TFO fails.
+- Server-assisted evidence requires diagnostic replies; without them each trial costs about 1 s.
+- With TFO on by default, scheduled TCP jobs and API TCP tests use it too. Behind a middlebox that mishandles TFO a share of single-stream results can collapse below 1 Mbps; they are flagged `STALLED`, not hidden, so anomaly baselines may shift. Set `no_fast_open: true` per job to disable Fast Open for that job.
+- A server starting with the TLS listener generates one RSA-2048 key, shared with QUIC; use `--tls-listener=false` to skip it.
 
 ## Examples
 
@@ -279,7 +378,7 @@ netsplain --client dual-stack-server.example.com --tcp --use-ipv6 true --verbose
 
 ### Secure Testing with TLS
 ```bash
-# Server with TLS
+# Server with your own certificate (the TLS listener is on by default; --use-tls makes it required)
 netsplain --server --use-tls --tls-cert server.crt --tls-key server.key
 
 # Client with TLS
@@ -310,6 +409,8 @@ netsplain --client test-server --tcp --udp --qos --qos-mode full --json --export
 - `1` - no test produced a result (or a configuration error)
 - `2` - some selected tests failed; the failures are listed under `errors` in the JSON output and export
 - `130` - the run was interrupted with Ctrl-C; the results collected so far are still printed and exported
+
+Detected problems and investigations never change the exit status.
 
 ## Measurement Notes
 

@@ -93,6 +93,10 @@ func (s *fakeTCPServer) serve(conn net.Conn) {
 	}
 	var init map[string]any
 	_ = json.Unmarshal(line, &init)
+	if init["type"] == string(common.ProbeTest) {
+		_, _ = conn.Write([]byte("{\"status\":\"ready\"}\n"))
+		return
+	}
 	s.mu.Lock()
 	s.inits = append(s.inits, init)
 	s.mu.Unlock()

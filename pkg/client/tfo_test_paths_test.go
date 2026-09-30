@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"os"
 	"strconv"
 	"strings"
@@ -175,5 +176,52 @@ func TestFastOpenTestFallbackDisablesTFO(t *testing.T) {
 		if d.FastOpenAttempted {
 			t.Fatalf("fallback stream dialled TFO: %+v", d)
 		}
+	}
+}
+
+// RunTestsWithRequest runs the investigations it is asked for after the
+// tests and returns them in their own list. With the client's context
+// already cancelled nothing reaches the network: every mode reports that
+// the budget ran out, which is enough to check the wiring.
+func TestRunTestsWithRequestInvestigations(t *testing.T) {
+	c := NewClient("127.0.0.1", 59995, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.SetContext(ctx)
+
+	req := common.ConfigToTestRequest("127.0.0.1", 59995, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+	req.TestTypes = []common.TestType{common.TCPTest}
+	req.Size, req.Parallel, req.Duration = common.SmallTest, 1, 1
+
+	var out *common.MultiTestResults
+	var err error
+	_ = captureStdout(func() {
+		req.Investigate = common.InvestigateAll
+		out, err = c.RunTestsWithRequest(req)
+	})
+	if err != nil {
+		t.Fatalf("RunTestsWithRequest: %v", err)
+	}
+	if out.Problems == nil {
+		t.Fatalf("Problems is nil, want a (possibly empty) slice")
+	}
+	if len(out.Investigations) != len(InvestigationModeNames()) || len(out.Investigations) != 3 {
+		t.Fatalf("%d investigations, want one per mode (%v)", len(out.Investigations), InvestigationModeNames())
+	}
+	for _, inv := range out.Investigations {
+		if inv.Investigation == nil {
+			t.Fatalf("investigation result without a report: %+v", inv)
+		}
+		if _, clash := out.Results[inv.Type]; clash && inv.Type == common.TCPTest {
+			t.Fatalf("investigation landed in Results")
+		}
+	}
+
+	c2 := NewClient("127.0.0.1", 59995, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+	c2.SetContext(ctx)
+	req.Investigate = common.InvestigateOff
+	_ = captureStdout(func() { out, err = c2.RunTestsWithRequest(req) })
+	if err != nil || len(out.Investigations) != 0 || out.Problems != nil {
+		t.Fatalf("Investigate off: err=%v investigations=%d problems=%v", err, len(out.Investigations), out.Problems)
 	}
 }
