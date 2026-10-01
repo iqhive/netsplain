@@ -1,5 +1,9 @@
 # NetSplain
 
+<p align="center">
+  <img src="docs/hero.svg" width="836" alt="Animated NetSplain terminal: hexadecimal wordmark, illustrative TCP throughput convergence, UDP loss split into missing, reordered and corrupted packets, a build command, and the IQ Hive logo.">
+</p>
+
 NetSplain is a comprehensive command-line network performance analysis and benchmarking tool designed for network engineers, system administrators, and developers. It is was inspired by iperf, and provides detailed performance metrics across multiple protocols including TCP, UDP, and QUIC, so that complex network performance issues introduced by platforms such firewalls, DPI or network filtering platforms, can be measured.
 
 ## Overview
@@ -158,6 +162,23 @@ cd netsplain
 go mod download
 go build -o netsplain cmd/netsplain/main.go
 ```
+
+### Development
+
+Build and test with `make`:
+
+| Target | Runs |
+|---|---|
+| `make test` | unit tests |
+| `make test-cover` | unit tests with coverage |
+| `make test-release` | the release suite (`-tags=release -race`: real servers, constrained paths) |
+| `make build` | builds every package |
+| `make bench` | benchmarks; output appended to `bench-results/bench.txt` |
+| `make check` | `build`, `test` and `test-release` |
+
+`PKGS=./pkg/client/...` narrows any of them.
+
+Benchmark output is appended to `bench-results/bench.txt`.
 
 ## Quick Start
 
