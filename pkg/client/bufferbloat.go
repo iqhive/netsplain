@@ -258,6 +258,54 @@ func (p *bbWorkerPool) wait() {
 	p.wg.Wait()
 }
 
+// bbCongestionNote keeps one load phase's congestion control: the first
+// load connection's value, since every connection of a phase is dialled
+// the same way to the same server. Workers record into it concurrently;
+// the phase reads it with value after its pool has been waited for.
+type bbCongestionNote struct {
+	once sync.Once
+	mu   sync.Mutex
+	cc   *common.CongestionControl
+}
+
+// record stores the value f returns, for the first caller only. A nil
+// note (a caller that does not collect it) ignores the call.
+func (n *bbCongestionNote) record(f func() *common.CongestionControl) {
+	if n == nil {
+		return
+	}
+	n.once.Do(func() {
+		cc := f()
+		n.mu.Lock()
+		n.cc = cc
+		n.mu.Unlock()
+	})
+}
+
+func (n *bbCongestionNote) value() *common.CongestionControl {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.cc
+}
+
+// bbDownlinkCongestion reads the sending algorithm from the download-mode
+// ready acknowledgement's optional congestion-control and
+// congestion-control-source string keys.
+func bbDownlinkCongestion(ack map[string]string) *common.CongestionControl {
+	algo, src := ack["congestion-control"], ack["congestion-control-source"]
+	if algo == "" && src == "" {
+		return oldServerTCPCongestion()
+	}
+	cc := &common.CongestionControl{Algorithm: algo, Side: common.CCSideServer, Source: common.CongestionSource(src)}
+	if cc.Source == "" {
+		cc.Source = common.CCSourceUnknown
+	}
+	if algo == "" {
+		cc.Detail = "server could not read its socket"
+	}
+	return cc
+}
+
 // probePhase sends a probe every interval until ctx ends and returns the
 // round-trip samples: on-time echoes, late echoes of probes that had timed
 // out, and one censored sample per probe never answered. report is called
@@ -414,6 +462,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		loadCtx, loadCancel := context.WithDeadline(c.baseContext(), loadStart.Add(loadDuration))
 		sampler := startBBSampler(&bytesSent, monitoringInterval)
 		var pool bbWorkerPool
+		var upCC bbCongestionNote
 		addBytes := func(n int64) { bytesSent.Add(n) }
 
 		switch testReq.ProtoLoad {
@@ -440,7 +489,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		default:
 			buf := randomLoadBuffer(1024 * 1024)
 			pool.start(loadCtx, sampler, func() error {
-				return c.tcpUploadWorker(loadCtx, testReq, buf, addBytes)
+				return c.tcpUploadWorker(loadCtx, testReq, buf, addBytes, &upCC)
 			})
 		}
 		if lossAnalyzer != nil {
@@ -479,6 +528,14 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			return nil, fmt.Errorf("bufferbloat load generation (%s) sent no data", testReq.ProtoLoad)
 		}
 		uplinkMeasured = true
+
+		switch testReq.ProtoLoad {
+		case "quic":
+			result.BBCongestionUplink = common.QUICCongestion(common.QUICGoModule, common.CCSideClient)
+		case "udp":
+		default:
+			result.BBCongestionUplink = upCC.value()
+		}
 
 		intervals := sampler.snapshot()
 		result.IntervalMetrics = intervals
@@ -523,9 +580,10 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		dlCtx, dlCancel := context.WithDeadline(c.baseContext(), dlStart.Add(loadDuration))
 		dlSampler := startBBSampler(&dlBytes, monitoringInterval)
 		var pool bbWorkerPool
+		var downCC bbCongestionNote
 		addRecv := func(n int64) { dlBytes.Add(n) }
 		pool.start(dlCtx, dlSampler, func() error {
-			return c.tcpDownloadWorker(dlCtx, testReq, addRecv)
+			return c.tcpDownloadWorker(dlCtx, testReq, addRecv, &downCC)
 		})
 		if lossAnalyzer != nil {
 			lossAnalyzer.StartDownlink()
@@ -560,6 +618,8 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			return nil, fmt.Errorf("bufferbloat downlink load generation received no data")
 		}
 		downlinkMeasured = true
+
+		result.BBCongestionDownlink = downCC.value()
 
 		result.BytesReceived = dlBytes.Load()
 		result.BBThreadsDownlink = int(pool.started.Load())
@@ -821,12 +881,16 @@ func loadAckDeadline(ctx context.Context) time.Time {
 	return deadline
 }
 
-func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestRequest, buf []byte, add func(int64)) error {
+// tcpUploadWorker pushes uplink load over one TCP/TLS connection until ctx
+// ends. The first worker of the phase records its socket's congestion
+// control into cc (nil: not collected).
+func (c *Client) tcpUploadWorker(ctx context.Context, testReq *common.TestRequest, buf []byte, add func(int64), cc *bbCongestionNote) error {
 	conn, err := c.dialLoadConn(testReq)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	cc.record(func() *common.CongestionControl { return common.LocalTCPCongestion(conn, common.CCSideClient) })
 
 	_ = json.NewEncoder(conn).Encode(map[string]any{
 		"type":     common.TCPTest,
@@ -902,7 +966,11 @@ func localIPToward(serverAddr string) net.IP {
 	return nil
 }
 
-func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequest, add func(int64)) error {
+// tcpDownloadWorker receives downlink load over one TCP/TLS connection in
+// the server's download mode until ctx ends. The first worker whose ready
+// ack decoded records the server's congestion control from it into cc
+// (nil: not collected).
+func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequest, add func(int64), cc *bbCongestionNote) error {
 	conn, err := c.dialLoadConn(testReq)
 	if err != nil {
 		return err
@@ -917,9 +985,13 @@ func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequ
 		"mode":     "download",
 	})
 
+	// Bound the reply wait even when a server accepts the connection but never
+	// answers.
 	var ack map[string]string
 	_ = conn.SetReadDeadline(loadAckDeadline(ctx))
-	_ = json.NewDecoder(conn).Decode(&ack)
+	if err := json.NewDecoder(conn).Decode(&ack); err == nil && ack["status"] != "" {
+		cc.record(func() *common.CongestionControl { return bbDownlinkCongestion(ack) })
+	}
 
 	buf := make([]byte, 64*1024)
 	for {

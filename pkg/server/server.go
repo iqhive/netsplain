@@ -636,6 +636,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	if testParams.UploadEOF {
 		ack["upload-eof"] = "true"
 	}
+	if testParams.Mode == "download" {
+		tcpCongestionAck(ack, common.LocalTCPCongestion(conn, common.CCSideServer))
+	}
 	if err := json.NewEncoder(conn).Encode(ack); err != nil {
 		iqlog.Errorf("Error sending acknowledgment: %v", err)
 		return
@@ -657,15 +660,16 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 				endTime := time.Now()
 				duration := time.Since(startTime).Seconds()
 				result := common.TestResult{
-					Type:       testParams.Type,
-					Size:       tcpParams.Size,
-					Parallel:   tcpParams.Parallel,
-					StartTime:  startTime,
-					EndTime:    endTime,
-					Duration:   duration,
-					BytesSent:  bytesSent,
-					MTUHint:    tcpParams.MTUHint,
-					ServerConn: diag.finish(conn),
+					Type:              testParams.Type,
+					Size:              tcpParams.Size,
+					Parallel:          tcpParams.Parallel,
+					StartTime:         startTime,
+					EndTime:           endTime,
+					Duration:          duration,
+					BytesSent:         bytesSent,
+					MTUHint:           tcpParams.MTUHint,
+					ServerConn:        diag.finish(conn),
+					CongestionControl: common.LocalTCPCongestion(conn, common.CCSideServer),
 				}
 				if fa := result.ServerConn.FastOpenAccepted; fa != nil {
 					result.FastOpenSuccessful = *fa

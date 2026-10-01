@@ -319,6 +319,7 @@ func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init qui
 		result.MaxThroughput = throughput
 	}
 
+	annotateQUICCongestion(common.QUICGoModule, common.DirectionUpload, &result)
 	if err := common.WriteResultFrame(stream, &result); err != nil {
 		iqlog.Errorf("Error sending test result: %v", err)
 		return nil
@@ -442,6 +443,7 @@ func (s *Server) quicDownloadPhase(stream *quic.Stream, br *bufio.Reader, remote
 	if len(acks.rtts) >= 2 {
 		result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(acks.rtts)
 	}
+	annotateQUICCongestion(common.QUICGoModule, common.DirectionDownload, &result)
 	_ = stream.SetWriteDeadline(time.Now().Add(quicDownloadWriteTimeout))
 	if err := common.WriteResultFrame(stream, &result); err != nil {
 		iqlog.Debugf("QUIC download result-frame write to %s failed: %v", remote, err)

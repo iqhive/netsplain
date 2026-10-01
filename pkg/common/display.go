@@ -877,6 +877,9 @@ func DisplayTCPResults(results []TestResult) {
 	displayTCPResultsTitled(tcpTableTitle, results)
 }
 
+// displayTCPResultsTitled renders the per-size TCP metrics table under the
+// given title; it is shared by the plain TCP, TCP Fast Open and TLS Fast
+// Open result groups.
 func displayTCPResultsTitled(title string, results []TestResult) {
 	if len(results) == 0 {
 		return
@@ -902,6 +905,7 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 		return columnCells(cols, func(c resultColumn) string { return getTTFBOrDash(getValue(*c.R)) })
 	}
 
+	// Create rows
 	var rows []TableRow
 
 	rows = append(rows, TableRow{
@@ -929,6 +933,11 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 			Metric: "TCP Send Buffer (KB)",
 			Data:   columnCells(cols, formatTCPSendBuffer),
 		})
+	}
+
+	showCongestion := hasCongestionInfo(cols)
+	if showCongestion {
+		rows = append(rows, congestionRow(cols))
 	}
 
 	rows = append(rows, TableRow{
@@ -962,6 +971,9 @@ func displayTCPResultsTitled(title string, results []TestResult) {
 
 	DisplayTable(title, headers, rows)
 	printDirectionNotes(cols, anyDown)
+	if showCongestion {
+		printCongestionNotes(cols, anyDown, "")
+	}
 
 	if len(results) > 0 {
 		r := results[0]
@@ -1107,8 +1119,16 @@ func DisplayQUICResults(results []TestResult) {
 		Data:   createJitterDataArray(func(r TestResult) float64 { return r.MaxJitter }),
 	})
 
+	showCongestion := hasCongestionInfo(cols)
+	if showCongestion {
+		rows = append(rows, congestionRow(cols))
+	}
+
 	DisplayTable("QUIC TEST RESULTS", headers, rows)
 	printDirectionNotes(cols, anyDown)
+	if showCongestion {
+		printCongestionNotes(cols, anyDown, "QUIC")
+	}
 
 	if len(results) > 0 {
 		r := results[0]
@@ -1398,6 +1418,7 @@ func DisplayMTUResults(results []TestResult) {
 	DisplayTable("MTU DISCOVERY RESULTS", headers, rows)
 }
 
+// DisplayBufferbloatResults creates a formatted table for Bufferbloat test results
 func DisplayBufferbloatResults(results []TestResult) {
 	if len(results) == 0 {
 		return
@@ -1457,6 +1478,10 @@ func DisplayBufferbloatResults(results []TestResult) {
 		Metric: "Packet Loss (%)",
 		Data:   []string{getPacketLossOrDash(result.BaselineLossPct), getPacketLossOrDash(result.DownlinkLoadedLossPct), getPacketLossOrDash(result.PacketLoss)},
 	})
+
+	if row, ok := bufferbloatCongestionRow(result); ok {
+		rows = append(rows, row)
+	}
 
 	if len(result.SuitabilityUnloaded) > 0 && len(result.SuitabilityLoaded) > 0 {
 		keys := []string{"web", "audio", "video_conf", "4k", "gaming"}

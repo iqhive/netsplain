@@ -245,6 +245,17 @@ func applyClientReceiveWindow(srv *common.TestResult, out tcpDownloadOutcome, ph
 		down.TCPRTORecoveryTime = srv.TCPRTORecoveryTime
 		down.TCPRetransmitMethod = srv.TCPRetransmitMethod
 		down.Aborted = srv.Aborted
+		down.CongestionControl = srv.CongestionControl
+	}
+
+	switch {
+	case down.CongestionControl == nil:
+		down.CongestionControl = oldServerTCPCongestion()
+
+	default:
+		cc := *down.CongestionControl
+		cc.Side = common.CCSideServer
+		down.CongestionControl = &cc
 	}
 	if !out.firstByte.IsZero() {
 		down.TimeToFirstByte = out.firstByte.Sub(phaseStart).Seconds() * 1000

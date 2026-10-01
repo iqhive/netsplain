@@ -289,3 +289,34 @@ func TestTestDuration(t *testing.T) {
 		t.Errorf("clamped: %v", got)
 	}
 }
+
+// The congestion-control readiness line: this host's default and the
+// server's from the probe, or why the server's is unknown.
+func TestDescribeCongestionReadiness(t *testing.T) {
+	local := common.CongestionHostInfo{Platform: "linux", Default: "cubic", Source: common.CCSourceSystemDefault, Available: []string{"reno", "cubic"}}
+	server := &common.CongestionHostInfo{Platform: "linux", Default: "bbr", Source: common.CCSourceSystemDefault, Available: []string{"reno", "cubic", "bbr"}}
+	cases := []struct {
+		name  string
+		probe *common.FastOpenProbe
+		want  string
+	}{
+		{"new server", &common.FastOpenProbe{Reachable: true, Server: &common.ServerInfo{Congestion: server}},
+			"client cubic (host default; available reno cubic); server bbr (host default; available reno cubic bbr)"},
+		{"legacy", &common.FastOpenProbe{Reachable: true, LegacyServer: true}, "client cubic (host default; available reno cubic); server unknown (older netsplain server)"},
+		{"no congestion info", &common.FastOpenProbe{Reachable: true, Server: &common.ServerInfo{}}, "client cubic (host default; available reno cubic); server unknown (it predates congestion reporting)"},
+		{"probe failed", &common.FastOpenProbe{Error: "connection refused"}, "client cubic (host default; available reno cubic); server unknown (probe failed)"},
+		{"not probed", nil, "client cubic (host default; available reno cubic); server not probed"},
+	}
+	for _, c := range cases {
+		if got := describeCongestionReadiness(local, c.probe); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+	windows := common.CongestionHostInfo{Platform: "windows", Default: "cubic", Source: common.CCSourceInferred, Detail: "Windows build 19045 default"}
+	if got := hostCongestionLabel(windows); got != "cubic? (inferred: Windows build 19045 default)" {
+		t.Errorf("windows: %q", got)
+	}
+	if got := hostCongestionLabel(common.CongestionHostInfo{Platform: "plan9", Source: common.CCSourceUnknown}); got != "unknown" {
+		t.Errorf("unknown platform: %q", got)
+	}
+}

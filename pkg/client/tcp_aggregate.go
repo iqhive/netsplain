@@ -11,6 +11,7 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 	var throughputs []float64
 	var latencies []float64
 	var ttfbs []float64
+	var ccs []*common.CongestionControl
 	receiverKnown := true
 
 	for i := range streams {
@@ -54,6 +55,7 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 		if total.Aborted == "" && r.Aborted != "" {
 			total.Aborted = r.Aborted
 		}
+		ccs = append(ccs, r.CongestionControl)
 	}
 
 	total.Type = testType
@@ -66,6 +68,8 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 
 	total.Duration = total.EndTime.Sub(total.StartTime).Seconds()
 	total.IntervalMetrics = intervals
+
+	total.CongestionControl = common.MergeCongestion(ccs)
 
 	aggregate := sumFloat64(throughputs)
 	if !receiverKnown {

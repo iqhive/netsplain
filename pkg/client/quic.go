@@ -440,6 +440,8 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	}
 
 	result.Direction = common.DirectionUpload
+
+	result.CongestionControl = quicUploadCongestion(common.QUICGoModule)
 	if !testReq.OneWay {
 		downloadCtx, downloadCancel := context.WithCancel(c.baseContext())
 		down, derr := runQUICDownloadLeg(downloadCtx, stream, ackReader, testReq, progressCallback)

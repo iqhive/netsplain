@@ -35,6 +35,10 @@ func (s *Server) serverInfo(conn *common.ServerConnInfo) *common.ServerInfo {
 		FastOpen:        common.ReadFastOpenHostInfo(),
 		Capabilities:    []string{common.CapServerConn},
 		Conn:            conn,
+		Congestion:      congestionHostInfo(),
+	}
+	if info.Congestion != nil {
+		info.Capabilities = append(info.Capabilities, common.CapCongestion)
 	}
 	if caps := s.caps.Load(); caps != nil {
 		info.FastOpenTCPListener = caps.fastOpenTCP

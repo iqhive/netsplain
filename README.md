@@ -19,6 +19,7 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **Result Export**: Human-readable CLI output and JSON export for automation
 - **TLS/SSL Encryption**: Secure testing with configurable certificates; servers listen for TLS by default
 - **TCP Fast Open diagnostics**: every TCP and TLS test dials with TCP Fast Open, reports per stream whether SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often
+- **Congestion control reporting**: each throughput leg names the congestion control algorithm of its sender (the client's on upload, the server's on download), read from the socket where the OS allows it, in the console tables and the JSON
 
 ## Features
 
@@ -237,6 +238,13 @@ Host-configuration problems (this host's or the server's `net.ipv4.tcp_fastopen`
 
 You can turn TCP Fast Open off with `--use-tcp-fast-open=false`.
 
+A second line, from the same probe, gives both hosts' congestion control configuration (the tables then show what each leg's socket actually used, see [Congestion control reporting](#congestion-control-reporting)):
+
+```
+Congestion control: client cubic (host default; available reno cubic); server bbr (host default; available reno cubic bbr)
+Congestion control: client cubic (host default; available reno cubic); server unknown (older netsplain server)
+```
+
 ### 3. API Usage
 ```bash
 # Start server via API
@@ -379,6 +387,45 @@ A mode that cannot run here (platform, privileges, missing server capabilities) 
 - Server-assisted evidence requires diagnostic replies; without them each trial costs about 1 s.
 - With TFO on by default, scheduled TCP jobs and API TCP tests use it too. Behind a middlebox that mishandles TFO a share of single-stream results can collapse below 1 Mbps; they are flagged `STALLED`, not hidden, so anomaly baselines may shift. Set `no_fast_open: true` per job to disable Fast Open for that job.
 - A server starting with the TLS listener generates one RSA-2048 key, shared with QUIC; use `--tls-listener=false` to skip it.
+
+## Congestion control reporting
+
+Congestion control only governs the sender, so each throughput leg reports the algorithm of its own sender: the **Up** column is the client's socket, the **Down** column the server's. The TCP, TCP Fast Open, TLS Fast Open and QUIC tables gain a `Congestion Control` row, and the bufferbloat table a `Load Congestion Control` row (TCP/TLS or QUIC load only):
+
+```
+│ TCP Send Buffer (KB)     │          2560 (OS default) │      4096 (server default) │
+│ Congestion Control       │             cubic (client) │               bbr (server) │
+...
+Congestion control: Up = client's sender, Down = server's
+```
+
+A footnote under the table explains any cell that needs it: `?` values, `mixed` legs (the streams of a `--parallel` run disagreed; the counts are listed), `unknown` values, and the QUIC library behind a QUIC cell.
+
+How each value is learnt (`source` in the JSON):
+
+| Source | Meaning | Where |
+|---|---|---|
+| `socket` | Read from the measuring socket with `getsockopt(TCP_CONGESTION)`; sees per-route, BPF and `setsockopt` overrides | Linux, FreeBSD (TCP and TLS) |
+| `system-default` | The host's configured default; shown as `cubic?` | macOS (`net.inet.tcp.use_newreno`, `l4s` sysctls) |
+| `inferred` | No query exists; derived from the OS build or the library version; shown with `?` | Windows (CUBIC from build 16299), QUIC downloads from older servers |
+| `library` | Fixed by the QUIC library at a reviewed version | QUIC (quic-go: NewReno) |
+| `unknown` | Nothing to go on; `detail` says why | other platforms, older servers |
+
+- **QUIC** libraries do not expose their controller. NetSplain reads the linked quic-go version from the binary's build info and looks it up in a reviewed table (the reviewed quic-go versions hard-code NewReno). A version outside the table is reported as `inferred`.
+- **Older servers** send no congestion control. TCP and TLS downloads then read `unknown (old server)`, a QUIC download `newreno? (server)` (inferred), even when the server really runs bbr.
+- **Bufferbloat**: a UDP load has no congestion control (NetSplain paces it) and reports none.
+- The per-address line before the TCP tests gives both hosts' configuration (see [TCP Fast Open readiness](#tcp-fast-open-readiness)); a server's probe reply carries it as `server-info.congestion`.
+
+JSON (`--json`, `--export-results`, the API): `congestion_control` on each leg (the top-level result is the upload, `download` the download), the raw per-stream names in `tcp_streams[].congestion_control` and `tcp_streams[].server.congestion_control`, and `bb_congestion_uplink` / `bb_congestion_downlink` on a bufferbloat result:
+
+```json
+"congestion_control": {"algorithm": "cubic", "side": "client", "source": "socket"},
+"download": {
+  "congestion_control": {"side": "server", "source": "unknown", "detail": "older server"}
+}
+```
+
+Limitations: macOS and Windows have no per-socket query, so their values are host defaults or inferences (an L4S/Prague or LEDBAT connection on macOS, or a Datacenter/DCTCP template on Windows, is not visible). Linux defaults are per network namespace, which is why the socket read is what each leg reports. QUIC values come from the library version, not a runtime query; there is no cwnd or state reporting (quic-go's qlog tracer would cost 10-15% of QUIC throughput). Trend CSV stores (`--store`) do not record congestion control.
 
 ## Examples
 

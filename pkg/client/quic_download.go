@@ -196,6 +196,8 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 	down.MinJitter, down.MeanJitter, down.MedianJitter, down.MaxJitter = srv.MinJitter, srv.MeanJitter, srv.MedianJitter, srv.MaxJitter
 	down.JitterP95, down.JitterP99 = srv.JitterP95, srv.JitterP99
 
+	down.CongestionControl = quicDownloadCongestion(common.QUICGoModule, srv)
+
 	mean := common.BytesToMbps(out.bytesReceived, window)
 	down.MeanThroughput = mean
 	switch {

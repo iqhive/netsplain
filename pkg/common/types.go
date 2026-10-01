@@ -106,6 +106,8 @@ type TestResult struct {
 	TCPSendBufferKB          int  `json:"tcp-send-buffer-kb,omitempty"`
 	TCPSendBufferIsOSDefault bool `json:"tcp-send-buffer-is-os-default,omitempty"`
 
+	CongestionControl *CongestionControl `json:"congestion_control,omitempty"`
+
 	MTU int `json:"mtu,omitempty"`
 
 	DNSLookupTime    float64 `json:"dns_lookup_time_ms,omitempty"`
@@ -185,6 +187,9 @@ type TestResult struct {
 	BBProtocolTest    string `json:"bb_protocol_test,omitempty"`
 	BBThreadsUplink   int    `json:"bb_threads_uplink,omitempty"`
 	BBThreadsDownlink int    `json:"bb_threads_downlink,omitempty"`
+
+	BBCongestionUplink   *CongestionControl `json:"bb_congestion_uplink,omitempty"`
+	BBCongestionDownlink *CongestionControl `json:"bb_congestion_downlink,omitempty"`
 
 	ECNECT0 uint64 `json:"ecn_ect0_packets,omitempty"`
 	ECNECT1 uint64 `json:"ecn_ect1_packets,omitempty"`

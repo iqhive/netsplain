@@ -1498,6 +1498,9 @@ func (m model) formatThroughputTableFor(testType common.TestType, results []comm
 		}
 	}
 
+	// The TCP and TLS tests dial with TCP Fast Open: one line names each
+	// size's outcome (only when a stream tried it, so other tables read as
+	// before).
 	var fo []string
 	for _, size := range orderedSizes(results) {
 		for _, r := range results {
@@ -1511,7 +1514,66 @@ func (m model) formatThroughputTableFor(testType common.TestType, results []comm
 		s.WriteString("Fast Open: " + strings.Join(fo, ", ") + "\n")
 	}
 
+	if line := congestionSummaryLine(testType, results); line != "" {
+		s.WriteString(line + "\n")
+	}
+
 	return s.String()
+}
+
+// congestionSummaryLine renders the legs' congestion control compactly:
+// one entry per size and leg ("Large Up cubic (client), Large Down bbr
+// (server)"), collapsed to "Up cubic (client), Down bbr (server)" when
+// several sizes agree per direction. Empty when no leg reported one.
+func congestionSummaryLine(testType common.TestType, results []common.TestResult) string {
+	type entry struct{ label, dir, cell string }
+	var entries []entry
+	anyCC := false
+	sizes := orderedSizes(results)
+	for _, size := range sizes {
+		for _, r := range results {
+			if r.Size != size {
+				continue
+			}
+			label := sizeRowLabel(testType, size)
+			entries = append(entries, entry{label, "Up", r.CongestionControl.Cell()})
+			anyCC = anyCC || r.CongestionControl != nil
+			if r.Download != nil {
+				entries = append(entries, entry{label, "Down", r.Download.CongestionControl.Cell()})
+				anyCC = anyCC || r.Download.CongestionControl != nil
+			}
+			break
+		}
+	}
+	if !anyCC {
+		return ""
+	}
+
+	perDir := map[string]string{}
+	uniform := len(sizes) > 1
+	var order []string
+	for _, e := range entries {
+		prev, seen := perDir[e.dir]
+		if !seen {
+			perDir[e.dir] = e.cell
+			order = append(order, e.dir)
+			continue
+		}
+		uniform = uniform && prev == e.cell
+	}
+	var parts []string
+	switch {
+	case uniform:
+		for _, dir := range order {
+			parts = append(parts, dir+" "+perDir[dir])
+		}
+
+	default:
+		for _, e := range entries {
+			parts = append(parts, e.label+" "+e.dir+" "+e.cell)
+		}
+	}
+	return "Congestion control: " + strings.Join(parts, ", ")
 }
 
 // formatThroughputRow merges the results of one size measured in one

@@ -1,4 +1,3 @@
-// Package server accepts measurement sessions and reports receiver-side results.
 package server
 
 import (
@@ -65,6 +64,8 @@ func (d *connDiag) finish(conn net.Conn) *common.ServerConnInfo {
 	if st, ok := common.ReadTCPKernelStats(conn); ok {
 		info.TCP = st
 	}
+
+	info.CongestionControl, _ = common.TCPSocketCongestion(conn)
 	if d.baseline != nil {
 		<-d.baseline
 		if delta := common.ReadHostCounters().Since(d.counters); delta != nil {

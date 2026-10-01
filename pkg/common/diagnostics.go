@@ -99,45 +99,80 @@ type DetectedProblem struct {
 	Investigate bool `json:"investigate"`
 }
 
+// TCPStreamDiag is the client's record of one TCP/TLS test connection's
+// upload leg: how it was dialled, the kernel's TCP_INFO at the end of the
+// upload, and the server's view of the same connection when the server
+// reports one. The plain TCP, TLS and dedicated Fast Open paths all fill it.
 type TCPStreamDiag struct {
+	// Stream is the connection index within the run (0-based).
 	Stream int  `json:"stream"`
 	TLS    bool `json:"tls,omitempty"`
-
+	// LocalAddr is the client's ip:port (before any NAT).
 	LocalAddr string `json:"local_addr,omitempty"`
-
+	// FastOpenAttempted: the stream dialled with TCP_FASTOPEN_CONNECT.
 	FastOpenAttempted bool `json:"fast_open_attempted,omitempty"`
-
+	// SYNData is the client kernel's verdict (TCPI_OPT_SYN_DATA) that the
+	// SYN carried data the server acknowledged; nil when unknown.
 	SYNData            *bool              `json:"syn_data,omitempty"`
 	FastOpenClientFail FastOpenClientFail `json:"fast_open_client_fail,omitempty"`
-
+	// SYNBytes is how many bytes were written before the handshake could
+	// have completed (the JSON request, or the TLS ClientHello): the SYN
+	// payload when SYNData is true.
 	SYNBytes int `json:"syn_bytes,omitempty"`
-
+	// ConnectMs is dial start to connect() returning (near zero for a TFO
+	// dial with a cached cookie: the SYN leaves with the first write);
+	// ReadyMs is dial start to the server's ready acknowledgement.
 	ConnectMs float64 `json:"connect_ms,omitempty"`
 	ReadyMs   float64 `json:"ready_ms,omitempty"`
-
+	// EarlyResponse marks SYN data answered within about one minimum RTT
+	// (SYNData && ReadyMs < 1.5 x MinRTT), potentially before the client's
+	// handshake ACK passes every middlebox.
 	EarlyResponse bool `json:"early_response,omitempty"`
-
+	// InitialSndWnd is the peer's receive window (tcpi_snd_wnd) right after
+	// the ready acknowledgement, the base of the stall fingerprint.
 	InitialSndWnd uint32 `json:"initial_snd_wnd,omitempty"`
-
+	// UploadMbps is this stream's upload rate as the client measured it.
 	UploadMbps float64 `json:"upload_mbps,omitempty"`
-
+	// Kernel is the client's TCP_INFO at the end of the upload leg (nil on
+	// platforms without TCP_INFO).
 	Kernel *TCPKernelStats `json:"kernel,omitempty"`
-
+	// CongestionControl is the client socket's algorithm at the end of the
+	// upload leg (TCP_CONGESTION; empty where the platform cannot read it).
+	CongestionControl string `json:"congestion_control,omitempty"`
+	// Server is the server's view of the connection (nil from servers that
+	// predate it).
 	Server *ServerConnInfo `json:"server,omitempty"`
-
+	// Stalled is set when the stream matched the TFO stall signature
+	// (classified by the client's detector); StallReason says which rule.
 	Stalled     bool   `json:"stalled,omitempty"`
 	StallReason string `json:"stall_reason,omitempty"`
 }
 
+// ServerConnInfo is a server's view of one accepted test connection,
+// returned in TestResult.ServerConn on the per-connection result and in
+// ServerInfo.Conn on a probe reply. It is what makes evidence robust behind
+// NAT: the SYN exactly as it arrived, the server kernel's TFO verdict and
+// its receive-side counters for the flow.
 type ServerConnInfo struct {
+	// ClientAddr is the client's ip:port as the server saw it (after NAT).
 	ClientAddr string `json:"client_addr,omitempty"`
-
+	// SYN is the client's SYN as received (TCP_SAVED_SYN on Linux); nil
+	// when the platform or kernel cannot save it.
 	SYN *SYNInfo `json:"syn,omitempty"`
-
+	// FastOpenAccepted is the server kernel's verdict that the SYN carried
+	// data it accepted; nil when unknown.
 	FastOpenAccepted *bool `json:"fast_open_accepted,omitempty"`
-
+	// TCP is the server's TCP_INFO for the connection at the end of the
+	// leg the result describes (nil when unavailable). Compare its
+	// DataSegsIn with the client's DataSegsOut for one-way loss.
 	TCP *TCPKernelStats `json:"tcp,omitempty"`
-
+	// CongestionControl is the server socket's algorithm (TCP_CONGESTION;
+	// empty where the platform cannot read it): the sender's algorithm of
+	// the connection's download leg.
+	CongestionControl string `json:"congestion_control,omitempty"`
+	// Host is how the server host's IP/TCP counters moved while the
+	// connection ran, separating "reached the server host but dropped by
+	// its own netfilter" from "lost on the path" (nil when unavailable).
 	Host *HostCounterDelta `json:"host,omitempty"`
 }
 
@@ -192,6 +227,8 @@ const (
 	CapSavedSYN = "saved-syn"
 
 	CapHostCounters = "host-counters"
+
+	CapCongestion = "congestion-control"
 )
 
 type ServerInfo struct {
@@ -204,8 +241,10 @@ type ServerInfo struct {
 	FastOpenTCPListener bool `json:"fast_open_tcp_listener"`
 	FastOpenTLSListener bool `json:"fast_open_tls_listener,omitempty"`
 
-	TLSPort      int      `json:"tls_port,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
+	TLSPort int `json:"tls_port,omitempty"`
+
+	Congestion   *CongestionHostInfo `json:"congestion,omitempty"`
+	Capabilities []string            `json:"capabilities,omitempty"`
 
 	Conn *ServerConnInfo `json:"conn,omitempty"`
 }

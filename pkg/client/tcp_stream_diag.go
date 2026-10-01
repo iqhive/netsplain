@@ -47,15 +47,41 @@ func captureTCPStreamDiag(conn net.Conn, stream int, dial tcpDialInfo, uploadMbp
 				d.EarlyResponse = d.ReadyMs < earlyResponseRTTs*float64(ks.MinRTTUs)/1000
 			}
 		}
+
+		d.CongestionControl, _ = common.TCPSocketCongestion(conn)
 	}
 	d.Stalled, d.StallReason = classifyStreamStall(&d)
 	return d
 }
 
+// applyStreamDiag captures the stream's diagnostics onto its upload
+// result (right after the result decoded, before any download leg):
+// TCPStreams holds the one stream, the server's view moves into it
+// (ServerConn is only the wire carrier), FastOpenAttempted says whether
+// the stream dialled with TFO and FastOpenSuccessful takes the client
+// kernel's verdict when there is one. Without one (no TCP_INFO on this
+// platform) a TFO stream keeps the server's verdict and a plain stream is
+// never reported as Fast Open.
+//
+// It also sets the upload leg's congestion control, always overwriting what
+// the server's frame decoded (the server is this leg's receiver): the
+// stream socket's algorithm, or the host default or inference where the
+// platform has no per-socket query (darwin, windows).
 func applyStreamDiag(result *common.TestResult, conn net.Conn, stream int, dial tcpDialInfo) {
 	diag := captureTCPStreamDiag(conn, stream, dial, result.MeanThroughput, result.ServerConn)
 	result.ServerConn = nil
 	result.TCPStreams = []common.TCPStreamDiag{diag}
+	switch {
+	case diag.CongestionControl != "":
+		result.CongestionControl = &common.CongestionControl{
+			Algorithm: diag.CongestionControl,
+			Side:      common.CCSideClient,
+			Source:    common.CCSourceSocket,
+		}
+
+	default:
+		result.CongestionControl = common.LocalTCPCongestion(conn, common.CCSideClient)
+	}
 	result.FastOpenAttempted = dial.FastOpen
 	switch {
 	case diag.SYNData != nil:

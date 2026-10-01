@@ -619,6 +619,8 @@ func runClient(cfg *config.Config) {
 
 			if shouldRun(common.TCPTest) || shouldRun(common.TCPFastOpenTest) || shouldRun(common.TLSFastOpenTest) {
 				printFastOpenReadiness(c, a.addr)
+
+				fmt.Printf("Congestion control: %s\n", describeCongestionReadiness(common.ReadCongestionHostInfo(), c.FastOpenProbeFor(a.addr)))
 			}
 
 			if shouldRun(common.TCPTest) {
@@ -1319,6 +1321,58 @@ func printFastOpenReadiness(c *client.Client, addr string) {
 	for _, w := range warnings {
 		fmt.Printf("  Warning: %s\n", w)
 	}
+}
+
+// describeCongestionReadiness is the per-address congestion-control line:
+// this host's default and the server's, from the startup probe's
+// ServerInfo.Congestion. The tables report what each leg's socket actually
+// used; this line is the configuration behind it.
+func describeCongestionReadiness(local common.CongestionHostInfo, probe *common.FastOpenProbe) string {
+	server := "server not probed"
+	switch {
+	case probe == nil:
+	case probe.LegacyServer:
+		server = "server unknown (older netsplain server)"
+	case probe.Server != nil && probe.Server.Congestion != nil:
+		server = "server " + hostCongestionLabel(*probe.Server.Congestion)
+	case probe.Server != nil:
+		server = "server unknown (it predates congestion reporting)"
+	case !probe.Reachable:
+		server = "server unknown (probe failed)"
+	}
+	return "client " + hostCongestionLabel(local) + "; " + server
+}
+
+// hostCongestionLabel renders one host's configuration, "cubic (host
+// default; available reno cubic)", with the "?" of the result cells when
+// the default is an inference.
+func hostCongestionLabel(h common.CongestionHostInfo) string {
+	alg := h.Default
+	switch {
+	case alg == "":
+		alg = "unknown"
+
+	case h.Source == common.CCSourceInferred:
+		alg += "?"
+	}
+	var parts []string
+	switch h.Source {
+	case common.CCSourceSystemDefault:
+		parts = append(parts, "host default")
+	case common.CCSourceInferred:
+		parts = append(parts, "inferred: "+h.Detail)
+	default:
+		if h.Detail != "" {
+			parts = append(parts, h.Detail)
+		}
+	}
+	if len(h.Available) > 0 {
+		parts = append(parts, "available "+strings.Join(h.Available, " "))
+	}
+	if len(parts) == 0 {
+		return alg
+	}
+	return alg + " (" + strings.Join(parts, "; ") + ")"
 }
 
 // noteFastOpenStall flags, right after a TCP/TLS test, streams whose TCP

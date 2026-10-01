@@ -127,6 +127,8 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 		result.Aborted = "write-stalled"
 	}
 	result.ServerConn = diag.finish(conn)
+
+	result.CongestionControl = common.LocalTCPCongestion(conn, common.CCSideServer)
 	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
 	if err := common.WriteResultFrame(conn, &result); err != nil {
 		iqlog.Debugf("TCP download result-frame write to %s failed: %v", conn.RemoteAddr(), err)
