@@ -371,6 +371,7 @@ func runClient(cfg *config.Config) {
 	summary.ServerQUICPort = cfg.QUICPort()
 	summary.StartTime = time.Now()
 
+	var savedCaptures []string
 	var testsEnd time.Time
 	var invElapsed, invBeforeTestsEnd time.Duration
 
@@ -493,6 +494,8 @@ func runClient(cfg *config.Config) {
 			firstResultForAddr := len(summary.Results)
 			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSServerPort(), cfg.DNSServerIP(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
+			var addrCapture string
+			var addrCaptureAuto bool
 			{
 				pcapPath := cfg.PCAPExport()
 				autoCapture := false
@@ -509,11 +512,14 @@ func runClient(cfg *config.Config) {
 					switch err := c.StartPCAPCapture(pcapPath, enabledTests); {
 					case err != nil:
 						logCaptureFailure(autoCapture, err)
+						discardFailedCapture(pcapPath, autoCapture)
+						pcapPath = ""
 
 					case cfg.Verbose():
 						fmt.Printf("Started PCAP capture to %s\n", pcapPath)
 					}
 				}
+				addrCapture, addrCaptureAuto = pcapPath, autoCapture
 			}
 
 			fmt.Println("\n--- Starting parallel low-bandwidth tests ---")
@@ -1041,6 +1047,9 @@ func runClient(cfg *config.Config) {
 					fmt.Printf("Stopped PCAP capture\n")
 				}
 			}
+			if saved := finishCapture(addrCapture, addrCaptureAuto); saved != "" {
+				savedCaptures = append(savedCaptures, describeSavedCapture(a.label+" packet capture", saved, addrCaptureAuto))
+			}
 		}
 	}
 
@@ -1069,6 +1078,10 @@ func runClient(cfg *config.Config) {
 			fmt.Printf("Investigations took another %.1f seconds\n", invElapsed.Seconds())
 		}
 		fmt.Println()
+	}
+
+	for _, line := range savedCaptures {
+		fmt.Println(line)
 	}
 
 	common.PrintInvestigationResults(summary.Problems, summary.Investigations)
@@ -1186,25 +1199,6 @@ func labelFastOpenResult(result *common.TestResult, fastOpenType common.TestType
 		return
 	}
 	iqlog.Warnf("%s test ran without Fast Open (unavailable or disabled); reporting it as a plain %s result", fastOpenType, result.Type)
-}
-
-func autoCapturePath(prefix string) string {
-	f, err := os.CreateTemp("", prefix+"*.pcap")
-	if err != nil {
-		iqlog.Debugf("automatic capture disabled: %v", err)
-		return ""
-	}
-	name := f.Name()
-	_ = f.Close()
-	return name
-}
-
-func logCaptureFailure(auto bool, err error) {
-	if auto {
-		iqlog.Debugf("Automatic PCAP capture skipped: %v", err)
-		return
-	}
-	iqlog.Errorf("Failed to start PCAP capture: %v", err)
 }
 
 // applyClientPort honours an explicit port in --client host:port. The port
