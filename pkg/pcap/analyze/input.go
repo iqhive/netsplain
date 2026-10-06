@@ -65,7 +65,7 @@ func FileInput(label string, paths ...string) Input {
 const (
 	indexSuffix = ".index.json"
 	// segmentSlack widens an index segment's packet times when matching a
-	// window, to allow for clock uncertainty.
+	// window, as the ring's pins do.
 	segmentSlack = 2 * time.Second
 )
 
@@ -394,7 +394,7 @@ func (p *pass) readFile(path string) error {
 		}
 		p.noteSnapLen(int(r.Snaplen()))
 		if r.Snaplen() == 0 {
-			r.SetSnaplen(4 * 65536)
+			r.SetSnaplen(pcap.FullSnapLen * 4)
 		}
 		if !rawLink {
 			lt = uint32(r.LinkType())

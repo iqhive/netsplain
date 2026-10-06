@@ -135,13 +135,17 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 		return
 	}
 
-	if l4proto != "tcp" || tcpHdr == nil || len(tcpHdr.Payload) == 0 {
+	if l4proto != "tcp" || tcpHdr == nil {
+		return
+	}
+	payloadLen := TCPPayloadLen(pkt, tcpHdr)
+	if payloadLen == 0 {
 		return
 	}
 
-	rtBytes := a.noteTCPSegment(srcIP, dstIP, srcPort, dstPort, tcpHdr)
+	rtBytes := a.noteTCPSegment(srcIP, dstIP, srcPort, dstPort, tcpHdr.Seq, uint32(payloadLen))
 	rt := rtBytes > 0
-	size := int64(len(tcpHdr.Payload))
+	size := int64(payloadLen)
 
 	switch phase {
 	case "baseline":
@@ -196,12 +200,10 @@ func (a *BufferbloatLossAnalyzer) flowMatchesPhase(phase, l4proto string, srcPor
 	return false
 }
 
-func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, dstPort uint16, tcpHdr *layers.TCP) int64 {
+func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, size uint32) int64 {
 	src, _ := netip.AddrFromSlice(srcIP)
 	dst, _ := netip.AddrFromSlice(dstIP)
 	key := flowKey{src: src.Unmap(), dst: dst.Unmap(), sport: srcPort, dport: dstPort}
-	seq := tcpHdr.Seq
-	size := uint32(len(tcpHdr.Payload))
 	end := seq + size
 
 	last, ok := a.lastSeq[key]

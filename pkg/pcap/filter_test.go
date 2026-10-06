@@ -151,6 +151,8 @@ func TestGenerateAutoFilterUnspecifiedMappedIPv4(t *testing.T) {
 	}
 }
 
+// GenerateCaptureFilter handles per-protocol ports, including TLS,
+// bufferbloat, QoS and MTU. GenerateAutoFilter delegates to it.
 func TestGenerateCaptureFilter(t *testing.T) {
 	ports := FilterOptions{TCPPort: 5201, TLSPort: 5443, UDPPort: 5202, QUICPort: 6121}
 	with := func(addr string, tests ...string) FilterOptions {
@@ -211,6 +213,18 @@ func TestGenerateCaptureFilter(t *testing.T) {
 		{name: "mapped unspecified adds no host clause", opts: with("::ffff:0.0.0.0", "tcp"), want: "tcp port 5201"},
 		{name: "hostname adds no host clause", opts: with("server.example", "tcp"), want: "tcp port 5201"},
 		{name: "host only", opts: with("192.0.2.1"), want: "host 192.0.2.1"},
+
+		{
+			name: "dns has its own host and is ORed on",
+			opts: FilterOptions{TCPPort: 5201, DNSPort: 53, DNSServerAddr: "8.8.8.8", ServerAddr: "192.0.2.1", EnabledTests: []string{"tcp", "dns"}},
+			want: "((tcp port 5201) and (host 192.0.2.1)) or (port 53 and host 8.8.8.8)",
+		},
+		{
+			name: "dns to a hostname has no host clause",
+			opts: FilterOptions{UDPPort: 5201, DNSPort: 5353, DNSServerAddr: "dns.example", EnabledTests: []string{"udp", "dns"}},
+			want: "(udp port 5201) or (port 5353)",
+		},
+		{name: "dns only", opts: FilterOptions{DNSPort: 53, DNSServerAddr: "[2001:db8::53]", EnabledTests: []string{"dns"}}, want: "port 53 and host 2001:db8::53"},
 
 		{name: "no tests", opts: with(""), want: "tcp or udp"},
 		{name: "unknown tests", opts: with("", "dns", "http"), want: "tcp or udp"},

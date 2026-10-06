@@ -279,6 +279,8 @@ func TestPacketCaptureStopReleasesFileOnFlushError(t *testing.T) {
 	}
 }
 
+// The pcap header snaplen must equal the live capture device's FullSnapLen
+// so file metadata describes the actual packet truncation limit.
 func TestPacketCaptureFileHeaderSnapLen(t *testing.T) {
 	tempFile := filepath.Join(t.TempDir(), "snaplen.pcap")
 
@@ -307,10 +309,10 @@ func TestPacketCaptureFileHeaderSnapLen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to read pcap header: %v", err)
 	}
-	if captureSnapLen != 65536 {
-		t.Fatalf("captureSnapLen = %d, want 65536", captureSnapLen)
+	if FullSnapLen != 65536 {
+		t.Fatalf("FullSnapLen = %d, want 65536", FullSnapLen)
 	}
-	if got := r.Snaplen(); got != captureSnapLen {
-		t.Fatalf("file header snaplen = %d, want %d", got, captureSnapLen)
+	if got := r.Snaplen(); got != FullSnapLen {
+		t.Fatalf("file header snaplen = %d, want %d", got, FullSnapLen)
 	}
 }

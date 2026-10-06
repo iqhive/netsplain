@@ -216,7 +216,7 @@ func TestRingRollsOverByTime(t *testing.T) {
 
 // writeSegments writes count segments of one 1000-byte packet each (with a
 // 1500-byte segment size every packet starts a new segment), ten seconds
-// apart, starting at start.
+// apart (beyond the pin margin), starting at start.
 func writeSegments(t *testing.T, pc *PacketCapture, firstID, count int, start time.Time) {
 	t.Helper()
 	for i := 0; i < count; i++ {
@@ -230,7 +230,7 @@ const testSegBytes = 1040
 // Over budget, the oldest segments go first and the newest stay.
 func TestRingEvictsOldestFirst(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes, PinnedBudgetBytes: 1})
 	writeSegments(t, pc, 0, 10, testEpoch)
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
@@ -249,6 +249,99 @@ func TestRingEvictsOldestFirst(t *testing.T) {
 	}
 }
 
+// A pinned segment survives eviction; the pin is in the index with its
+// class and reason.
+func TestRingPinSurvivesEviction(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes, PinnedBudgetBytes: 2 * testSegBytes})
+	writeSegments(t, pc, 0, 3, testEpoch)
+
+	pc.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "investigation trial from 192.0.2.1:40000")
+	writeSegments(t, pc, 3, 10, testEpoch.Add(time.Hour))
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	idx := mustIndex(t, pc)
+	var pinned []string
+	for _, s := range idx.Segments {
+		if s.Pinned != "" {
+			pinned = append(pinned, fmt.Sprintf("%d:%s:%s", s.Seq, s.Pinned, s.PinReason))
+		}
+	}
+	want := "2:investigation:investigation trial from 192.0.2.1:40000"
+	if got := strings.Join(pinned, ","); got != want {
+		t.Fatalf("pinned %s\nwant %s", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, idx.Segments[0].File)); err != nil || idx.Segments[0].Seq != 2 {
+		t.Errorf("pinned segment %s was removed: %v", idx.Segments[0].File, err)
+	}
+	for _, seq := range []int{1, 3} {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%s_%06d.pcap", idx.Set, seq))); !os.IsNotExist(err) {
+			t.Errorf("unpinned segment %d, older than the newest, should have been evicted (%v)", seq, err)
+		}
+	}
+	// The budget still holds: the pinned one plus the newest unpinned.
+	var total int64
+	for _, s := range idx.Segments {
+		total += s.Bytes
+	}
+	if total > 4*testSegBytes {
+		t.Errorf("ring holds %d bytes, budget %d", total, 4*testSegBytes)
+	}
+}
+
+// When pinned bytes exceed their budget, the weakest class goes first and
+// within a class the oldest: an investigation pin outlives newer loss pins.
+func TestRingPinnedBudgetDropsWeakestOldest(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 10 * testSegBytes, PinnedBudgetBytes: 3 * testSegBytes})
+	writeSegments(t, pc, 0, 1, testEpoch)
+	pc.Pin(testEpoch, testEpoch, PinInvestigation, "trial")
+	for i := 1; i <= 4; i++ {
+		ts := testEpoch.Add(time.Duration(i) * time.Minute)
+		writeSegments(t, pc, i, 1, ts)
+		pc.Pin(ts, ts, PinLoss, fmt.Sprintf("loss %d", i))
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range mustIndex(t, pc).Segments {
+		got = append(got, fmt.Sprintf("%d=%s", s.Seq, s.Pinned))
+	}
+	want := "1=investigation,2=,3=,4=loss,5=loss"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("pins %s, want %s", strings.Join(got, ","), want)
+	}
+}
+
+// A pin whose packets are still buffered in memory pins the segment those
+// packets open later.
+func TestRingPinAppliesToSegmentsWrittenLater(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes})
+	writeSegments(t, pc, 0, 2, testEpoch)
+	pinAt := testEpoch.Add(time.Hour)
+	pc.Pin(pinAt, pinAt.Add(time.Second), PinInvestigation, "problem")
+
+	capture(t, pc, 100, 1000, pinAt.Add(500*time.Millisecond))
+	writeSegments(t, pc, 200, 8, testEpoch.Add(2*time.Hour))
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, s := range mustIndex(t, pc).Segments {
+		if s.Pinned != "" {
+			ids, _ := readPcap(t, filepath.Join(dir, s.File))
+			found = len(ids) == 1 && ids[0] == 100
+		}
+	}
+	if !found {
+		t.Fatal("the segment written after the pin was not pinned or not kept")
+	}
+}
+
+// A capture that recorded nothing leaves nothing behind.
 func TestRingEmptyCaptureLeavesNoFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "captures")
 	pc := startRing(t, dir, RotationConfig{})
@@ -316,7 +409,7 @@ func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 }
 
 // Packets captured concurrently while segments roll over, the periodic
-// sync runs are all written exactly once.
+// sync runs and pins arrive are all written exactly once.
 func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 	dir := t.TempDir()
 	pc := startRing(t, dir, RotationConfig{SegmentBytes: 16 << 10, BudgetBytes: 1 << 30})
@@ -347,6 +440,7 @@ func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 			default:
 			}
 			pc.syncRing(time.Now())
+			pc.Pin(time.Now().Add(-time.Millisecond), time.Now(), PinLoss, "test")
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -376,6 +470,92 @@ func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 	}
 	if n, _ := pc.GetStats(); n != writers*perWriter {
 		t.Fatalf("GetStats counts %d packets", n)
+	}
+}
+
+// The budget spans runs: a later capture adopts a finished earlier set,
+// evicts its unpinned segments before its own, keeps its pins and rewrites
+// its index; single-file captures retain the newest three and are
+// then the first to be evicted. A live set of another capture, other
+// prefixes and symlinks are left alone.
+func TestRingAdoptsEarlierRuns(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: 6 * testSegBytes, PinnedBudgetBytes: 2 * testSegBytes}
+
+	for i := 0; i < 5; i++ {
+		writeAgedFile(t, filepath.Join(dir, fmt.Sprintf("netsplain_server_%d.pcap", 1000+i)), 100, time.Duration(10-i)*time.Hour)
+	}
+	writeAgedFile(t, filepath.Join(dir, "netsplain_client_ipv4_77.pcap"), 100, 10*time.Hour)
+	linked := os.Symlink(filepath.Join(dir, "netsplain_client_ipv4_77.pcap"), filepath.Join(dir, "netsplain_server_55.pcap")) == nil
+
+	first := startRing(t, dir, rot)
+	writeSegments(t, first, 0, 3, testEpoch)
+	first.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "trial")
+	if err := first.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	firstIdx := mustIndex(t, first)
+
+	live := startRing(t, dir, RotationConfig{Prefix: rot.Prefix, SegmentBytes: 1500, BudgetBytes: 1 << 30})
+	writeSegments(t, live, 500, 2, testEpoch.Add(30*time.Minute))
+	liveSum := live.RingSummary()
+
+	legacyLeft := 0
+	for i := 0; i < 5; i++ {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("netsplain_server_%d.pcap", 1000+i))); err == nil {
+			legacyLeft++
+		}
+	}
+	if legacyLeft != 3 {
+		t.Fatalf("%d legacy captures left after the first run, want the newest 3", legacyLeft)
+	}
+
+	second := startRing(t, dir, rot)
+	writeSegments(t, second, 100, 5, testEpoch.Add(time.Hour))
+	if err := second.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 5; i++ {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("netsplain_server_%d.pcap", 1000+i))); err == nil {
+			t.Errorf("legacy capture %d survived although the ring needed room", 1000+i)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "netsplain_client_ipv4_77.pcap")); err != nil {
+		t.Error("another prefix's capture was removed")
+	}
+	if linked {
+		if _, err := os.Lstat(filepath.Join(dir, "netsplain_server_55.pcap")); err != nil {
+			t.Error("a symlink under a capture name was removed")
+		}
+	}
+
+	liveSet := strings.TrimSuffix(filepath.Base(liveSum.IndexPath), indexSuffix)
+	liveFiles := 0
+	for _, f := range segmentFiles(t, dir) {
+		if strings.HasPrefix(filepath.Base(f), liveSet+"_") {
+			liveFiles++
+		}
+	}
+	if liveFiles != 2 {
+		t.Fatalf("the live set has %d segment files left, want 2", liveFiles)
+	}
+
+	idx, err := ReadRingIndex(first.RingSummary().IndexPath)
+	if err != nil {
+		t.Fatalf("run 1 index: %v", err)
+	}
+	if len(idx.Segments) != 1 || idx.Segments[0].Seq != 2 || idx.Segments[0].Pinned != "investigation" || !idx.Closed {
+		t.Fatalf("run 1 index after eviction: %+v (was %+v)", idx.Segments, firstIdx.Segments)
+	}
+	if _, err := os.Stat(filepath.Join(dir, idx.Segments[0].File)); err != nil {
+		t.Fatal("run 1's pinned segment was removed")
+	}
+	if sum := second.RingSummary(); sum.Earlier != 1 || sum.Segments+sum.Earlier > 6 {
+		t.Fatalf("run 2 summary %+v", sum)
+	}
+	if err := live.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -442,11 +622,11 @@ func TestRotationNamesAndDefaults(t *testing.T) {
 		t.Error("a legacy name parsed as a segment")
 	}
 
-	c := RotationConfig{SegmentBytes: 1, BudgetBytes: 1}.normalized()
-	if c.SegmentBytes != minSegmentBytes || c.BudgetBytes != 2*minSegmentBytes || c.RotateInterval <= 0 || c.Dir == "" {
+	c := RotationConfig{SegmentBytes: 1, BudgetBytes: 1, PinnedBudgetBytes: 1 << 40}.normalized()
+	if c.SegmentBytes != minSegmentBytes || c.BudgetBytes != 2*minSegmentBytes || c.PinnedBudgetBytes != minSegmentBytes || c.RotateInterval <= 0 || c.Dir == "" {
 		t.Errorf("normalized %+v", c)
 	}
-	if d := DefaultServerRotation().normalized(); d != (RotationConfig{Dir: os.TempDir(), Prefix: "netsplain_server_", SegmentBytes: 32 << 20, BudgetBytes: 256 << 20, RotateInterval: 5 * time.Minute}) {
+	if d := DefaultServerRotation().normalized(); d != (RotationConfig{Dir: os.TempDir(), Prefix: "netsplain_server_", SegmentBytes: 32 << 20, BudgetBytes: 256 << 20, PinnedBudgetBytes: 128 << 20, RotateInterval: 5 * time.Minute}) {
 		t.Errorf("server defaults changed by normalization: %+v", d)
 	}
 }

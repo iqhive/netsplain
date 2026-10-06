@@ -100,7 +100,15 @@ func anyColumn(cols []resultColumn, pred func(r TestResult) bool) bool {
 	return false
 }
 
+// printDirectionNotes prints what belongs under a results table: a warning
+// per leg whose packet capture may have limited it (any table), then, for
+// a table with download columns, one footnote per failed download naming
+// the size and the error and the footer that says which way each column
+// measured.
 func printDirectionNotes(cols []resultColumn, anyDown bool) {
+	for _, line := range capturePressureLines(cols, anyDown) {
+		fmt.Println(line)
+	}
 	for _, c := range cols {
 		if c.Failed != "" {
 			fmt.Printf("%s download: failed (%s)\n", sizeLabel(c.Size), c.Failed)
@@ -169,4 +177,24 @@ func sizeLabel(size TestSize) string {
 		return "Large"
 	}
 	return string(size)
+}
+
+// capturePressureLines are the warnings under a results table, one per
+// column and capture (client's, server's) that may have limited the leg:
+// "! Large Down: Packet capture may be limiting throughput: ...".
+func capturePressureLines(cols []resultColumn, anyDown bool) []string {
+	var lines []string
+	for _, c := range cols {
+		if c.R == nil {
+			continue
+		}
+		label := sizeLabel(c.Size)
+		if anyDown {
+			label += " " + directionWord(c.Dir)
+		}
+		for _, p := range c.R.CapturePressure {
+			lines = append(lines, fmt.Sprintf("! %s: %s", label, p.Note))
+		}
+	}
+	return lines
 }

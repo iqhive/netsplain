@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/google/gopacket"
 )
 
 // StopLiveCapture must be safe to call more than once.
@@ -87,58 +85,6 @@ func TestFilterNeedsLoopback(t *testing.T) {
 			t.Errorf("filterNeedsLoopback(%q) = %v, want %v", tc.filter, got, tc.want)
 		}
 	}
-}
-
-func TestDrainPackets(t *testing.T) {
-	t.Run("nil channel", func(t *testing.T) {
-		done := make(chan struct{})
-		go func() {
-			drainPackets(nil, time.Minute)
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("drainPackets(nil) did not return")
-		}
-	})
-
-	t.Run("unblocks producer and returns on close", func(t *testing.T) {
-		ch := make(chan gopacket.Packet, 1000)
-		producerDone := make(chan struct{})
-		go func() {
-			defer close(producerDone)
-			defer close(ch)
-			for i := 0; i < 5000; i++ {
-				ch <- gopacket.NewPacket(nil, gopacket.LayerTypeZero, gopacket.Default)
-			}
-		}()
-
-		done := make(chan struct{})
-		go func() {
-			drainPackets(ch, time.Minute)
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatal("drainPackets did not return after the producer closed the channel")
-		}
-		select {
-		case <-producerDone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("producer stayed blocked on a full channel")
-		}
-	})
-
-	t.Run("bounded by timeout", func(t *testing.T) {
-		ch := make(chan gopacket.Packet)
-		start := time.Now()
-		drainPackets(ch, 50*time.Millisecond)
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Fatalf("drainPackets ignored its timeout: took %v", elapsed)
-		}
-	})
 }
 
 // StopLiveCapture on a capture that never started (no handle, no capture

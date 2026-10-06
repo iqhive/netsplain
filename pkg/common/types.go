@@ -107,6 +107,10 @@ type TestResult struct {
 	TCPSendBufferIsOSDefault bool `json:"tcp-send-buffer-is-os-default,omitempty"`
 
 	CongestionControl *CongestionControl `json:"congestion_control,omitempty"`
+	// CapturePressure is set on a leg during which a packet capture, the
+	// client's or the server's (one entry per side), may have limited the
+	// throughput (see capture_pressure.go).
+	CapturePressure []CapturePressure `json:"capture_pressure,omitempty"`
 
 	MTU int `json:"mtu,omitempty"`
 

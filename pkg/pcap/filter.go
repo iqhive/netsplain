@@ -6,19 +6,49 @@ import (
 	"strings"
 )
 
+// FilterOptions describes the traffic an automatically generated capture
+// filter must include.
 type FilterOptions struct {
+	// TCPPort, TLSPort, UDPPort and QUICPort are the server ports the tests
+	// talk to. A zero port is unknown and produces no clause.
 	TCPPort  int
 	TLSPort  int
 	UDPPort  int
 	QUICPort int
-
+	// DNSPort and DNSServerAddr are the DNS test's server (--dns-server-port,
+	// --dns-server-ip), used when the dns test is enabled. The DNS server is
+	// not the netsplain server, so its clause carries its own host clause
+	// (none when DNSServerAddr is not an IP literal) and is ORed with the
+	// rest of the filter instead of being restricted to ServerAddr.
+	DNSPort       int
+	DNSServerAddr string
+	// ServerAddr restricts the capture to one peer when it is an IP literal
+	// (optionally bracketed, optionally with a :port). Hostnames, empty
+	// strings and unspecified addresses (0.0.0.0, ::) add no clause.
 	ServerAddr string
-
+	// EnabledTests lists the test types (common.TestType strings) whose
+	// traffic must be captured.
 	EnabledTests []string
 }
 
+// GenerateCaptureFilter builds a BPF filter that captures the traffic of every
+// enabled test:
+//
+//   - tcp, tcp_fastopen, bufferbloat: tcp port TCPPort
+//   - tls_fastopen, bufferbloat and any other test naming tls: tcp port
+//     TLSPort, or tcp port TCPPort when no TLS port is known (the TLS
+//     FastOpen client falls back to the TCP port the same way)
+//   - udp, qos, mtu, bufferbloat: udp port UDPPort
+//   - quic, bufferbloat: udp port QUICPort
+//   - dns: port DNSPort (UDP and TCP) to DNSServerAddr
+//
+// Identical clauses are emitted once, in the order tcp, tls, udp, quic.
+// The port clauses are combined with a "host" clause for
+// ServerAddr when it names a concrete peer; the DNS clause is then ORed on.
+// When no clause applies the filter falls back to "tcp or udp" so a capture
+// is never silently empty.
 func GenerateCaptureFilter(opts FilterOptions) string {
-	var wantTCP, wantTLS, wantUDP, wantQUIC bool
+	var wantTCP, wantTLS, wantUDP, wantQUIC, wantDNS bool
 	for _, test := range opts.EnabledTests {
 		switch test {
 		case "tcp", "tcp_fastopen":
@@ -29,6 +59,8 @@ func GenerateCaptureFilter(opts FilterOptions) string {
 			wantUDP = true
 		case "quic":
 			wantQUIC = true
+		case "dns":
+			wantDNS = true
 		case "bufferbloat":
 
 			wantTCP, wantTLS, wantUDP, wantQUIC = true, true, true, true
@@ -70,13 +102,31 @@ func GenerateCaptureFilter(opts FilterOptions) string {
 	ports := strings.Join(clauses, " or ")
 	host := filterHost(opts.ServerAddr)
 
+	var server string
 	switch {
 	case ports != "" && host != "":
-		return fmt.Sprintf("(%s) and (host %s)", ports, host)
+		server = fmt.Sprintf("(%s) and (host %s)", ports, host)
 	case host != "":
-		return "host " + host
+		server = "host " + host
 	case ports != "":
-		return ports
+		server = ports
+	}
+
+	dns := ""
+	if wantDNS && opts.DNSPort > 0 {
+		dns = fmt.Sprintf("port %d", opts.DNSPort)
+		if h := filterHost(opts.DNSServerAddr); h != "" {
+			dns = fmt.Sprintf("port %d and host %s", opts.DNSPort, h)
+		}
+	}
+
+	switch {
+	case server != "" && dns != "":
+		return fmt.Sprintf("(%s) or (%s)", server, dns)
+	case server != "":
+		return server
+	case dns != "":
+		return dns
 	default:
 		return "tcp or udp"
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	"github.com/iqhive/netsplain/pkg/pcap"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 )
 
@@ -22,7 +23,7 @@ var DefaultStart = time.Date(2025, 1, 1, 7, 0, 0, 0, time.UTC)
 // Option configures a Capture.
 type Option func(*Capture)
 
-// WithSnapLen sets the snapshot length (default 128).
+// WithSnapLen sets the snapshot length (default pcap.HeaderSnapLen, 128).
 func WithSnapLen(n int) Option { return func(c *Capture) { c.snap = n } }
 
 // WithLinkType sets the link type: Ethernet (default), LinuxSLL, Raw or
@@ -79,7 +80,7 @@ type Capture struct {
 // New starts an empty capture.
 func New(t testing.TB, opts ...Option) *Capture {
 	t.Helper()
-	c := &Capture{t: t, snap: 128, link: uint32(layers.LinkTypeEthernet), now: DefaultStart}
+	c := &Capture{t: t, snap: pcap.HeaderSnapLen, link: uint32(layers.LinkTypeEthernet), now: DefaultStart}
 	for _, o := range opts {
 		o(c)
 	}

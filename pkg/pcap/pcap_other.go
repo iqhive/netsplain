@@ -2,7 +2,12 @@
 
 package pcap
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+
+	"github.com/iqhive/netsplain/pkg/common"
+)
 
 type LiveCapture struct {
 	*PacketCapture
@@ -45,6 +50,11 @@ func (lc *LiveCapture) StartLiveCapture() error {
 // StopLiveCapture closes the underlying packet capture.
 func (lc *LiveCapture) StopLiveCapture() error {
 	return lc.Stop()
+}
+
+// CaptureLoad reports nothing: there is no live capture on this platform.
+func (lc *LiveCapture) CaptureLoad(from, to time.Time) (common.CaptureLoad, bool) {
+	return common.CaptureLoad{}, false
 }
 
 // GenerateAutoFilter is the pre-TLS-port entry point kept for existing

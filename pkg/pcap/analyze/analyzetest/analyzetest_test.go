@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/gopacket/pcapgo"
+	"github.com/iqhive/netsplain/pkg/pcap"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/analyzetest"
 )
@@ -42,7 +43,7 @@ func TestTSOSegmentIsWrittenHeadersOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Snaplen() != 128 {
+			if r.Snaplen() != pcap.HeaderSnapLen {
 				t.Fatalf("snaplen %d", r.Snaplen())
 			}
 			var last []byte
@@ -54,8 +55,8 @@ func TestTSOSegmentIsWrittenHeadersOnly(t *testing.T) {
 				}
 				last, length = data, ci.Length
 			}
-			if len(last) != 128 {
-				t.Fatalf("data record holds %d bytes, want %d", len(last), 128)
+			if len(last) != pcap.HeaderSnapLen {
+				t.Fatalf("data record holds %d bytes, want %d", len(last), pcap.HeaderSnapLen)
 			}
 			ipHdr := 20
 			if tc.client.Addr().Is6() {

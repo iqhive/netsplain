@@ -3,13 +3,19 @@
 package pcap
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
 )
 
@@ -21,14 +27,16 @@ func LiveCaptureSupported() bool { return true }
 
 type LiveCapture struct {
 	*PacketCapture
-	handle       *pcap.Handle
-	packetSource *gopacket.PacketSource
+	handle *pcap.Handle
 
-	packets  <-chan gopacket.Packet
+	linkType layers.LinkType
 	stopChan chan bool
 
 	stopOnce   sync.Once
 	handleOnce sync.Once
+
+	handleMu     sync.Mutex
+	handleClosed bool
 
 	loopDone chan struct{}
 	started  bool
@@ -37,6 +45,9 @@ type LiveCapture struct {
 	observers   []PacketObserver
 
 	deviceName string
+
+	loopTID  atomic.Int32
+	pressure *pressureMonitor
 }
 
 const pcapReadTimeout = 100 * time.Millisecond
@@ -68,14 +79,22 @@ func (lc *LiveCapture) AddObserver(obs PacketObserver) {
 	lc.observersMu.Unlock()
 }
 
-func (lc *LiveCapture) notifyObservers(packet gopacket.Packet) bool {
+func (lc *LiveCapture) notifyObservers(data []byte, ci gopacket.CaptureInfo) bool {
 	lc.observersMu.RLock()
 	observers := lc.observers
 	lc.observersMu.RUnlock()
+	if len(observers) == 0 {
+		return false
+	}
+	packet := gopacket.NewPacket(data, lc.linkType, gopacket.DecodeOptions{Lazy: true, NoCopy: true})
+	md := packet.Metadata()
+	md.CaptureInfo = ci
+
+	md.Truncated = md.Truncated || ci.CaptureLength < ci.Length
 	for _, obs := range observers {
 		obs.Observe(packet)
 	}
-	return len(observers) > 0
+	return true
 }
 
 func (lc *LiveCapture) openDevice() (*pcap.Handle, string, error) {
@@ -101,7 +120,7 @@ func (lc *LiveCapture) openDevice() (*pcap.Handle, string, error) {
 
 	var lastErr error
 	for _, name := range candidates {
-		handle, err := pcap.OpenLive(name, captureSnapLen, true, pcapReadTimeout)
+		handle, err := pcap.OpenLive(name, int32(lc.config.snapLen()), true, pcapReadTimeout)
 		if err == nil {
 			return handle, name, nil
 		}
@@ -177,22 +196,37 @@ func (lc *LiveCapture) StartLiveCapture() error {
 	lc.mutex.Unlock()
 
 	lc.handle = handle
-	lc.packetSource = gopacket.NewPacketSource(handle, handle.LinkType())
-
-	lc.packetSource.DecodeOptions = gopacket.DecodeOptions{Lazy: true, NoCopy: true}
-	lc.packets = lc.packetSource.Packets()
+	lc.linkType = handle.LinkType()
 
 	go lc.captureLoop()
+	lc.pressure = startPressureMonitor(lc.pressureSample)
 
 	return nil
 }
 
 func (lc *LiveCapture) closeHandle() {
 	lc.handleOnce.Do(func() {
+		lc.handleMu.Lock()
+		defer lc.handleMu.Unlock()
+		lc.handleClosed = true
 		if lc.handle != nil {
 			lc.handle.Close()
 		}
 	})
+}
+
+func (lc *LiveCapture) kernelStats() (received, dropped uint32, ok bool) {
+	lc.handleMu.Lock()
+	defer lc.handleMu.Unlock()
+	if lc.handleClosed || lc.handle == nil {
+		return 0, 0, false
+	}
+	st, err := lc.handle.Stats()
+	if err != nil || st == nil {
+		return 0, 0, false
+	}
+
+	return uint32(st.PacketsReceived), uint32(st.PacketsDropped), true
 }
 
 func (lc *LiveCapture) StopLiveCapture() error {
@@ -207,13 +241,14 @@ func (lc *LiveCapture) StopLiveCapture() error {
 		}
 
 		time.Sleep(pcapReadTimeout + 50*time.Millisecond)
+		lc.pressure.stop()
+
 		lc.closeHandle()
 
 		select {
 		case <-lc.loopDone:
 		case <-time.After(drainTimeout):
 
-			drainPackets(lc.packets, time.Second)
 		}
 	})
 
@@ -222,36 +257,40 @@ func (lc *LiveCapture) StopLiveCapture() error {
 
 const drainTimeout = 5 * time.Second
 
-func drainPackets(ch <-chan gopacket.Packet, timeout time.Duration) {
-	if ch == nil {
-		return
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				return
-			}
-		case <-deadline.C:
-			return
-		}
-	}
-}
-
 func (lc *LiveCapture) captureLoop() {
 	defer close(lc.loopDone)
-	for packet := range lc.packets {
-		observed := lc.notifyObservers(packet)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	lc.loopTID.Store(int32(syscall.Gettid()))
+	for {
+		data, ci, err := lc.handle.ReadPacketData()
+		if err != nil {
+			if captureReadDone(err) {
+				return
+			}
+			if !captureReadRetry(err) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			continue
+		}
+		observed := lc.notifyObservers(data, ci)
 
-		if err := lc.capturePacketOwned(packet.Data(), packet.Metadata().Timestamp); err != nil {
+		if err := lc.capturePacketOwned(data, ci.Timestamp, ci.Length); err != nil {
 			continue
 		}
 		if !observed && lc.FileFull() {
 			lc.closeHandle()
 		}
 	}
+}
+
+func captureReadDone(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, pcap.NextErrorNoMorePackets) || strings.Contains(err.Error(), "use of closed file")
+}
+
+func captureReadRetry(err error) bool {
+	return errors.Is(err, pcap.NextErrorTimeoutExpired) || errors.Is(err, syscall.EAGAIN)
 }
 
 func filterNeedsLoopback(filter string) bool {

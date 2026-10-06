@@ -15,7 +15,43 @@ import (
 	"bitbucket.org/iqhive/iqlog/v3"
 )
 
-// RotationConfig turns a capture into a rotating set of segments. Zero fields take DefaultServerRotation's values.
+// PinClass ranks why a segment is pinned. A higher class outlives a lower
+// one when the pinned budget overflows.
+type PinClass int
+
+const (
+	PinNone PinClass = iota
+	// PinLoss: per-connection evidence showed loss or a stall
+	// (retransmissions, RTOs, out-of-order arrivals, host drops).
+	PinLoss
+	// PinInvestigation: an investigation ran or a problem detector fired
+	// (an investigation trial on the server, a run with problems on the
+	// client).
+	PinInvestigation
+)
+
+func (c PinClass) String() string {
+	switch c {
+	case PinLoss:
+		return "loss"
+	case PinInvestigation:
+		return "investigation"
+	}
+	return ""
+}
+
+func parsePinClass(s string) PinClass {
+	switch s {
+	case "loss":
+		return PinLoss
+	case "investigation":
+		return PinInvestigation
+	}
+	return PinNone
+}
+
+// RotationConfig turns a capture into a rotating set of segments (see the
+// design notes above). Zero fields take DefaultServerRotation's values.
 type RotationConfig struct {
 	// Dir is where segments and the index go (default: os.TempDir()).
 	Dir string
@@ -26,19 +62,35 @@ type RotationConfig struct {
 	SegmentBytes int64
 	// BudgetBytes bounds all segments of the prefix together.
 	BudgetBytes int64
+	// PinnedBudgetBytes bounds the pinned segments.
+	PinnedBudgetBytes int64
 	// RotateInterval closes a segment whose first packet is this old.
 	RotateInterval time.Duration
 }
 
 // DefaultServerRotation is the server's automatic capture ring: a busy
 // server fills 32 MB in seconds, so 256 MB keeps the last few minutes of
-// tests.
+// tests plus up to 128 MB of pinned evidence.
 func DefaultServerRotation() RotationConfig {
 	return RotationConfig{
-		Prefix:         "netsplain_server_",
-		SegmentBytes:   32 << 20,
-		BudgetBytes:    256 << 20,
-		RotateInterval: 5 * time.Minute,
+		Prefix:            "netsplain_server_",
+		SegmentBytes:      32 << 20,
+		BudgetBytes:       256 << 20,
+		PinnedBudgetBytes: 128 << 20,
+		RotateInterval:    5 * time.Minute,
+	}
+}
+
+// DefaultClientRotation is a client family's automatic capture ring. The
+// budget spans runs, so a run with a problem keeps up to 64 MB of pinned
+// evidence while ordinary runs replace each other.
+func DefaultClientRotation() RotationConfig {
+	return RotationConfig{
+		Prefix:            "netsplain_client_",
+		SegmentBytes:      16 << 20,
+		BudgetBytes:       128 << 20,
+		PinnedBudgetBytes: 64 << 20,
+		RotateInterval:    5 * time.Minute,
 	}
 }
 
@@ -55,6 +107,11 @@ const (
 	// staleSetAge is when an unclosed set whose index was not refreshed
 	// counts as abandoned (its writer crashed) and is adopted.
 	staleSetAge = 3 * time.Hour
+	// pinMargin widens every pin: packet timestamps come from the kernel,
+	// pin intervals from the caller's clock reads around a connection.
+	pinMargin = 2 * time.Second
+	// maxPendingPins bounds the pins kept for segments not yet written.
+	maxPendingPins = 4096
 	// legacyCaptureKeep bounds the number of single-file automatic captures
 	// retained before ring-budget eviction.
 	legacyCaptureKeep = 3
@@ -88,6 +145,12 @@ func (c RotationConfig) normalized() RotationConfig {
 	if c.BudgetBytes < 2*c.SegmentBytes {
 		c.BudgetBytes = 2 * c.SegmentBytes
 	}
+	if c.PinnedBudgetBytes <= 0 {
+		c.PinnedBudgetBytes = c.BudgetBytes / 2
+	}
+	if c.PinnedBudgetBytes > c.BudgetBytes-c.SegmentBytes {
+		c.PinnedBudgetBytes = c.BudgetBytes - c.SegmentBytes
+	}
 	if c.RotateInterval <= 0 {
 		c.RotateInterval = def.RotateInterval
 	}
@@ -107,6 +170,7 @@ type RingIndex struct {
 
 	SegmentBytes          int64 `json:"segment_bytes"`
 	BudgetBytes           int64 `json:"budget_bytes"`
+	PinnedBudgetBytes     int64 `json:"pinned_budget_bytes"`
 	RotateIntervalSeconds int64 `json:"rotate_interval_seconds"`
 
 	// Segments are the set's retained segments, oldest first.
@@ -126,6 +190,10 @@ type IndexSegment struct {
 	Bytes       int64     `json:"bytes"`
 	Packets     int64     `json:"packets"`
 	Open        bool      `json:"open,omitempty"`
+	// Pinned is the pin class ("investigation", "loss"); PinReason the
+	// first reason given for it.
+	Pinned    string `json:"pinned,omitempty"`
+	PinReason string `json:"pin_reason,omitempty"`
 }
 
 // RingSummary describes a rotating capture for the end-of-run message.
@@ -136,6 +204,9 @@ type RingSummary struct {
 	Segments int
 	Bytes    int64
 	Packets  int64
+	// Pinned/PinnedBytes are the pinned ones among them.
+	Pinned      int
+	PinnedBytes int64
 	// Earlier is how many segments of earlier runs the ring still keeps.
 	Earlier int
 	// Evicted/EvictedBytes is what the ring deleted during this capture.
@@ -153,6 +224,8 @@ type segment struct {
 	bytes   int64
 	packets int64
 	open    bool
+	pin     PinClass
+	reason  string
 	// set is the earlier run's set the segment belongs to (nil for this
 	// capture's own segments and for legacy files).
 	set    *foreignSet
@@ -160,11 +233,17 @@ type segment struct {
 }
 
 // foreignSet is an adopted set of an earlier run; its index is rewritten
-// when the ring evicts one of its segments.
+// when the ring evicts or unpins one of its segments.
 type foreignSet struct {
 	indexPath string
 	index     RingIndex
 	dirty     bool
+}
+
+type pendingPin struct {
+	from, to time.Time
+	class    PinClass
+	reason   string
 }
 
 // segmentRing is the rotating output of a PacketCapture.
@@ -187,6 +266,7 @@ type segmentRing struct {
 
 	mu      sync.Mutex
 	segs    []*segment // retained, oldest first
+	pins    []pendingPin
 	foreign []*foreignSet
 	evicted int
 	evBytes int64
@@ -325,7 +405,8 @@ func (r *segmentRing) noteWritten(ts time.Time, recordSize int64) {
 	c.packets++
 }
 
-// publish copies the writer's totals into the open segment. Closing marks it closed. It runs at the end of every
+// publish copies the writer's totals into the open segment and applies
+// pending pins to it; closing marks it closed. It runs at the end of every
 // flush, so the segment list is never more than one flush behind.
 func (r *segmentRing) publish(closing bool) {
 	c := &r.cur
@@ -343,11 +424,59 @@ func (r *segmentRing) publish(closing bool) {
 		seg.open = false
 		r.dirty = true
 	}
+	for _, p := range r.pins {
+		r.applyPin(seg, p)
+	}
+
+	kept := r.pins[:0]
+	for _, p := range r.pins {
+		if !p.to.Before(seg.first) {
+			kept = append(kept, p)
+		}
+	}
+	r.pins = kept
 	r.mu.Unlock()
 	if closing {
 		c.seg = nil
 		r.signal()
 	}
+}
+
+// applyPin pins seg when it holds packets inside p (mu held).
+func (r *segmentRing) applyPin(seg *segment, p pendingPin) {
+	if seg.packets == 0 || seg.first.After(p.to) || seg.last.Before(p.from) {
+		return
+	}
+	if p.class > seg.pin {
+		seg.pin, seg.reason = p.class, p.reason
+		r.dirty = true
+	}
+}
+
+// pin records an interval to keep (see Pin).
+func (r *segmentRing) pin(from, to time.Time, class PinClass, reason string) {
+	if class <= PinNone {
+		return
+	}
+	if to.Before(from) {
+		from, to = to, from
+	}
+	p := pendingPin{from: from.Add(-pinMargin), to: to.Add(pinMargin), class: class, reason: reason}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	if len(r.pins) >= maxPendingPins {
+		r.pins = r.pins[1:]
+	}
+	r.pins = append(r.pins, p)
+	for _, seg := range r.segs {
+		if seg.set == nil && !seg.legacy {
+			r.applyPin(seg, p)
+		}
+	}
+	r.signal()
 }
 
 // fileOp is a deletion or index write planned under mu and done outside it.
@@ -362,7 +491,7 @@ type indexWrite struct {
 	index RingIndex
 }
 
-// maintain enforces the total budget and refreshes
+// maintain enforces the pinned budget and the total budget and refreshes
 // the indexes. final also marks this capture's index closed (or removes
 // it when the capture kept nothing).
 func (r *segmentRing) maintain(final bool) {
@@ -392,16 +521,43 @@ func (r *segmentRing) planLocked(final bool) fileOp {
 	var ops fileOp
 	if final {
 		r.closed = true
+		r.pins = nil
 	}
 
+	// Pinned budget: drop the weakest, oldest closed pins first.
+	var pinned int64
+	for _, s := range r.segs {
+		if s.pin > PinNone {
+			pinned += s.bytes
+		}
+	}
+	for pinned > r.cfg.PinnedBudgetBytes {
+		var victim *segment
+		for _, s := range r.segs {
+			if s.pin == PinNone || s.open {
+				continue
+			}
+			if victim == nil || s.pin < victim.pin {
+				victim = s
+			}
+		}
+		if victim == nil {
+			break
+		}
+		iqlog.Debugf("capture ring: pinned budget exceeded, unpinning %s (%s: %s)", victim.path, victim.pin, victim.reason)
+		pinned -= victim.bytes
+		victim.pin, victim.reason = PinNone, ""
+		r.markChanged(victim)
+	}
+
+	// Total budget: delete the oldest unpinned closed segments.
 	var total int64
 	for _, s := range r.segs {
 		total += s.bytes
 	}
-	// TODO: Reserve space for segments that overlap a loss investigation.
 	kept := r.segs[:0]
 	for _, s := range r.segs {
-		if total > r.cfg.BudgetBytes && !s.open {
+		if total > r.cfg.BudgetBytes && s.pin == PinNone && !s.open {
 			total -= s.bytes
 			r.evicted++
 			r.evBytes += s.bytes
@@ -483,6 +639,7 @@ func (r *segmentRing) ownIndexLocked(now time.Time) RingIndex {
 		Closed:                r.closed,
 		SegmentBytes:          r.cfg.SegmentBytes,
 		BudgetBytes:           r.cfg.BudgetBytes,
+		PinnedBudgetBytes:     r.cfg.PinnedBudgetBytes,
 		RotateIntervalSeconds: int64(r.cfg.RotateInterval / time.Second),
 		Segments:              indexSegments(r.segmentsOf(nil)),
 		EvictedSegments:       r.evicted,
@@ -501,6 +658,8 @@ func indexSegments(segs []*segment) []IndexSegment {
 			Bytes:       s.bytes,
 			Packets:     s.packets,
 			Open:        s.open,
+			Pinned:      s.pin.String(),
+			PinReason:   s.reason,
 		})
 	}
 	return out
@@ -519,6 +678,10 @@ func (r *segmentRing) summary() *RingSummary {
 		sum.Segments++
 		sum.Bytes += s.bytes
 		sum.Packets += s.packets
+		if s.pin > PinNone {
+			sum.Pinned++
+			sum.PinnedBytes += s.bytes
+		}
 	}
 	return sum
 }
@@ -693,6 +856,7 @@ func (r *segmentRing) adoptEarlier() {
 					seg.first, seg.last = s.FirstPacket, s.LastPacket
 				}
 				seg.packets = s.Packets
+				seg.pin, seg.reason = parsePinClass(s.Pinned), s.PinReason
 			}
 			r.segs = append(r.segs, seg)
 		}

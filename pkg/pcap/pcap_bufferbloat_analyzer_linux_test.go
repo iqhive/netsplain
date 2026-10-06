@@ -436,3 +436,23 @@ func TestPacketCapture_WriteAndStats(t *testing.T) {
 	}
 	_, _ = pcapgo.Writer{}, pc
 }
+
+func TestBufferbloatAnalyzer_TruncatedCaptureCountsWireBytes(t *testing.T) {
+	client := net.ParseIP("192.0.2.10")
+	server := net.ParseIP("192.0.2.20")
+	an := NewBufferbloatLossAnalyzer(client, server, 5201, 0, 0, "tcp", "tcp")
+	an.StartUplink()
+
+	for _, seq := range []uint32{1000, 2448, 3896, 2448} {
+		an.Observe(capturedPacket(ethTCPFrame(t, false, seq, 1448), HeaderSnapLen))
+	}
+	if an.ulData != 4 || an.ulBytes != 4*1448 {
+		t.Fatalf("uplink data = %d segments, %d bytes; want 4 and %d", an.ulData, an.ulBytes, 4*1448)
+	}
+	if an.ulRT != 1 || an.ulRTB != 1448 {
+		t.Fatalf("retransmitted = %d segments, %d bytes; want 1 and 1448", an.ulRT, an.ulRTB)
+	}
+	if got := an.UplinkLossPct(); math.Abs(got-25) > 1e-9 {
+		t.Fatalf("UplinkLossPct = %.3f, want 25", got)
+	}
+}

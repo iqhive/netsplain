@@ -23,6 +23,19 @@ type CaptureConfig struct {
 	// Rotation, when set, writes a ring of segment files in Rotation.Dir
 	// instead of OutputFile, and MaxFileSize does not apply (see rotate.go).
 	Rotation *RotationConfig
+	// SnapLen is how many bytes of each packet are kept (0 = FullSnapLen).
+	// A shorter one (HeaderSnapLen) records headers only: the file keeps
+	// every packet's original length, and the analyzers read payload sizes
+	// from it (TCPPayloadLen), so only the payload bytes are lost.
+	SnapLen int
+}
+
+// snapLen is the configured snapshot length, FullSnapLen when unset.
+func (c CaptureConfig) snapLen() int {
+	if c.SnapLen <= 0 || c.SnapLen > FullSnapLen {
+		return FullSnapLen
+	}
+	return c.SnapLen
 }
 
 type PacketCapture struct {
@@ -57,7 +70,28 @@ type PacketCapture struct {
 	capturedPackets int64
 }
 
-const captureSnapLen = 65536
+// FullSnapLen is the default snapshot length, written into the pcap file
+// header by Start and used by the live capture to open its device, so
+// packets fed to analyzers and written to the file are not truncated.
+const FullSnapLen = 65536
+
+// HeaderSnapLen retains Ethernet with two VLAN tags, IPv6 and maximum TCP
+// options, plus initial payload bytes. Headers-only capture limits copying
+// of TSO/GRO super-segments while preserving metadata needed by analyzers.
+// --pcap-full-packets selects complete packet payloads.
+const HeaderSnapLen = 128
+
+// SnapLenFor is the snapshot length of a client or server capture:
+// headers only unless full (--pcap-full-packets) asks for whole packets.
+// Headers carry everything the analyzers need, since every record keeps
+// the packet's original length (see TCPPayloadLen); whole packets are for
+// inspecting payloads, at a large CPU and disk cost on fast links.
+func SnapLenFor(full bool) int {
+	if full {
+		return FullSnapLen
+	}
+	return HeaderSnapLen
+}
 
 // pcapFileHeaderSize is the size of the pcap file header written by Start.
 const pcapFileHeaderSize int64 = 24
@@ -74,6 +108,10 @@ type CapturedPacket struct {
 	Data      []byte
 	// Length is len(Data); 0 marks an empty ring slot.
 	Length int
+	// OrigLength is the packet's length on the wire, more than Length when
+	// the snapshot length cut it short. The pcap record keeps it, so a
+	// truncated capture still says how big every packet was.
+	OrigLength int
 }
 
 // NewPacketCapture allocates the capture buffer. A zero buffer size or file size selects the corresponding default.
@@ -152,7 +190,7 @@ func (pc *PacketCapture) Start() error {
 func (pc *PacketCapture) beginFile(file *os.File) error {
 	pc.batch.reset()
 	writer := pcapgo.NewWriter(&pc.batch)
-	if err := writer.WriteFileHeader(captureSnapLen, pc.linkType); err != nil {
+	if err := writer.WriteFileHeader(uint32(pc.config.snapLen()), pc.linkType); err != nil {
 		return fmt.Errorf("failed to write pcap header: %w", err)
 	}
 
@@ -271,6 +309,20 @@ func (pc *PacketCapture) syncRing(now time.Time) {
 	}
 }
 
+// Pin keeps the segments of a rotating capture that hold packets between
+// from and to out of the ring's eviction (see rotate.go). It reports
+// whether the capture rotates; on a single-file capture it does nothing.
+func (pc *PacketCapture) Pin(from, to time.Time, class PinClass, reason string) bool {
+	pc.mutex.RLock()
+	ring := pc.ring
+	pc.mutex.RUnlock()
+	if ring == nil {
+		return false
+	}
+	ring.pin(from, to, class, reason)
+	return true
+}
+
 // RingSummary describes a rotating capture's segments and index, also
 // after Stop; it is nil for a single-file capture.
 func (pc *PacketCapture) RingSummary() *RingSummary {
@@ -288,12 +340,12 @@ func (pc *PacketCapture) RingSummary() *RingSummary {
 func (pc *PacketCapture) CapturePacket(data []byte, timestamp time.Time) error {
 	owned := make([]byte, len(data))
 	copy(owned, data)
-	return pc.capturePacketOwned(owned, timestamp)
+	return pc.capturePacketOwned(owned, timestamp, len(data))
 }
 
-// capturePacketOwned records data, which becomes owned by the ring buffer.
-
-func (pc *PacketCapture) capturePacketOwned(data []byte, timestamp time.Time) error {
+// capturePacketOwned records data, which becomes owned by the ring buffer;
+// origLen is the packet's length on the wire (len(data) or more).
+func (pc *PacketCapture) capturePacketOwned(data []byte, timestamp time.Time, origLen int) error {
 	pc.mutex.Lock()
 	defer pc.mutex.Unlock()
 
@@ -305,10 +357,14 @@ func (pc *PacketCapture) capturePacketOwned(data []byte, timestamp time.Time) er
 		return nil
 	}
 
+	if origLen < len(data) {
+		origLen = len(data)
+	}
 	pc.ringBuffer[pc.bufferIdx] = CapturedPacket{
-		Timestamp: pc.alignTimestamp(timestamp),
-		Data:      data,
-		Length:    len(data),
+		Timestamp:  pc.alignTimestamp(timestamp),
+		Data:       data,
+		Length:     len(data),
+		OrigLength: origLen,
 	}
 	pc.bufferIdx = (pc.bufferIdx + 1) % len(pc.ringBuffer)
 
@@ -370,10 +426,14 @@ func (pc *PacketCapture) flushRingBuffer() error {
 			return nil
 		}
 
+		origLen := packet.OrigLength
+		if origLen < packet.Length {
+			origLen = packet.Length
+		}
 		captureInfo := gopacket.CaptureInfo{
 			Timestamp:     packet.Timestamp,
 			CaptureLength: packet.Length,
-			Length:        packet.Length,
+			Length:        origLen,
 		}
 
 		if err := pc.writer.WritePacket(captureInfo, packet.Data); err != nil {
