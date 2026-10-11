@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -56,6 +57,12 @@ type Config struct {
 	BBPCAP           func() bool   `cfggo:"bb-pcap" default:"true" help:"Enable PCAP ECN/TCP stats when available"`
 
 	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
+
+	MPQUIC           func() bool   `cfggo:"mp-quic" default:"false" help:"Enable MP-QUIC (IETF Multipath QUIC; both ends must use compatible NetSplain MP-QUIC protocols). Server: also listen for MP-QUIC tests on UDP --mp-quic-port. Client: also run the MP-QUIC throughput test (upload + download unless --one-way) in addition to the selected or default tests; the server must have been started with --mp-quic"`
+	MPQUICPort       func() int    `cfggo:"mp-quic-port" default:"5203" help:"Client/Server UDP port for MP-QUIC tests; must differ from --quic-port and --udp-port"`
+	MPQUICLocalAddrs func() string `cfggo:"mp-quic-local-addrs" default:"" help:"Client: comma-separated local source addresses for the MP-QUIC test, one path each, primary first (e.g. 192.168.1.10,10.0.0.5). Only addresses of the server address's family are used. Empty: one path from the routing table's source address. Windows supports one address, FreeBSD one IPv4 address"`
+	MPQUICScheduler  func() string `cfggo:"mp-quic-scheduler" default:"round-robin" help:"MP-QUIC path scheduler: round-robin (alternate packets across paths; aggregates similar paths), min-rtt (prefer the lowest-RTT path) or low-latency (lowest RTT only; never tries a second path, so effectively single-path)"`
+	MPQUICMaxPaths   func() int    `cfggo:"mp-quic-max-paths" default:"4" help:"MP-QUIC: maximum paths per connection (1-16), the handshake's path included. Server: how many paths one client connection may use. Client: at least the number of --mp-quic-local-addrs"`
 
 	OneWay func() bool `cfggo:"one-way" default:"false" help:"Run TCP/UDP/QUIC throughput tests upload-only (client to server). By default each test also measures the download direction, server to client, on the same connection right after the upload; total wall time is then about twice --duration per test."`
 
@@ -128,8 +135,14 @@ type Config struct {
 	PCAPExport         func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
 	PCAPFilter         func() string `cfggo:"pcap-filter" default:"" help:"Custom BPF filter for packet capture (auto-generated if empty)"`
 	PCAPBufferSize     func() int    `cfggo:"pcap-buffer-size" default:"10000" help:"PCAP ring buffer size in packets"`
-	PCAPMaxSize        func() int64  `cfggo:"pcap-max-size" default:"104857600" help:"Maximum PCAP file size in bytes (100MB default)"`
-	PCAPAuto           func() bool   `cfggo:"pcap-auto" default:"true" help:"Automatically capture to a temp PCAP file when supported and no explicit path is provided"`
+	PCAPMaxSize        func() int64  `cfggo:"pcap-max-size" default:"104857600" help:"Maximum size in bytes of a --pcap file (100MB default); automatic captures rotate instead (--pcap-ring-mb)"`
+	PCAPAuto           func() bool   `cfggo:"pcap-auto" default:"true" help:"Automatically capture when supported and no explicit --pcap path is provided, into a rotating ring of pcap segments in the temp directory (netsplain_server_*, netsplain_client_<family>_*) with a JSON index. The oldest segments are deleted to stay within --pcap-ring-mb per kind, across runs; segments covering investigation trials and lossy connections (server) or a run with a detected problem or an investigation (client) are pinned and kept, up to --pcap-pinned-mb. Where the capture and its index are is printed at the end of the run (server: at shutdown)"`
+	PCAPDir            func() string `cfggo:"pcap-dir" default:"" help:"Automatic capture: directory for the segments and their index (empty = the temp directory)"`
+	PCAPSegmentMB      func() int    `cfggo:"pcap-segment-mb" default:"0" help:"Automatic capture: segment size in MB (0 = 32 on the server, 16 on the client)"`
+	PCAPRingMB         func() int    `cfggo:"pcap-ring-mb" default:"0" help:"Automatic capture: total MB kept per kind, pinned segments included (0 = 256 on the server, 128 on the client)"`
+	PCAPPinnedMB       func() int    `cfggo:"pcap-pinned-mb" default:"0" help:"Automatic capture: MB of pinned segments kept; beyond it the oldest loss pins, then the oldest investigation pins, are dropped (0 = half of --pcap-ring-mb)"`
+	PCAPRotateSeconds  func() int    `cfggo:"pcap-rotate-seconds" default:"0" help:"Automatic capture: close a segment once its first packet is this many seconds old, even if it is small (0 = 300)"`
+	PCAPFullPackets    func() bool   `cfggo:"pcap-full-packets" default:"false" help:"Capture whole packets instead of headers only (128 bytes). Applies to every client and server capture (automatic, --pcap FILE and bufferbloat). Off by default: headers carry every analysis netsplain does, and whole packets cost CPU and disk that can limit throughput on fast links"`
 	MaxConcurrentTests func() int    `cfggo:"max-concurrent-tests" default:"8" help:"Maximum number of tests to run concurrently"`
 	AllTests           func() bool   `cfggo:"all-tests" default:"true" help:"Run all tests by default when none specified"`
 	NoParallel         func() bool   `cfggo:"no-parallel" default:"false" help:"Disable parallel execution of tests"`
@@ -284,6 +297,19 @@ func (c *Config) Validate() error {
 	if c.Duration() <= 0 {
 		return fmt.Errorf("duration must be greater than 0 seconds")
 	}
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"pcap-segment-mb", intAccessor(c.PCAPSegmentMB)},
+		{"pcap-ring-mb", intAccessor(c.PCAPRingMB)},
+		{"pcap-pinned-mb", intAccessor(c.PCAPPinnedMB)},
+		{"pcap-rotate-seconds", intAccessor(c.PCAPRotateSeconds)},
+	} {
+		if f.v < 0 {
+			return fmt.Errorf("%s must not be negative", f.name)
+		}
+	}
 	if c.Duration() > common.MaxTestDurationSeconds {
 		return fmt.Errorf("duration must not exceed %d seconds", common.MaxTestDurationSeconds)
 	}
@@ -317,8 +343,40 @@ func (c *Config) Validate() error {
 	if _, err := c.AnomalyThresholdValue(); err != nil {
 		return fmt.Errorf("anomaly-threshold: %w", err)
 	}
+	if err := c.validateMPQUIC(); err != nil {
+		return err
+	}
 
 	return nil
+}
+
+// validateMPQUIC checks the --mp-quic* flags when MP-QUIC is enabled; they
+// are ignored otherwise. The port shares the UDP space with the UDP and
+// QUIC test ports, so a clash would only surface as a listener failure on
+// the server or a handshake against the wrong protocol on the client.
+// Local addresses are client-only, so a server does not check them.
+func (c *Config) validateMPQUIC() error {
+	if !c.MPQUICEnabled() {
+		return nil
+	}
+	port := intAccessor(c.MPQUICPort)
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("mp-quic-port must be between 1 and 65535")
+	}
+	if port == intAccessor(c.QUICPort) {
+		return fmt.Errorf("mp-quic-port must differ from quic-port (%d): the MP-QUIC listener cannot share the standard QUIC socket", port)
+	}
+	if port == intAccessor(c.UDPPort) {
+		return fmt.Errorf("mp-quic-port must differ from udp-port (%d)", port)
+	}
+	o := c.RequestMPQUIC()
+	if o.MaxPaths < 1 || o.MaxPaths > common.MaxMPQUICMaxPaths {
+		return fmt.Errorf("mp-quic-max-paths must be between 1 and %d", common.MaxMPQUICMaxPaths)
+	}
+	if c.ServerMode != nil && c.ServerMode() {
+		o.LocalAddrs = nil
+	}
+	return common.ValidateMPQUICOptions(o, runtime.GOOS)
 }
 
 // AnomalyThresholdValue parses --anomaly-threshold. It is a string flag (see
@@ -351,13 +409,36 @@ func (c *Config) RequestRunAfterPlateauSeconds() int { return intAccessor(c.RunA
 func (c *Config) RequestPCAPFilter() string          { return stringAccessor(c.PCAPFilter) }
 func (c *Config) RequestPCAPBufferSize() int         { return intAccessor(c.PCAPBufferSize) }
 func (c *Config) RequestPCAPMaxSize() int64          { return int64Accessor(c.PCAPMaxSize) }
-func (c *Config) RequestImpair() string              { return stringAccessor(c.Impair) }
-func (c *Config) RequestOneWay() bool                { return c.OneWay != nil && c.OneWay() }
+func (c *Config) RequestPCAPFullPackets() bool {
+	return c.PCAPFullPackets != nil && c.PCAPFullPackets()
+}
+func (c *Config) RequestImpair() string { return stringAccessor(c.Impair) }
+func (c *Config) RequestOneWay() bool   { return c.OneWay != nil && c.OneWay() }
 func (c *Config) RequestUseTCPFastOpen() bool {
 	if c.UseTCPFastOpen == nil {
 		return true
 	}
 	return c.UseTCPFastOpen()
+}
+
+// MPQUICEnabled reports --mp-quic: the server opens its MP-QUIC listener
+// and the client adds the MP-QUIC test to its run.
+func (c *Config) MPQUICEnabled() bool { return c.MPQUIC != nil && c.MPQUIC() }
+
+// RequestMPQUIC implements common.MPQUICConfig: the --mp-quic-* settings,
+// whether or not --mp-quic is on (zero fields mean the defaults).
+func (c *Config) RequestMPQUIC() common.MPQUICOptions {
+	o := common.MPQUICOptions{
+		Port:      intAccessor(c.MPQUICPort),
+		Scheduler: stringAccessor(c.MPQUICScheduler),
+		MaxPaths:  intAccessor(c.MPQUICMaxPaths),
+	}
+	for _, f := range strings.Split(stringAccessor(c.MPQUICLocalAddrs), ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			o.LocalAddrs = append(o.LocalAddrs, f)
+		}
+	}
+	return o
 }
 
 // RequestInvestigate implements common.InvestigateConfig: requests built

@@ -152,6 +152,15 @@ const MinUnsolicitedControlLen = 400
 // exclusive with the bufferbloat "download" mode and omitted for --one-way.
 const TCPBidirMode = "bidir"
 
+// TrialRequestPrefix opens the TCP test request of every client
+// investigation trial (trialRequest in pkg/client). A trial is aborted with
+// a RST on purpose, and the tfo_split arm can be aborted before the rest of
+// its request arrives, so the marker comes first: a server that has read
+// only part of the request can still tell the reset is deliberate. It is
+// shorter than the split arm's SYN payload (trialSplitBytes) for that
+// reason. Peers may ignore unknown fields.
+const TrialRequestPrefix = `{"trial":true,`
+
 // Frame layout shared by the QUIC throughput test (both directions) and the
 // TCP download leg. The sender streams frames back to back, each a
 // FrameHeaderLen header followed by the payload (see frame.go):

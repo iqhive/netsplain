@@ -100,6 +100,8 @@ func (e *Env) FlowName(f *Flow) string {
 // purpose).
 func (e *Env) Excluded(f *Flow) string {
 	switch {
+	case f.Trial:
+		return "investigation trial"
 	case f.Investigation:
 		return "investigation"
 	case f.probe:

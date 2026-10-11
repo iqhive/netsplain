@@ -221,31 +221,46 @@ type ProbeReply struct {
 // it when ServerInfo or ServerConnInfo semantics change.
 const ServerProtocolVersion = 1
 
+// Server capability names advertised in ServerInfo.Capabilities.
 const (
+	// CapServerConn: per-connection results carry ServerConn.
 	CapServerConn = "server-conn"
-
+	// CapSavedSYN: ServerConn.SYN is filled (TCP_SAVE_SYN works).
 	CapSavedSYN = "saved-syn"
-
+	// CapHostCounters: ServerConn.Host is filled.
 	CapHostCounters = "host-counters"
-
+	// CapCongestion: download-leg results carry CongestionControl,
+	// ServerConn carries the socket's algorithm and ServerInfo.Congestion
+	// is filled.
 	CapCongestion = "congestion-control"
+	// CapMPQUIC: the server runs an MP-QUIC listener on
+	// ServerInfo.MPQUICPort.
+	CapMPQUIC = "mp-quic"
 )
 
+// ServerInfo advertises TCP Fast Open readiness and diagnostic
+// capabilities in a probe reply. nil means those details were not supplied.
 type ServerInfo struct {
 	ProtocolVersion int    `json:"protocol_version"`
 	Version         string `json:"version,omitempty"`
 	OS              string `json:"os,omitempty"`
-
+	// FastOpen is the server host's kernel TFO configuration.
 	FastOpen FastOpenHostInfo `json:"fast_open"`
-
+	// FastOpenTCPListener / FastOpenTLSListener report whether the
+	// TCP_FASTOPEN listener option was applied successfully.
 	FastOpenTCPListener bool `json:"fast_open_tcp_listener"`
 	FastOpenTLSListener bool `json:"fast_open_tls_listener,omitempty"`
-
+	// TLSPort is the TLS listener's port; 0 when it is not running.
 	TLSPort int `json:"tls_port,omitempty"`
-
+	// MPQUICPort is the MP-QUIC listener's UDP port; 0 when the server was
+	// not started with --mp-quic (or the listener failed).
+	MPQUICPort int `json:"mp_quic_port,omitempty"`
+	// Congestion is the server host's congestion-control configuration
+	// and its QUIC libraries' controllers.
 	Congestion   *CongestionHostInfo `json:"congestion,omitempty"`
 	Capabilities []string            `json:"capabilities,omitempty"`
-
+	// Conn is the probe connection itself as the server saw it: its SYN
+	// and whether the server kernel accepted its SYN data.
 	Conn *ServerConnInfo `json:"conn,omitempty"`
 }
 

@@ -584,3 +584,23 @@ func TestProgressPrintReservesLastColumn(t *testing.T) {
 		t.Fatalf("the line reached width-1 at only %d terminal widths", filled)
 	}
 }
+
+// The MP-QUIC test's reports read "[MP-QUIC LARGE UP]" / "[MP-QUIC LARGE
+// DOWN]" (not the wire name "mp_quic") and, like QUIC, are time-based, so
+// the line derives the leg's total.
+func TestFormatProgressLineMPQUIC(t *testing.T) {
+	up := formatProgressLine(TestProgress{TestType: MPQUICTest, TestSize: LargeTest, Direction: DirectionUpload, Progress: 42, ElapsedTime: 4.2, CurrentRate: 780}, 200)
+	if !strings.HasPrefix(up, "[MP-QUIC LARGE UP]") || !strings.Contains(up, "| 4.2s/10s") {
+		t.Errorf("upload line: %q", up)
+	}
+	down := formatProgressLine(TestProgress{TestType: MPQUICTest, TestSize: LargeTest, Direction: DirectionDownload, Progress: 10, ElapsedTime: 1}, 200)
+	if !strings.HasPrefix(down, "[MP-QUIC LARGE DOWN]") {
+		t.Errorf("download line: %q", down)
+	}
+	if strings.Contains(up+down, "MP_QUIC") {
+		t.Errorf("wire name leaked into the label: %q / %q", up, down)
+	}
+	if !progressIsTimeBased(MPQUICTest) {
+		t.Error("MP-QUIC progress must be time-based")
+	}
+}

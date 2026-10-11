@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/analyzetest"
 )
@@ -99,9 +100,15 @@ func TestFlowOrientation(t *testing.T) {
 	})
 }
 
-// Labels match flows by endpoint, port and time window.
-func TestFlowLabels(t *testing.T) {
+// An investigation trial is recognised by its request in the SYN data
+// and excluded; labels name flows by exact client address first, then by
+// server port and time, and investigation labels exclude their flows.
+func TestFlowTrialAndLabels(t *testing.T) {
 	c := analyzetest.New(t)
+	trial := analyzetest.NewTCP(c, c, netip.MustParseAddrPort("192.0.2.5:40001"), server4)
+	trial.SYN(60, analyzetest.Prefix([]byte(common.TrialRequestPrefix+`"arm":"tfo_early"}`)))
+	trial.SYNACK(true)
+	trial.RST(true)
 
 	c.Advance(5 * time.Second)
 	testStart := c.Now()
@@ -126,12 +133,13 @@ func TestFlowLabels(t *testing.T) {
 	}}
 	flows, rec := flowsOf(t, c, opts)
 	env := rec.Env
-	if len(flows) != 4 {
+	if len(flows) != 5 {
 		t.Fatalf("%d flows", len(flows))
 	}
 	want := []struct {
 		label, excluded string
 	}{
+		{"", "investigation trial"},
 		{"tcp large", ""},
 		{"tcp medium", ""},
 		{"udp small", ""},
@@ -143,7 +151,10 @@ func TestFlowLabels(t *testing.T) {
 			t.Errorf("flow %d %s: label %q excluded %q, want %q %q", i, f.ID, f.Label, env.Excluded(f), w.label, w.excluded)
 		}
 	}
-	if got := env.FlowName(flows[0]); got != "tcp large (192.0.2.5:40002 > 203.0.113.50:5201)" {
+	if !flows[0].Trial {
+		t.Error("trial not recognised from its SYN data")
+	}
+	if got := env.FlowName(flows[1]); got != "tcp large (192.0.2.5:40002 > 203.0.113.50:5201)" {
 		t.Errorf("FlowName = %q", got)
 	}
 }

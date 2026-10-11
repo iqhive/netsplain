@@ -38,15 +38,25 @@ const (
 
 const (
 	QUICTest TestType = "quic"
-
+	// MPQUICTest is the multipath QUIC throughput test (--mp-quic): the
+	// QUIC test's framed protocol over the MP-QUIC transport on its own
+	// UDP port (see mpquic.go). Its results carry TestResult.MPQUIC.
+	MPQUICTest TestType = "mp_quic"
+	// QUICEchoTest is the QUIC session type used for latency echo probes
+	// (bufferbloat); it is distinct from QUICTest so the server can route
+	// throughput sessions to the throughput handler.
 	QUICEchoTest    TestType = "quic_echo"
 	DNSTest         TestType = "dns"
 	HTTPTest        TestType = "http"
 	QoSTest         TestType = "qos"
 	BufferbloatTest TestType = "bufferbloat"
-
+	// ProbeTest is the request a client sends on its TCP Fast Open
+	// detection connections; the server answers it and closes.
 	ProbeTest TestType = "probe"
-
+	// TFOInvestigation labels the result of the TCP Fast Open path
+	// investigation (see InvestigationReport). Investigation results live
+	// in TestSummary.Investigations / MultiTestResults.Investigations, never
+	// in the per-test result lists, so they do not count as tests.
 	TFOInvestigation TestType = "tfo_investigation"
 )
 
@@ -57,15 +67,26 @@ const QUICSinkMode = "sink"
 // TestResult records the observations from one measurement.
 type TestResult struct {
 	Type TestType `json:"type"`
-
+	// Address is the server address (IPv4 or IPv6 literal) this result was
+	// measured against; dual-stack runs produce one result per family.
 	Address string `json:"address,omitempty"`
-
+	// Direction is "upload" on the top-level object of every tcp,
+	// tcp_fastopen, tls_fastopen, udp and quic throughput result and
+	// "download" on Download. Other test types leave it empty.
 	Direction Direction `json:"direction,omitempty"`
-
+	// Download is the server->client leg measured on the same connection
+	// right after the upload leg. nil when the run was --one-way or the leg
+	// failed (DownloadError then says why). Download.Download is always nil.
 	Download *TestResult `json:"download,omitempty"`
-
+	// DownloadError is set when a bidirectional run measured the upload leg
+	// but the download leg failed; the upload figures are still valid.
 	DownloadError string `json:"download_error,omitempty"`
-
+	// Aborted is set on a download leg the server ended early:
+	// "liveness-stopped" (UDP: no keepalive for UDPDownloadLivenessTimeout),
+	// "write-stalled" (TCP/QUIC: a server write made no progress for the
+	// write timeout) or "cancelled" (UDP: the server was stopping, or the
+	// client's Done reached it while it was still sending). The figures
+	// cover the window that was measured.
 	Aborted       string    `json:"aborted,omitempty"`
 	Size          TestSize  `json:"size"`
 	Parallel      int       `json:"parallel"`
@@ -96,21 +117,45 @@ type TestResult struct {
 
 	PacketsSent     int64 `json:"packets-sent,omitempty"`
 	PacketsReceived int64 `json:"packets-received,omitempty"`
-
+	// PacketsLost, PacketsReordered and PayloadCorrupted are a disjoint
+	// partition of the anomalous UDP packets the receiver saw on one leg:
+	// every anomalous datagram belongs to exactly one bucket, while a clean,
+	// in-order datagram belongs to none. Lost counts sequence
+	// numbers that never arrived, each missing number once (a gap of N adds
+	// N); Reordered counts arrivals behind the high-water mark that did not
+	// fill a gap already counted as lost; PayloadCorrupted counts datagrams
+	// whose stamped CRC32 does not match, whatever their position.
+	// Packet Loss = the sum of all three.
 	PacketsLost      int64   `json:"packets-lost,omitempty"`
 	PacketsReordered int64   `json:"packets-reordered,omitempty"`
 	PacketLoss       float64 `json:"packet-loss-percent,omitempty"`
-
+	// PayloadCorrupted is the checksum-failure bucket alone: a datagram
+	// whose payload CRC32 did not match the stamped value.
 	PayloadCorrupted int64 `json:"payload-corrupted-packets,omitempty"`
 
+	// TCPSendBufferKB is the socket send buffer size (SO_SNDBUF) actually in
+	// effect for a TCP test connection, in KB. TCPSendBufferIsOSDefault is
+	// true when --tcp-buffer was left unset (0): the value was then read
+	// back from the OS after connecting, rather than being the size the
+	// client requested, and reflects whatever the kernel's autotuning
+	// picked (net.core.wmem_default and friends on Linux).
 	TCPSendBufferKB          int  `json:"tcp-send-buffer-kb,omitempty"`
 	TCPSendBufferIsOSDefault bool `json:"tcp-send-buffer-is-os-default,omitempty"`
 
+	// CongestionControl is the algorithm that governed this leg's sender
+	// (TCP, TLS and their Fast Open variants, QUIC and MP-QUIC): on the
+	// top-level (upload) result the client's, on Download the server's.
+	// nil when not determined; on a download leg from a server that
+	// predates the field, the client fills Source unknown with Detail
+	// DetailOlderServer (see congestion.go).
 	CongestionControl *CongestionControl `json:"congestion_control,omitempty"`
 	// CapturePressure is set on a leg during which a packet capture, the
 	// client's or the server's (one entry per side), may have limited the
 	// throughput (see capture_pressure.go).
 	CapturePressure []CapturePressure `json:"capture_pressure,omitempty"`
+	// MPQUIC is the multipath report of an mp_quic result's leg: whether
+	// multipath was negotiated, the scheduler and per-path statistics.
+	MPQUIC *MPQUICInfo `json:"mp_quic,omitempty"`
 
 	MTU int `json:"mtu,omitempty"`
 
@@ -122,18 +167,28 @@ type TestResult struct {
 	RequestSize      int64   `json:"request_size_bytes,omitempty"`
 
 	FastOpenSuccessful bool `json:"fast_open_successful,omitempty"`
-
+	// FastOpenAttempted is set by the Fast Open test paths; a result without
+	// it came from the plain TCP/TLS fallback used when Fast Open is
+	// unavailable, and must not be presented as a Fast Open measurement.
 	FastOpenAttempted bool  `json:"fast_open_attempted,omitempty"`
 	FastOpenDataSent  int64 `json:"fast_open_data_sent,omitempty"`
-
+	// FastOpenStreams counts the upload streams that dialled with TCP Fast
+	// Open (the plain TCP and TLS tests do too when --use-tcp-fast-open is
+	// on), FastOpenUsedStreams those whose SYN data the server acked
+	// (kernel verdict) and FastOpenStalledStreams those whose upload matched
+	// the TFO stall signature (see TCPStreamDiag.Stalled).
 	FastOpenStreams        int `json:"fast_open_streams,omitempty"`
 	FastOpenUsedStreams    int `json:"fast_open_used_streams,omitempty"`
 	FastOpenStalledStreams int `json:"fast_open_stalled_streams,omitempty"`
-
+	// TCPStreams is the per-stream kernel view (client TCP_INFO, and the
+	// server's view when it reports one) of a TCP/TLS throughput test's
+	// upload leg; the TCP Fast Open problem detector reads it.
 	TCPStreams []TCPStreamDiag `json:"tcp_streams,omitempty"`
-
+	// ServerConn is the server's view of one test connection. It is only
+	// carried on the wire, on the per-connection result a server sends
+	// back; the client moves it into TCPStreams[i].Server.
 	ServerConn *ServerConnInfo `json:"server_conn,omitempty"`
-
+	// Investigation is set on investigation results only.
 	Investigation *InvestigationReport `json:"investigation,omitempty"`
 	MTUHint       int                  `json:"mtu_hint,omitempty"`
 
@@ -174,7 +229,7 @@ type TestResult struct {
 
 	LoadedThroughputDownlinkMbps float64 `json:"loaded_throughput_downlink_mbps,omitempty"`
 	LoadedThroughputUplinkMbps   float64 `json:"loaded_throughput_uplink_mbps,omitempty"`
-
+	// Per-direction average and maximum throughput
 	AvgThroughputUplinkMbps   float64 `json:"avg_throughput_uplink_mbps,omitempty"`
 	MaxThroughputUplinkMbps   float64 `json:"max_throughput_uplink_mbps,omitempty"`
 	AvgThroughputDownlinkMbps float64 `json:"avg_throughput_downlink_mbps,omitempty"`
@@ -183,7 +238,8 @@ type TestResult struct {
 	BufferbloatMs       float64           `json:"bufferbloat_ms,omitempty"`
 	SuitabilityUnloaded map[string]string `json:"suitability_unloaded,omitempty"`
 	SuitabilityLoaded   map[string]string `json:"suitability_loaded,omitempty"`
-
+	// Per-direction loaded verdicts; SuitabilityLoaded is the worse of the
+	// two.
 	SuitabilityLoadedDownlink map[string]string `json:"suitability_loaded_downlink,omitempty"`
 	SuitabilityLoadedUplink   map[string]string `json:"suitability_loaded_uplink,omitempty"`
 
@@ -191,7 +247,9 @@ type TestResult struct {
 	BBProtocolTest    string `json:"bb_protocol_test,omitempty"`
 	BBThreadsUplink   int    `json:"bb_threads_uplink,omitempty"`
 	BBThreadsDownlink int    `json:"bb_threads_downlink,omitempty"`
-
+	// BBCongestionUplink / BBCongestionDownlink are the congestion control
+	// of the bufferbloat load's sender per phase: the client's on the
+	// uplink, the server's on the downlink (unknown when the server omits it).
 	BBCongestionUplink   *CongestionControl `json:"bb_congestion_uplink,omitempty"`
 	BBCongestionDownlink *CongestionControl `json:"bb_congestion_downlink,omitempty"`
 
@@ -376,16 +434,18 @@ type PlateauCallback func(info PlateauInfo)
 
 // TestSummary collects the results of a measurement run.
 type TestSummary struct {
-	ServerAddress  string       `json:"server_address"`
-	ServerTCPPort  int          `json:"server_tcp_port"`
-	ServerTLSPort  int          `json:"server_tls_port"`
-	ServerUDPPort  int          `json:"server_udp_port"`
-	ServerQUICPort int          `json:"server_quic_port"`
-	ServerDNSPort  int          `json:"server_dns_port"`
-	ClientAddress  string       `json:"client_address"`
-	StartTime      time.Time    `json:"start_time"`
-	EndTime        time.Time    `json:"end_time"`
-	Results        []TestResult `json:"results"`
+	ServerAddress  string `json:"server_address"`
+	ServerTCPPort  int    `json:"server_tcp_port"`
+	ServerTLSPort  int    `json:"server_tls_port"`
+	ServerUDPPort  int    `json:"server_udp_port"`
+	ServerQUICPort int    `json:"server_quic_port"`
+
+	ServerMPQUICPort int          `json:"server_mp_quic_port,omitempty"`
+	ServerDNSPort    int          `json:"server_dns_port"`
+	ClientAddress    string       `json:"client_address"`
+	StartTime        time.Time    `json:"start_time"`
+	EndTime          time.Time    `json:"end_time"`
+	Results          []TestResult `json:"results"`
 
 	Errors []string `json:"errors,omitempty"`
 
@@ -393,7 +453,10 @@ type TestSummary struct {
 	Investigations []TestResult      `json:"investigations,omitempty"`
 }
 
+// TestRequest consolidates all possible test parameters into a single struct
+// to reduce the number of parameters passed between functions
 type TestRequest struct {
+	// Server connection details
 	ServerAddr     string `json:"server_addr"`
 	ServerTCPPort  int    `json:"server_tcp_port"`
 	ServerTLSPort  int    `json:"server_tls_port"`
@@ -403,15 +466,18 @@ type TestRequest struct {
 	DNSServerIP   string `json:"dns_server_ip"`
 	DNSServerPort int    `json:"server_dns_port"`
 
+	// Client configuration
 	Verbose          bool `json:"verbose"`
 	UseTLS           bool `json:"use_tls"`
 	UseIPv6          bool `json:"use_ipv6"`
 	TLSVerifyCert    bool `json:"tls_verify_cert"`
 	TLSSessionResume bool `json:"tls_session_resume"`
 
+	// Configuration values mapped from config
 	MonitoringInterval int    `json:"monitoring_interval"`
 	TestMode           string `json:"test_mode"`
-
+	// OneWay runs the TCP/UDP/QUIC throughput tests upload-only; false (the
+	// default) also measures the download leg on the same connection.
 	OneWay               bool   `json:"one_way"`
 	AutoShortTermSeconds int    `json:"auto_short_term_seconds"`
 	AutoLongTermSeconds  int    `json:"auto_long_term_seconds"`
@@ -419,38 +485,54 @@ type TestRequest struct {
 	PCAPBufferSize       int    `json:"pcap_buffer_size"`
 	PCAPMaxSize          int64  `json:"pcap_max_size"`
 
-	TestTypes   []TestType `json:"test_types"`
-	TestType    TestType   `json:"test_type"`
+	// Test selection and configuration
+	TestTypes   []TestType `json:"test_types"` // List of tests to run
+	TestType    TestType   `json:"test_type"`  // Primary test type (for single test)
 	Size        TestSize   `json:"size"`
 	PayloadSize int        `json:"payload_size"`
 	Parallel    int        `json:"parallel"`
 	Duration    int        `json:"duration"`
 	BufferSize  int        `json:"buffer_size"`
 
+	// TCP-specific parameters
 	UseFastOpen bool `json:"use_fast_open"`
-
+	// NoFastOpen stops the plain TCP/TLS test path from dialling with TCP
+	// Fast Open (see TCPTestParams.NoFastOpen); the zero value keeps it on.
 	NoFastOpen              bool `json:"no_fast_open,omitempty"`
 	MTUHint                 int  `json:"mtu_hint"`
 	MinAutoRunSeconds       int  `json:"min_auto_run_seconds"`
 	MaxTimeToPlateauSeconds int  `json:"max_time_to_plateau_seconds"`
 	RunAfterPlateauSeconds  int  `json:"run_after_plateau_seconds"`
 
+	// UDP-specific parameters
 	Bandwidth int `json:"bandwidth"`
-
+	// ImpairSpec optionally emulates loss, delay, jitter and reordering on
+	// UDP packets as the client sends them (see common.ParseImpairment); an
+	// empty string means no impairment.
 	ImpairSpec string `json:"impair,omitempty"`
 
+	// QUIC-specific parameters
 	MTU int `json:"mtu"`
 
+	// MPQUIC holds the MP-QUIC test's settings (port, local addresses,
+	// scheduler, path limit); zero fields mean the defaults (see
+	// MPQUICOptions.WithDefaults). Copied from an MPQUICConfig by
+	// ConfigToTestRequest; API callers may set it directly.
+	MPQUIC MPQUICOptions `json:"mp_quic,omitzero"`
+
+	// DNS-specific parameters
 	Queries    int    `json:"queries"`
 	Serial     int    `json:"serial"`
 	RecordType string `json:"record_type"`
 	RecordName string `json:"record_name"`
 
+	// HTTP-specific parameters
 	Method      string `json:"method"`
 	URL         string `json:"url"`
 	Payload     string `json:"payload"`
 	PayloadFile string `json:"payload_file"`
 
+	// Bufferbloat-specific parameters
 	BaselineProbeHz int    `json:"baseline_probe_hz"`
 	LoadBandwidth   int    `json:"load_bandwidth"`
 	LoadPacketSize  int    `json:"load_packet_size"`
@@ -462,14 +544,21 @@ type TestRequest struct {
 	TLSCertFile     string `json:"tls_cert_file"`
 	TLSKeyFile      string `json:"tls_key_file"`
 
+	// QoS-specific parameters
 	Mode           string `json:"mode"`
 	DSCP           int    `json:"dscp"`
 	NumDSCPPackets int    `json:"num_dscp_packets"`
 	AllDSCP        bool   `json:"all_dscp,omitempty"`
 
+	// MSS Clamp-specific parameters
 	OriginalMSS int `json:"original_mss"`
 	MaxTTL      int `json:"max_ttl"`
 
+	// Investigate selects when RunTestsWithRequest runs the investigation
+	// modes after the tests. The zero value (InvestigateOff) never runs
+	// them, so API and scheduled requests, built without a config, add no
+	// unrequested traffic; ConfigToTestRequest sets InvestigateAuto, or
+	// InvestigateAll with --investigate.
 	Investigate InvestigateMode `json:"investigate,omitempty"`
 }
 
@@ -491,6 +580,12 @@ type RequestConfig interface {
 	RequestOneWay() bool
 }
 
+// PCAPFullPacketsConfig is implemented by configuration objects that carry
+// --pcap-full-packets (false = every capture records headers only).
+type PCAPFullPacketsConfig interface {
+	RequestPCAPFullPackets() bool
+}
+
 // FastOpenConfig is implemented by configuration objects that can disable
 // TCP Fast Open globally (--use-tcp-fast-open=false).
 type FastOpenConfig interface {
@@ -504,6 +599,7 @@ type InvestigateConfig interface {
 	RequestInvestigate() bool
 }
 
+// ConfigToTestRequest creates a TestRequest from client configuration and test parameters
 func ConfigToTestRequest(
 	serverAddr string, serverTCPPort, serverTLSPort, serverUDPPort, serverQUICPort, serverDNSPort int,
 	dnsServer string, verbose, useTLS, useIPv6, tlsVerifyCert, tlsSessionResume bool,
@@ -568,6 +664,9 @@ func ConfigToTestRequest(
 			if ic.RequestInvestigate() {
 				tr.Investigate = InvestigateAll
 			}
+		}
+		if mc, ok := config.(MPQUICConfig); ok {
+			tr.MPQUIC = mc.RequestMPQUIC()
 		}
 
 		if configWithInterval, ok := config.(interface{ MonitoringInterval() int }); ok {
@@ -685,6 +784,15 @@ func (tr *TestRequest) WithQUICParams(params QUICTestParams) *TestRequest {
 	if params.OneWay {
 		tr.OneWay = true
 	}
+	return tr
+}
+
+// WithMPQUICParams adds MP-QUIC test parameters to the TestRequest. The
+// MP-QUIC test takes the QUIC test's parameters; its own settings travel in
+// TestRequest.MPQUIC.
+func (tr *TestRequest) WithMPQUICParams(params QUICTestParams) *TestRequest {
+	tr.WithQUICParams(params)
+	tr.TestType = MPQUICTest
 	return tr
 }
 

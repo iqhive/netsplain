@@ -126,17 +126,25 @@ func MergeCongestion(streams []*CongestionControl) *CongestionControl {
 	}
 }
 
+// CongestionHostInfo is one host's congestion-control configuration: what
+// a server advertises in ServerInfo.Congestion, and what the client reads
+// locally (ReadCongestionHostInfo).
 type CongestionHostInfo struct {
 	Platform string `json:"platform"`
-
+	// Default is the algorithm new TCP sockets get unless something
+	// overrides it; Source says whether it was read (system-default) or
+	// inferred.
 	Default   string           `json:"default,omitempty"`
 	Source    CongestionSource `json:"source"`
 	Available []string         `json:"available,omitempty"`
-
+	// Allowed are the algorithms an unprivileged process may select
+	// (Linux tcp_allowed_congestion_control).
 	Allowed []string `json:"allowed,omitempty"`
 	Detail  string   `json:"detail,omitempty"`
-
-	QUIC *CongestionControl `json:"quic,omitempty"`
+	// QUIC and MPQUIC are the controllers of the QUIC libraries linked into
+	// the binary (QUICCongestion), filled by a server for its probe reply.
+	QUIC   *CongestionControl `json:"quic,omitempty"`
+	MPQUIC *CongestionControl `json:"mp_quic,omitempty"`
 }
 
 // TCPSocketCongestion reads the algorithm of a plain or TLS TCP connection

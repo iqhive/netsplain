@@ -1,9 +1,12 @@
 package analyze
 
 import (
+	"bytes"
 	"fmt"
 	"net/netip"
 	"time"
+
+	"github.com/iqhive/netsplain/pkg/common"
 )
 
 const (
@@ -45,20 +48,22 @@ type Flow struct {
 	Packets, Bytes [2]int64
 	// Label names the test the flow belongs to (from Options.Labels);
 	// Investigation marks a flow of an investigation (its trials, hop
-	// walks).
+	// walks), Trial an investigation trial recognised by its request.
 	Label         string
 	Investigation bool
+	Trial         bool
 	// SYNTTL is the first client SYN's TTL, SYNs how many client SYNs were
 	// seen, Answered whether the server answered with a SYN-ACK or a RST.
 	SYNTTL   uint8
 	SYNs     int
 	Answered bool
 
-	clientISN  uint32
-	synSeen    bool
-	synAckSeen bool
-	closed     bool
-	probe      bool
+	clientISN   uint32
+	synSeen     bool
+	synAckSeen  bool
+	closed      bool
+	dataChecked bool
+	probe       bool
 }
 
 // Dir is the index of a direction in Packets and Bytes.
@@ -93,6 +98,8 @@ type flowTable struct {
 func newFlowTable(labels []FlowLabel) *flowTable {
 	return &flowTable{cur: make(map[flowKey]*Flow), labels: labels}
 }
+
+var trialPrefix = []byte(common.TrialRequestPrefix)
 
 // assign finds or creates p's flow, updates it and sets p.Flow and
 // p.FromClient. It returns nil when the table is full and p belongs to a
@@ -229,5 +236,9 @@ func (t *flowTable) update(f *Flow, p *Packet, src netip.AddrPort) {
 		if tcp.FIN || tcp.RST {
 			f.closed = true
 		}
+	}
+	if fromClient && !f.dataChecked && p.PayloadLen > 0 {
+		f.dataChecked = true
+		f.Trial = p.TCP != nil && bytes.HasPrefix(p.Payload, trialPrefix)
 	}
 }

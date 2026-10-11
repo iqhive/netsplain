@@ -200,9 +200,11 @@ func classifyProgressStatus(status string) (stage progressStage, phase string) {
 	return stageRunning, status
 }
 
+// progressLabel joins non-empty label parts, such as "[TCP LARGE DOWN]"
+// or "[BUFFERBLOAT UPLINK]", without trailing spaces.
 func progressLabel(p TestProgress, phase string) string {
 	parts := make([]string, 0, 4)
-	for _, s := range []string{string(p.TestType), string(p.TestSize), directionWord(p.Direction), phase} {
+	for _, s := range []string{progressTypeLabel(p.TestType), string(p.TestSize), directionWord(p.Direction), phase} {
 		if s != "" {
 			parts = append(parts, strings.ToUpper(s))
 		}
@@ -210,9 +212,23 @@ func progressLabel(p TestProgress, phase string) string {
 	return "[" + strings.Join(parts, " ") + "]"
 }
 
+// progressTypeLabel is a test type as the progress label names it: its
+// wire name, except where that reads badly in a label ("mp_quic" is shown
+// as "MP-QUIC", the name the flags and tables use).
+func progressTypeLabel(t TestType) string {
+	if t == MPQUICTest {
+		return "MP-QUIC"
+	}
+	return string(t)
+}
+
+// progressIsTimeBased reports whether a test type's Progress is
+// elapsed/duration, which is what lets the line derive the total from it.
+// DNS and MTU progress counts queries or addresses instead, so dividing
+// elapsed time by it would print a meaningless total.
 func progressIsTimeBased(t TestType) bool {
 	switch t {
-	case TCPTest, TCPFastOpenTest, TLSFastOpenTest, UDPTest, QUICTest, BufferbloatTest:
+	case TCPTest, TCPFastOpenTest, TLSFastOpenTest, UDPTest, QUICTest, MPQUICTest, BufferbloatTest:
 		return true
 	}
 	return false
