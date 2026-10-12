@@ -2,8 +2,8 @@ package client
 
 import "github.com/iqhive/netsplain/pkg/common"
 
-// quicUploadCongestion is the congestion control of a QUIC upload
-// leg, whose sender is this client running module's controller.
+// quicUploadCongestion is the congestion control of a QUIC or MP-QUIC
+// upload leg, whose sender is this client running module's controller.
 // The caller assigns it over whatever the server's upload frame decoded:
 // the server is that leg's receiver, so a value it sent would be wrong.
 func quicUploadCongestion(module string) *common.CongestionControl {

@@ -24,8 +24,8 @@ github.com/google/gopacket v1.1.19 h1:ves8RnFZPGiFnTS0uPQStjwru6uO6h+nlr9j6fL7kF
 github.com/google/gopacket v1.1.19/go.mod h1:iJ8V8n6KS+z2U1A8pUwu8bW5SyEMkXJB8Yo/Vo+TKTo=
 github.com/iqhive/cfggo v1.0.34 h1:9N9npSDFMkhanK0uIHhKk9JGplEL8yfoMi4QW2LJA0k=
 github.com/iqhive/cfggo v1.0.34/go.mod h1:XHnfdXpsBTyJmXJ9A3sKP5IndNM1fTzc0g07RP0+wOo=
-github.com/iqhive/iqlog v1.0.26 h1:T2Inu8e5jf7xuTDg0YJr6lBXsw9i4NT9y3Vr3g9MVnE=
-github.com/iqhive/iqlog v1.0.26/go.mod h1:z0Wnx6RzPw123rlhMhqiEJe031sTeZCG2UCMZjrrZlE=
+github.com/iqhive/iqlog v1.0.29 h1:ZnRctTVpXxB8V6xwmXP0wIgriSARlPz2L4hPpcY8UNs=
+github.com/iqhive/iqlog v1.0.29/go.mod h1:ovPSZlmUmX+EdPQ/rIhkOcSEavrHFRdjPkKRS156RMY=
 github.com/libp2p/go-netroute v0.4.0 h1:sZZx9hyANYUx9PZyqcgE/E1GUG3iEtTZHUEvdtXT7/Q=
 github.com/libp2p/go-netroute v0.4.0/go.mod h1:Nkd5ShYgSMS5MUKy/MU2T57xFoOKvvLR92Lic48LEyA=
 github.com/lucasb-eyer/go-colorful v1.4.1 h1:1EO+WB73+EH8EVbzlrG3KLAfEypQWVHIBqlTf+2hNss=
@@ -42,6 +42,8 @@ github.com/muesli/cancelreader v0.2.2 h1:3I4Kt4BQjOR54NavqnDogx/MIoWBFa0StPA8ELU
 github.com/muesli/cancelreader v0.2.2/go.mod h1:3XuTXfFS2VjM+HTLZY9Ak0l6eUKfijIfMUZ4EgX0QYo=
 github.com/muesli/termenv v0.16.0 h1:S5AlUN9dENB57rsbnkPyfdGuWIlkmzJjbFf0Tf5FWUc=
 github.com/muesli/termenv v0.16.0/go.mod h1:ZRfOIKPFDYQoDFF4Olj7/QJbW60Ol/kL1pU3VfY/Cnk=
+github.com/qoke/mp-quic-go v0.3.1 h1:dz9LkG+QZr2DY/voKFZuNdlmDY4HbrKHrg2jA5DGiNM=
+github.com/qoke/mp-quic-go v0.3.1/go.mod h1:F+vFZYYqsKSDyhSGC+PLDB3xlmBPkHGsLnir14jmOIU=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
 github.com/quic-go/quic-go v0.62.0 h1:ZHDjCk5OacATwGvs8PWE97CTvX7AqZiVoW7++ZOXTf8=

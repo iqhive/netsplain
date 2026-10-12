@@ -63,7 +63,7 @@ type Record struct {
 	// CongestionUp and CongestionDown record the upload client's and download
 	// server's sender algorithms (cubic, bbr, mixed, or empty when unknown).
 	// CongestionDown is meaningful only when HasDownload is true.
-	// Scheduled jobs record these values for TCP and UDP.
+	// Scheduled jobs support TCP and UDP, so no MP-QUIC column is required.
 	CongestionUp   string
 	CongestionDown string
 }

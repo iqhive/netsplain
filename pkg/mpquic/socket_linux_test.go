@@ -185,7 +185,9 @@ func TestMultiAddrPlatformLimitIsTheCommonOne(t *testing.T) {
 	if err := common.MPQUICMultiAddrSupported("windows", true); !errors.Is(err, common.ErrMPQUICMultiAddrUnsupported) {
 		t.Fatalf("windows: %v", err)
 	}
-
+	if Classify(common.MPQUICMultiAddrSupported("freebsd", true)) != ErrPlatform {
+		t.Fatal("a platform limit is not classified as such")
+	}
 }
 
 // Idle tuples are swept; a full table stops counting new tuples rather

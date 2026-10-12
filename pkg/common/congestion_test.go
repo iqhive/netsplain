@@ -115,6 +115,8 @@ func TestQUICCongestionTableCoversGoMod(t *testing.T) {
 	}
 }
 
+// TestQUICCongestionSourceStillReno re-checks the reviewed claim against
+// the module source when the module cache holds it (skipped otherwise).
 func TestQUICCongestionSourceStillReno(t *testing.T) {
 	cache := os.Getenv("GOMODCACHE")
 	if cache == "" {
@@ -138,6 +140,12 @@ func TestQUICCongestionSourceStillReno(t *testing.T) {
 			if !strings.Contains(s, "congestion.NewCubicSender(") || !strings.Contains(s, "true, // use Reno") {
 				t.Errorf("%s@%s no longer builds a Reno NewCubicSender; re-review", mod, ver)
 			}
+
+			if quicCongestionDetail[mod][ver] == mpquicPerPath &&
+				(!strings.Contains(s, "func (h *sentPacketHandler) newPathCongestionController(") ||
+					!strings.Contains(s, "if !r.congestion.CanSend(r.bytesInFlight) {")) {
+				t.Errorf("%s@%s no longer gates each path by its own controller; re-review", mod, ver)
+			}
 		}
 	}
 	if checked == 0 {
@@ -150,14 +158,40 @@ func TestQUICCongestionFromInjectedDeps(t *testing.T) {
 	defer func() { quicBuildDeps = saved }()
 	quicBuildDeps = func() map[string]*debug.Module {
 		return map[string]*debug.Module{
-			QUICGoModule: {Path: QUICGoModule, Version: "v0.62.0"},
+			QUICGoModule:   {Path: QUICGoModule, Version: "v0.62.0"},
+			MPQUICGoModule: {Path: MPQUICGoModule, Version: "v9.9.9"},
 		}
 	}
 	q := QUICCongestion(QUICGoModule, CCSideServer)
 	if q.Algorithm != "newreno" || q.Source != CCSourceLibrary || q.Detail != "quic-go v0.62.0" || q.Cell() != "newreno (server)" {
 		t.Fatalf("reviewed quic-go: %+v", q)
 	}
+	mp := QUICCongestion(MPQUICGoModule, CCSideClient)
+	if mp.Algorithm != "newreno" || mp.Source != CCSourceInferred || mp.Cell() != "newreno? (client)" {
+		t.Fatalf("unreviewed mp-quic-go: %+v", mp)
+	}
 	if u := QUICCongestion("example.com/none", CCSideClient); u.Algorithm != "" || u.Source != CCSourceUnknown {
 		t.Fatalf("unlinked module: %+v", u)
+	}
+}
+
+// The pinned transport reports its per-path congestion-controller design.
+func TestQUICCongestionDetailPerVersion(t *testing.T) {
+	saved := quicBuildDeps
+	defer func() { quicBuildDeps = saved }()
+	for ver, want := range map[string]string{
+		"v0.3.1": "mp-quic-go v0.3.1, one uncoupled controller per path",
+	} {
+		quicBuildDeps = func() map[string]*debug.Module {
+			return map[string]*debug.Module{MPQUICGoModule: {Path: MPQUICGoModule, Version: ver}}
+		}
+		if got := QUICCongestion(MPQUICGoModule, CCSideServer); got.Source != CCSourceLibrary || got.Detail != want {
+			t.Errorf("%s: %+v, want detail %q", ver, got, want)
+		}
+	}
+	for ver := range quicCongestionReviewed[MPQUICGoModule] {
+		if quicCongestionDetail[MPQUICGoModule][ver] == "" {
+			t.Errorf("mp-quic-go %s has no multipath design detail", ver)
+		}
 	}
 }

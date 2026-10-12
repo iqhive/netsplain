@@ -10,11 +10,17 @@ import (
 
 type GroupedResults struct {
 	TCPResults []TestResult
-
+	// TCPFastOpenResults and TLSFastOpenResults hold the Fast Open variants
+	// separately so they render as their own tables instead of being
+	// silently dropped (or colliding with plain TCP results of the same
+	// size).
 	TCPFastOpenResults []TestResult
 	TLSFastOpenResults []TestResult
 	UDPResults         []TestResult
 	QUICResults        []TestResult
+	// MPQUICResults holds the multipath QUIC test (--mp-quic), rendered as
+	// its own table with a per-path breakdown.
+	MPQUICResults      []TestResult
 	DNSResults         []TestResult
 	HTTPResults        []TestResult
 	QoSResults         []TestResult
@@ -39,6 +45,8 @@ func GroupResultsByType(results []TestResult) GroupedResults {
 			grouped.UDPResults = append(grouped.UDPResults, result)
 		case QUICTest:
 			grouped.QUICResults = append(grouped.QUICResults, result)
+		case MPQUICTest:
+			grouped.MPQUICResults = append(grouped.MPQUICResults, result)
 		case DNSTest:
 			grouped.DNSResults = append(grouped.DNSResults, result)
 		case HTTPTest:
@@ -154,6 +162,7 @@ func PrintGroupedResults(grouped GroupedResults) {
 	displayPerAddress(grouped.TLSFastOpenResults, func(r []TestResult) { displayTCPResultsTitled(tlsFastOpenTableTitle, r) })
 	displayPerAddress(grouped.UDPResults, DisplayUDPResults)
 	displayPerAddress(grouped.QUICResults, DisplayQUICResults)
+	displayPerAddress(grouped.MPQUICResults, DisplayMPQUICResults)
 	displayPerAddress(grouped.DNSResults, DisplayDNSResults)
 	displayPerAddress(grouped.HTTPResults, DisplayHTTPResults)
 	displayPerAddress(grouped.QoSResults, DisplayQoSResults)
@@ -1047,6 +1056,7 @@ func FastOpenStatus(r TestResult) string {
 	return fmt.Sprintf("not used 0/%d", n)
 }
 
+// DisplayQUICResults creates a formatted table for QUIC test results
 func DisplayQUICResults(results []TestResult) {
 	if len(results) == 0 {
 		return
@@ -1060,6 +1070,26 @@ func DisplayQUICResults(results []TestResult) {
 	colHeaders, cols, anyDown := directionColumns(resultsBySize)
 	headers := append([]string{"Metric"}, colHeaders...)
 
+	rows := quicMetricRows(cols)
+
+	showCongestion := hasCongestionInfo(cols)
+	if showCongestion {
+		rows = append(rows, congestionRow(cols))
+	}
+
+	DisplayTable("QUIC TEST RESULTS", headers, rows)
+	printDirectionNotes(cols, anyDown)
+	if showCongestion {
+		printCongestionNotes(cols, anyDown, "QUIC")
+	}
+
+	printECNAndDSCP(results)
+}
+
+// quicMetricRows builds the throughput, latency and jitter rows shared by
+// the QUIC and MP-QUIC tables (the framed QUIC protocol measures the same
+// figures over either library).
+func quicMetricRows(cols []resultColumn) []TableRow {
 	createDataArray := func(getValue func(TestResult) float64) []string {
 		return columnCells(cols, func(c resultColumn) string { return getValueOrDash(getValue(*c.R)) })
 	}
@@ -1072,6 +1102,7 @@ func DisplayQUICResults(results []TestResult) {
 		return columnCells(cols, func(c resultColumn) string { return getJitterOrDash(getValue(*c.R)) })
 	}
 
+	// Create rows
 	var rows []TableRow
 
 	rows = append(rows, TableRow{
@@ -1118,18 +1149,12 @@ func DisplayQUICResults(results []TestResult) {
 		Metric: "Max Jitter (ms)",
 		Data:   createJitterDataArray(func(r TestResult) float64 { return r.MaxJitter }),
 	})
+	return rows
+}
 
-	showCongestion := hasCongestionInfo(cols)
-	if showCongestion {
-		rows = append(rows, congestionRow(cols))
-	}
-
-	DisplayTable("QUIC TEST RESULTS", headers, rows)
-	printDirectionNotes(cols, anyDown)
-	if showCongestion {
-		printCongestionNotes(cols, anyDown, "QUIC")
-	}
-
+// printECNAndDSCP prints the ECN and DSCP lines of a result group when it
+// carries them (they are global, not per test size).
+func printECNAndDSCP(results []TestResult) {
 	if len(results) > 0 {
 		r := results[0]
 		if r.ECNECT0+r.ECNECT1+r.ECNCE > 0 {

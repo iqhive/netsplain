@@ -30,7 +30,8 @@ const (
 	// CCSourceInferred: from the OS version, or from a QUIC library version
 	// outside the reviewed table; no query exists.
 	CCSourceInferred CongestionSource = "inferred"
-	// CCSourceLibrary: fixed by a reviewed version of quic-go.
+	// CCSourceLibrary: fixed by the user-space transport (quic-go,
+	// mp-quic-go) at a reviewed version.
 	CCSourceLibrary CongestionSource = "library"
 	// CCSourceUnknown: nothing to go on; Detail says why.
 	CCSourceUnknown CongestionSource = "unknown"

@@ -5,15 +5,29 @@ import (
 	"sync"
 )
 
-const QUICGoModule = "github.com/quic-go/quic-go"
+// QUIC library module paths whose congestion controller netsplain reports:
+// quic-go runs the standard QUIC test, the mp-quic-go transport
+// the MP-QUIC test.
+const (
+	QUICGoModule   = "github.com/quic-go/quic-go"
+	MPQUICGoModule = "github.com/qoke/mp-quic-go"
+)
 
 var quicCongestionReviewed = map[string]map[string]string{
-	QUICGoModule: {"v0.62.0": "newreno"},
+	QUICGoModule:   {"v0.62.0": "newreno"},
+	MPQUICGoModule: {"v0.3.1": "newreno"},
 }
 
-var quicCongestionDetail = map[string]string{}
+const mpquicPerPath = "one uncoupled controller per path"
 
-var quicCongestionLastKnown = map[string]string{QUICGoModule: "newreno"}
+// quicCongestionDetail describes the pinned transport's multipath controller.
+var quicCongestionDetail = map[string]map[string]string{
+	MPQUICGoModule: {"v0.3.1": mpquicPerPath},
+}
+
+// quicCongestionLastKnown is a module's algorithm at its newest reviewed
+// version, reported as inferred for an unreviewed one.
+var quicCongestionLastKnown = map[string]string{QUICGoModule: "newreno", MPQUICGoModule: "newreno"}
 
 // quicBuildDeps lists the modules the toolchain stamped into this binary.
 // It only holds modules actually linked: a test binary of a package that
@@ -31,6 +45,11 @@ var quicBuildDeps = sync.OnceValue(func() map[string]*debug.Module {
 	return deps
 })
 
+// QUICCongestion reports the controller the QUIC library module linked
+// into this binary uses for side's sender, from the module version in the
+// binary's build info and the reviewed table above: Source library at a
+// reviewed version, inferred (last known algorithm) at an unreviewed one,
+// unknown when the module is not linked.
 func QUICCongestion(module string, side CongestionSide) *CongestionControl {
 	cc := &CongestionControl{Side: side, Source: CCSourceUnknown}
 	d := quicBuildDeps()[module]
@@ -46,7 +65,7 @@ func QUICCongestion(module string, side CongestionSide) *CongestionControl {
 	if algo, ok := quicCongestionReviewed[module][version]; ok && version != "" {
 		cc.Algorithm, cc.Source = algo, CCSourceLibrary
 		cc.Detail = name + " " + version
-		if extra := quicCongestionDetail[module]; extra != "" {
+		if extra := quicCongestionDetail[module][version]; extra != "" {
 			cc.Detail += ", " + extra
 		}
 		return cc
@@ -65,6 +84,8 @@ func shortQUICModule(module string) string {
 	switch module {
 	case QUICGoModule:
 		return "quic-go"
+	case MPQUICGoModule:
+		return "mp-quic-go"
 	}
 	return module
 }

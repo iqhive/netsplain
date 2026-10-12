@@ -185,7 +185,8 @@ func ValidateMPQUICOptions(o MPQUICOptions, goos string) error {
 // client then builds the leg's final value: its own settings, Paths
 // assembled from both ends, and ServerFlows passed through unchanged.
 type MPQUICInfo struct {
-	// Negotiated is true when both ends advertised multipath support. Otherwise the
+	// Negotiated is true when both ends advertised multipath support
+	// (mp-quic-go ConnectionState().SupportsMultipath); false means the
 	// connection ran as single-path QUIC and Note says why.
 	Negotiated bool   `json:"negotiated"`
 	Scheduler  string `json:"scheduler,omitempty"`
@@ -211,7 +212,7 @@ type MPQUICInfo struct {
 // receiver; packet and byte counts come from the UDP sockets and include
 // QUIC ACK and control packets.
 type MPQUICPath struct {
-	// ID is the client's QUIC path ID (0 is the handshake path).
+	// ID is the client's mp-quic-go path ID (0 is the handshake path).
 	ID uint32 `json:"id"`
 	// Local and Remote are the client's tuple (ip:port), as the client saw
 	// it: client source -> server address.
@@ -244,6 +245,18 @@ type MPQUICPath struct {
 	// UpMs is dial start to the path's first packet in each direction (its
 	// bring-up time); 0 for a path that never carried traffic.
 	UpMs float64 `json:"up_ms,omitempty"`
+	// CwndBytes and BytesInFlight are the sender's congestion window and
+	// bytes in flight for the path at the leg's end (the client's on
+	// upload, the server's on download); PeakCwndBytes and
+	// PeakBytesInFlight their highest values during the leg. The sender's
+	// QUIC stack samples them with each ack-eliciting packet sent or
+	// acknowledged on the path. Zero values are omitted when the sender
+	// supplies no sample, the path carries no ack-eliciting packet, or
+	// the server's download counters cannot be matched to the path.
+	CwndBytes         uint64 `json:"cwnd_bytes,omitempty"`
+	BytesInFlight     uint64 `json:"bytes_in_flight,omitempty"`
+	PeakCwndBytes     uint64 `json:"peak_cwnd_bytes,omitempty"`
+	PeakBytesInFlight uint64 `json:"peak_bytes_in_flight,omitempty"`
 }
 
 // MPQUICFlow is one local/remote UDP tuple's socket counters on one host
@@ -262,4 +275,12 @@ type MPQUICFlow struct {
 	DeclaredLost uint64  `json:"declared_lost,omitempty"`
 	SRTTMs       float64 `json:"srtt_ms,omitempty"`
 	RTTVarMs     float64 `json:"rttvar_ms,omitempty"`
+	// CwndBytes, BytesInFlight and their peaks are this host's congestion
+	// figures for the path, as in MPQUICPath. The server reports them only
+	// on the download leg, where it is the sender; they are absent on the
+	// upload leg and when the server omits them.
+	CwndBytes         uint64 `json:"cwnd_bytes,omitempty"`
+	BytesInFlight     uint64 `json:"bytes_in_flight,omitempty"`
+	PeakCwndBytes     uint64 `json:"peak_cwnd_bytes,omitempty"`
+	PeakBytesInFlight uint64 `json:"peak_bytes_in_flight,omitempty"`
 }

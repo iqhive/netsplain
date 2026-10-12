@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -85,6 +86,32 @@ func TestCongestionAndMPQUICFieldsOmitted(t *testing.T) {
 	for _, key := range []string{"congestion", "mp_quic_port"} {
 		if strings.Contains(string(b), key) {
 			t.Errorf("server info JSON carries %q without data: %s", key, b)
+		}
+	}
+}
+
+// Absent congestion windows are omitted from JSON; a present window
+// serializes all four counters.
+func TestMPQUICWindowJSON(t *testing.T) {
+	keys := []string{"cwnd_bytes", "bytes_in_flight", "peak_cwnd_bytes", "peak_bytes_in_flight"}
+	for _, v := range []any{MPQUICPath{}, MPQUICFlow{}} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range keys {
+			if strings.Contains(string(b), k) {
+				t.Errorf("%T JSON carries %q without data: %s", v, k, b)
+			}
+		}
+	}
+	b, err := json.Marshal(MPQUICPath{CwndBytes: 1, BytesInFlight: 2, PeakCwndBytes: 3, PeakBytesInFlight: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, k := range keys {
+		if want := fmt.Sprintf(`"%s":%d`, k, i+1); !strings.Contains(string(b), want) {
+			t.Errorf("path JSON missing %s: %s", want, b)
 		}
 	}
 }

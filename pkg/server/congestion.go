@@ -5,7 +5,7 @@ import "github.com/iqhive/netsplain/pkg/common"
 
 // annotateQUICCongestion sets the congestion control of a QUIC result
 // frame the server is about to send: the library controller of module
-// (common.QUICGoModule) on the download leg, which
+// (common.QUICGoModule or common.MPQUICGoModule) on the download leg, which
 // this server sends; nothing on the upload leg.
 func annotateQUICCongestion(module string, dir common.Direction, r *common.TestResult) {
 	if r == nil || dir != common.DirectionDownload {

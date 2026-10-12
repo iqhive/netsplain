@@ -41,7 +41,7 @@ func congestionMarked(cc *CongestionControl) bool {
 
 // congestionNotes builds the footnote lines under a table whose
 // "Congestion Control" row was printed. library names the transport for
-// the library line ("QUIC"; empty for TCP tables, whose values
+// the library line ("QUIC", "MP-QUIC"; empty for TCP tables, whose values
 // come from sockets). The first line says whose sender each column is; the
 // rest, indented, explain "?" cells, "mixed" legs, unknown values and the
 // QUIC library's fixed controller, each only when a cell needs it.

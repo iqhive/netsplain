@@ -81,39 +81,3 @@ func TestSummaryCongestionAndMPQUICRoundTrip(t *testing.T) {
 		}
 	}
 }
-
-// mpquicFixture contains round synthetic counters and rates for two paths.
-// Each leg reports the pinned transport's per-path NewReno controllers.
-func mpquicFixture() TestResult {
-	lib := func(side CongestionSide) *CongestionControl {
-		return &CongestionControl{Algorithm: "newreno", Side: side, Source: CCSourceLibrary, Detail: "one controller per path"}
-	}
-	pid := uint32(1)
-	return TestResult{
-		Type: MPQUICTest, Direction: DirectionUpload, Size: LargeTest, RequestSize: 10485760, Duration: 1,
-		MinThroughput: 14, MeanThroughput: 15, MaxThroughput: 16, MeanLatency: 20,
-		CongestionControl: lib(CCSideClient),
-		MPQUIC: &MPQUICInfo{
-			Negotiated: true, Scheduler: MPQUICSchedulerRoundRobin, MaxPaths: 4,
-			LocalAddrs: []string{"127.0.0.1", "127.0.0.2"},
-			Paths: []MPQUICPath{
-				{ID: 0, Local: "127.0.0.1:40000", Remote: "127.0.0.1:5203", Mbps: 8.0, SharePct: 50.0, PacketsSent: 1000, BytesSent: 1000000, PacketsReceived: 1000, BytesReceived: 1000000, PeerMatched: true, DeclaredLost: 3, SRTTMs: 20, UpMs: 100},
-				{ID: 1, Local: "127.0.0.2:40000", Remote: "127.0.0.1:5203", Mbps: 8.0, SharePct: 50.0, PacketsSent: 1000, BytesSent: 1000000, PacketsReceived: 999, BytesReceived: 999000, PeerMatched: true, RealLost: 1, SRTTMs: 40, UpMs: 200},
-			},
-			ServerFlows: []MPQUICFlow{{Local: "127.0.0.1:5203", Remote: "127.0.0.2:40000", RxPackets: 999, RxBytes: 999000, PathID: &pid}},
-		},
-		Download: &TestResult{
-			Type: MPQUICTest, Direction: DirectionDownload, Size: LargeTest, RequestSize: 262128, Duration: 1,
-			MinThroughput: 14, MeanThroughput: 15, MaxThroughput: 16,
-			CongestionControl: lib(CCSideServer),
-			MPQUIC: &MPQUICInfo{
-				Negotiated: true, Scheduler: MPQUICSchedulerRoundRobin, MaxPaths: 4,
-				LocalAddrs: []string{"127.0.0.1", "127.0.0.2"},
-				Paths: []MPQUICPath{
-					{ID: 0, Local: "127.0.0.1:40000", Remote: "127.0.0.1:5203", Mbps: 8.0, SharePct: 50.0, PacketsSent: 1000, PacketsReceived: 1000, BytesReceived: 1000000, PeerMatched: true},
-					{ID: 1, Local: "127.0.0.2:40000", Remote: "127.0.0.1:5203", Mbps: 8.0, SharePct: 50.0, PacketsSent: 1000, PacketsReceived: 1000, BytesReceived: 1000000, PeerMatched: true},
-				},
-			},
-		},
-	}
-}

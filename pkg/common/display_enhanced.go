@@ -7,6 +7,7 @@ import (
 	"strings"
 )
 
+// EnhancedDisplay provides detailed display of all collected metrics
 func PrintEnhancedResults(grouped GroupedResults) {
 	fmt.Println("┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐")
 	fmt.Println("│                                        ENHANCED DETAILED RESULTS                                               │")
@@ -18,6 +19,7 @@ func PrintEnhancedResults(grouped GroupedResults) {
 	displayPerAddress(grouped.TLSFastOpenResults, func(r []TestResult) { printEnhancedTCPResultsTitled("ENHANCED TLS FAST OPEN TEST RESULTS", r) })
 	displayPerAddress(grouped.UDPResults, printEnhancedUDPResults)
 	displayPerAddress(grouped.QUICResults, printEnhancedQUICResults)
+	displayPerAddress(grouped.MPQUICResults, printEnhancedMPQUICResults)
 	displayPerAddress(grouped.DNSResults, printEnhancedDNSResults)
 	displayPerAddress(grouped.HTTPResults, printEnhancedHTTPResults)
 	displayPerAddress(grouped.QoSResults, printEnhancedQoSResults)
