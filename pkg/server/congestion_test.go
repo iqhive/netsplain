@@ -72,11 +72,16 @@ func TestProbeWantInfoCongestion(t *testing.T) {
 	if cg.QUIC != nil && moduleVersion(common.QUICGoModule) == "v0.62.0" && cg.QUIC.Detail != "quic-go v0.62.0" {
 		t.Errorf("Congestion.QUIC.Detail = %q, want %q", cg.QUIC.Detail, "quic-go v0.62.0")
 	}
+	checkLibraryCC(t, "Congestion.MPQUIC", cg.MPQUIC, common.MPQUICGoModule, common.CCSideServer)
+	if moduleVersion(common.MPQUICGoModule) != "" && cg.MPQUIC != nil &&
+		!strings.Contains(cg.MPQUIC.Detail, "one uncoupled controller per path") {
+		t.Errorf("Congestion.MPQUIC.Detail = %q, want the per-path controller note", cg.MPQUIC.Detail)
+	}
 }
 
 func TestCongestionHostInfoNeverNil(t *testing.T) {
 	h := congestionHostInfo()
-	if h == nil || h.Platform != runtime.GOOS || h.QUIC == nil {
+	if h == nil || h.Platform != runtime.GOOS || h.QUIC == nil || h.MPQUIC == nil {
 		t.Fatalf("congestionHostInfo() = %+v", h)
 	}
 }

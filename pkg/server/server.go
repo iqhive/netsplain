@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,37 +30,60 @@ import (
 type Server struct {
 	address      string
 	tcpPort      int
-	tlsPort      int
+	tlsPort      int // Separate TLS port
 	udpPort      int
-	quicPort     int
+	quicPort     int // Dedicated port for QUIC
 	tcpListener  net.Listener
-	tlsListener  net.Listener
+	tlsListener  net.Listener // Separate TLS listener
 	udpConn      *net.UDPConn
 	quicListener *quic.Listener
 	running      bool
 	mu           sync.Mutex
 	verbose      bool
-
+	// useTLS opens the TLS listener (NewServer's argument).
 	useTLS bool
-
+	// tlsRequired makes a TLS listener failure fatal to Start (--use-tls);
+	// otherwise the default-on TLS listener degrades to a warning.
 	tlsRequired bool
 	tlsCertFile string
 	tlsKeyFile  string
-
+	// selfSigned is the in-memory certificate generated on first need and
+	// reused across restarts; serverCert is the one the TLS listener of the
+	// current Start serves (nil without one). QUIC shares whichever exists
+	// (see tls_cert.go).
 	selfSigned  *tls.Certificate
 	serverCert  *tls.Certificate
 	pcapCapture *pcap.LiveCapture
-
+	// pinCapture is pcapCapture for the connection handlers, which pin
+	// the capture's segments (capture_pin.go) concurrently with Start and
+	// Stop; lastPCAPRing describes the last rotating capture after Stop.
+	pinCapture   atomic.Pointer[pcap.LiveCapture]
+	lastPCAPRing *pcap.RingSummary
+	// pcapSnapLen is the next capture's snapshot length: headers only
+	// unless SetPCAPFullPackets asked for whole packets.
+	pcapSnapLen int
+	// caps is what the current Start set up, advertised in probe replies
+	// (see serverinfo.go); nil while stopped.
 	caps atomic.Pointer[listenerCaps]
-
+	// quicTransport and quicConn are the transport and UDP socket behind
+	// quicListener. They are owned here (rather than created by
+	// quic.ListenAddr) so Stop can release the port immediately.
 	quicTransport *quic.Transport
 	quicConn      *net.UDPConn
-
+	// conns and quicSessions track accepted connections so Stop can close
+	// them; connsClosed marks the window after Stop in which a late Accept
+	// must not be tracked (it would otherwise run on a stopped server).
 	connsMu      sync.Mutex
 	conns        map[net.Conn]struct{}
-	quicSessions map[*quic.Conn]struct{}
+	quicSessions map[quicSession]struct{}
 	connsClosed  bool
-
+	// mpquic is the MP-QUIC listener's configuration and state: nil
+	// options (the default) keep it off; see SetMPQUIC and mpquic.go.
+	mpquic mpquicState
+	// Download (server->client) admission shared by TCP, QUIC and UDP: the
+	// slot counters behind acquireDownloadSlot, the context every download
+	// sender watches so Stop ends them, and the UDP senders Stop waits for
+	// so none outlives the socket it writes to (see download_limits.go).
 	dlMu       sync.Mutex
 	dlGlobal   int
 	dlPerIP    map[netip.Addr]int
@@ -227,7 +251,11 @@ func (s *Server) closeTLSListener() {
 	}
 }
 
-// NewServer constructs the configured measurement server.
+// NewServer returns a stopped server. useTLS opens the TLS-over-TCP
+// listener on tlsPort (on by default in the CLI, see --tls-listener); it is
+// best effort unless SetTLSRequired(true) is called before Start. Without
+// tlsCertFile/tlsKeyFile the listener serves an in-memory self-signed
+// certificate.
 func NewServer(address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) *Server {
 	return &Server{
 		address:     address,
@@ -239,6 +267,8 @@ func NewServer(address string, tcpPort int, tlsPort int, udpPort int, quicPort i
 		useTLS:      useTLS,
 		tlsCertFile: tlsCertFile,
 		tlsKeyFile:  tlsKeyFile,
+
+		pcapSnapLen: pcap.HeaderSnapLen,
 	}
 }
 
@@ -309,6 +339,12 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
 
+	if s.mpquic.opts != nil {
+		if err := s.startMPQUIC(caps); err != nil {
+			iqlog.Warnf("MP-QUIC listener disabled: %v (MP-QUIC tests will fail with a reason on the client)", err)
+		}
+	}
+
 	s.connsMu.Lock()
 	s.connsClosed = false
 	s.connsMu.Unlock()
@@ -328,6 +364,9 @@ func (s *Server) Start() error {
 		logMsg += fmt.Sprintf(", %s:%d (TLS)", s.address, s.tlsPort)
 	}
 	logMsg += fmt.Sprintf(", %s:%d (UDP), %s:%d (QUIC)", s.address, s.udpPort, s.address, s.quicPort)
+	if p := s.mpquicPort(); p != 0 {
+		logMsg += fmt.Sprintf(", %s:%d (MP-QUIC)", s.address, p)
+	}
 	iqlog.Infof("%s", logMsg)
 	return nil
 }
@@ -374,6 +413,8 @@ func (s *Server) Stop() error {
 		_ = s.quicConn.Close()
 		s.quicConn = nil
 	}
+
+	s.stopMPQUIC()
 
 	iqlog.Infof("NetSplain server stopped")
 	return nil
@@ -471,25 +512,30 @@ func (s *Server) untrackConn(conn net.Conn) {
 	s.connsMu.Unlock()
 }
 
-func (s *Server) trackQUIC(session *quic.Conn) bool {
+// trackQUIC registers an accepted QUIC or MP-QUIC connection for Stop(),
+// with the same contract as trackConn.
+func (s *Server) trackQUIC(session quicSession) bool {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	if s.connsClosed {
 		return false
 	}
 	if s.quicSessions == nil {
-		s.quicSessions = make(map[*quic.Conn]struct{})
+		s.quicSessions = make(map[quicSession]struct{})
 	}
 	s.quicSessions[session] = struct{}{}
 	return true
 }
 
-func (s *Server) untrackQUIC(session *quic.Conn) {
+func (s *Server) untrackQUIC(session quicSession) {
 	s.connsMu.Lock()
 	delete(s.quicSessions, session)
 	s.connsMu.Unlock()
 }
 
+// closeConns closes every accepted TCP/TLS connection and QUIC session so
+// Stop() actually stops in-flight tests instead of leaving handlers
+// streaming, and marks the set closed so a late Accept is refused.
 func (s *Server) closeConns() {
 	s.connsMu.Lock()
 	s.connsClosed = true
@@ -498,7 +544,7 @@ func (s *Server) closeConns() {
 		conns = append(conns, conn)
 	}
 	s.conns = nil
-	sessions := make([]*quic.Conn, 0, len(s.quicSessions))
+	sessions := make([]quicSession, 0, len(s.quicSessions))
 	for session := range s.quicSessions {
 		sessions = append(sessions, session)
 	}
@@ -513,15 +559,28 @@ func (s *Server) closeConns() {
 	}
 }
 
+// countingReader counts the bytes read through it, so a connection that
+// fails before sending anything can be told from one that broke off mid-way.
+// It also keeps the first few bytes, enough to recognise an investigation
+// trial's request (common.TrialRequestPrefix) that never arrived whole.
 type countingReader struct {
-	r io.Reader
-	n int64
+	r    io.Reader
+	n    int64
+	head []byte
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+	if room := len(common.TrialRequestPrefix) - len(c.head); room > 0 {
+		c.head = append(c.head, p[:min(n, room)]...)
+	}
 	return n, err
+}
+
+// trialPrefix reports whether what was read so far opens a trial request.
+func (c *countingReader) trialPrefix() bool {
+	return string(c.head) == common.TrialRequestPrefix
 }
 
 func (s *Server) handleTCPConnection(conn net.Conn) {
@@ -549,10 +608,14 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		WantInfo bool `json:"want-info,omitempty"`
 
+		Trial bool `json:"trial,omitempty"`
+
 		UploadEOF bool `json:"upload-eof,omitempty"`
 	}
 
 	paramsReader := &countingReader{r: conn}
+
+	defer func() { s.pinConnCapture(diag, testParams.Trial || paramsReader.trialPrefix()) }()
 	decoder := json.NewDecoder(io.LimitReader(paramsReader, maxControlSessionBytes))
 
 	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
@@ -566,6 +629,9 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		case paramsReader.n == 0 && errors.Is(err, syscall.ECONNRESET):
 
 			iqlog.Debugf("Connection from %s reset before sending test parameters", clientAddr)
+		case paramsReader.trialPrefix() && isPeerAbort(err):
+
+			iqlog.Debugf("Investigation trial from %s aborted after %d request bytes: %v", clientAddr, paramsReader.n, err)
 		default:
 			iqlog.Errorf("Error decoding test parameters: %v", err)
 		}
@@ -627,8 +693,8 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		return
 	}
 
-	iqlog.Debugf("%s test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB, FastOpen=%v, MTUHint=%d, Bidir=%v, DownloadDuration=%ds",
-		testTypeStr, tcpParams.Size, tcpParams.Parallel, tcpParams.Duration, tcpParams.BufferSize, tcpParams.UseFastOpen, tcpParams.MTUHint, bidir, downloadDuration)
+	iqlog.Debugf("%s test started: Size=%s, Parallel=%d, Duration=%ds, Buffer=%dKB, FastOpen=%v, MTUHint=%d, Bidir=%v, DownloadDuration=%ds, Trial=%v",
+		testTypeStr, tcpParams.Size, tcpParams.Parallel, tcpParams.Duration, tcpParams.BufferSize, tcpParams.UseFastOpen, tcpParams.MTUHint, bidir, downloadDuration, testParams.Trial)
 
 	diag.startBaseline()
 
@@ -640,7 +706,13 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		tcpCongestionAck(ack, common.LocalTCPCongestion(conn, common.CCSideServer))
 	}
 	if err := json.NewEncoder(conn).Encode(ack); err != nil {
-		iqlog.Errorf("Error sending acknowledgment: %v", err)
+		switch {
+		case testParams.Trial && isPeerAbort(err):
+			iqlog.Debugf("Investigation trial from %s aborted before its ready ack: %v", clientAddr, err)
+
+		default:
+			iqlog.Errorf("Error sending acknowledgment: %v", err)
+		}
 		return
 	}
 	if testParams.Mode == "download" {
@@ -670,6 +742,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 					MTUHint:           tcpParams.MTUHint,
 					ServerConn:        diag.finish(conn),
 					CongestionControl: common.LocalTCPCongestion(conn, common.CCSideServer),
+					CapturePressure:   s.capturePressure(startTime, endTime),
 				}
 				if fa := result.ServerConn.FastOpenAccepted; fa != nil {
 					result.FastOpenSuccessful = *fa
@@ -742,6 +815,8 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		result.ServerConn = diag.finish(conn)
 
+		result.CapturePressure = s.capturePressure(startTime, endTime)
+
 		switch fa := result.ServerConn.FastOpenAccepted; {
 		case fa != nil:
 			result.FastOpenSuccessful = *fa
@@ -761,7 +836,13 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		switch err := json.NewEncoder(conn).Encode(result); {
 		case err != nil:
-			iqlog.Errorf("Error sending result: %v", err)
+			switch {
+			case testParams.Trial && isPeerAbort(err):
+				iqlog.Debugf("Investigation trial from %s aborted before its result: %v", clientAddr, err)
+
+			default:
+				iqlog.Errorf("Error sending result: %v", err)
+			}
 
 		case bidir:
 
@@ -812,6 +893,10 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 					return
 				}
 
+				if testParams.Trial && isPeerAbort(err) {
+					iqlog.Debugf("Investigation trial from %s aborted by the client after %d bytes: %v", clientAddr, bytesReceived, err)
+					return
+				}
 				iqlog.Errorf("Error reading from TCP connection: %v", err)
 				return
 			}
@@ -1221,34 +1306,41 @@ func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byt
 	}
 }
 
+// StartPCAPCapture captures server traffic to outputFile. With no
+// enabledTests, cover every active listener on its bound port: TCP, UDP,
+// QUIC and optional TLS and MP-QUIC. The server has no DNS listener.
 func (s *Server) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
-	return s.startCapture(outputFile, enabledTests, nil)
-}
-
-func (s *Server) StartPCAPRing(rot pcap.RotationConfig, enabledTests []common.TestType) error {
-	return s.startCapture(rot.Prefix+"*.pcap", enabledTests, &rot)
-}
-
-func (s *Server) startCapture(outputFile string, enabledTests []common.TestType, rotation *pcap.RotationConfig) error {
-	if s.pcapCapture != nil {
-		return fmt.Errorf("PCAP capture already active")
-	}
-
-	enabledTestStrings := make([]string, len(enabledTests))
-	for i, test := range enabledTests {
-		enabledTestStrings[i] = string(test)
-	}
-	filter := pcap.GenerateCaptureFilter(pcap.FilterOptions{
-		TCPPort: s.tcpPort, TLSPort: s.tlsPort, UDPPort: s.udpPort, QUICPort: s.quicPort,
-		ServerAddr: s.address, EnabledTests: enabledTestStrings,
-	})
-
-	config := pcap.CaptureConfig{
+	return s.startPCAP(pcap.CaptureConfig{
 		OutputFile:     outputFile,
-		Rotation:       rotation,
-		Filter:         filter,
+		Filter:         s.captureFilter(enabledTests),
 		RingBufferSize: 10000,
 		MaxFileSize:    100 * 1024 * 1024,
+		SnapLen:        s.pcapSnapLen,
+	}, outputFile)
+}
+
+// SetPCAPFullPackets selects full packets for subsequent captures instead
+// of the default headers-only snapshots. Per-leg capturePressure reports
+// warn when capture drops or CPU use may limit the measurement.
+func (s *Server) SetPCAPFullPackets(full bool) {
+	s.pcapSnapLen = pcap.SnapLenFor(full)
+}
+
+// StartPCAPRing starts the automatic server capture as a bounded ring
+// using the StartPCAPCapture filter. It pins investigation-trial segments
+// and connections with detected loss.
+func (s *Server) StartPCAPRing(rot pcap.RotationConfig, enabledTests []common.TestType) error {
+	return s.startPCAP(pcap.CaptureConfig{
+		Filter:         s.captureFilter(enabledTests),
+		RingBufferSize: 10000,
+		Rotation:       &rot,
+		SnapLen:        s.pcapSnapLen,
+	}, filepath.Join(rot.Dir, rot.Prefix+"*.pcap"))
+}
+
+func (s *Server) startPCAP(config pcap.CaptureConfig, where string) error {
+	if s.pcapCapture != nil {
+		return fmt.Errorf("PCAP capture already active")
 	}
 
 	liveCapture, err := pcap.NewLiveCapture(config)
@@ -1261,14 +1353,40 @@ func (s *Server) startCapture(outputFile string, enabledTests []common.TestType,
 	}
 
 	s.pcapCapture = liveCapture
+	s.pinCapture.Store(liveCapture)
+	s.lastPCAPRing = nil
 
 	deviceName := liveCapture.DeviceName()
 	if deviceName == "" {
 		deviceName = "unknown"
 	}
-	iqlog.Infof("Started server PCAP capture to %s on %s with filter: %s", outputFile, deviceName, filter)
+	snapLen := config.SnapLen
+	if snapLen <= 0 {
+		snapLen = pcap.FullSnapLen
+	}
+	iqlog.Infof("Started server PCAP capture to %s on %s (%d bytes per packet) with filter: %s", where, deviceName, snapLen, config.Filter)
 
 	return nil
+}
+
+// captureFilter is the automatic capture filter for StartPCAPCapture.
+func (s *Server) captureFilter(enabledTests []common.TestType) string {
+	tlsPort := 0
+	if s.TLSListening() {
+		tlsPort = s.GetTLSPort()
+	}
+	mpquicPort := s.GetMPQUICPort()
+	tests := pcap.ServerListenerTests(tlsPort, mpquicPort)
+	if len(enabledTests) > 0 {
+		tests = make([]string, len(enabledTests))
+		for i, test := range enabledTests {
+			tests[i] = string(test)
+		}
+	}
+	return pcap.GenerateCaptureFilter(pcap.FilterOptions{
+		TCPPort: s.GetTCPPort(), TLSPort: tlsPort, UDPPort: s.GetUDPPort(), QUICPort: s.GetQUICPort(), MPQUICPort: mpquicPort,
+		ServerAddr: s.address, EnabledTests: tests,
+	})
 }
 
 // StopPCAPCapture stops the server capture. It also succeeds when no capture was started.
@@ -1279,8 +1397,11 @@ func (s *Server) StopPCAPCapture() error {
 
 	capture := s.pcapCapture
 	s.pcapCapture = nil
+	s.pinCapture.Store(nil)
 
-	if err := capture.StopLiveCapture(); err != nil {
+	err := capture.StopLiveCapture()
+	s.lastPCAPRing = capture.RingSummary()
+	if err != nil {
 		return fmt.Errorf("failed to stop PCAP capture: %w", err)
 	}
 
@@ -1288,6 +1409,12 @@ func (s *Server) StopPCAPCapture() error {
 	iqlog.Infof("Stopped server PCAP capture: %d packets, %d bytes written", packetCount, fileSize)
 
 	return nil
+}
+
+// PCAPRingSummary describes the last rotating capture once StopPCAPCapture
+// has returned (nil for a single-file capture or none).
+func (s *Server) PCAPRingSummary() *pcap.RingSummary {
+	return s.lastPCAPRing
 }
 
 // IsPCAPActive reports whether the server is currently capturing packets.

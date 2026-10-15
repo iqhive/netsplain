@@ -39,7 +39,8 @@ func (c *Client) RunQUICTestWithRequest(testReq *common.TestRequest, progressCal
 	return c.runQUICTestWithRequest(testReq, progressCallback)
 }
 
-func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+func (c *Client) runQUICTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback) (result *common.TestResult, err error) {
+	defer func() { c.noteCapturePressure(result, err) }()
 	addresses, err := c.resolveAddresses(testReq.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -97,11 +98,74 @@ func (c *Client) quicTLSConfig() *tls.Config {
 	}
 }
 
-func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
-	var serverAddr string
+// quicStream is the part of a QUIC stream the framed throughput protocol
+// uses. quic-go's *quic.Stream and mp-quic-go's *Stream both satisfy it
+// (their StreamID types differ, so it is left out), so the standard QUIC
+// test and the MP-QUIC test share runQUICThroughput.
+type quicStream interface {
+	io.Reader
+	io.Writer
+	io.Closer
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
+// quicRun describes one framed throughput session for runQUICThroughput:
+// the test it is labelled as, the QUIC library it runs on, and optional
+// per-leg hooks for transport-specific statistics.
+type quicRun struct {
+	// testType labels the init line, the progress reports and both legs'
+	// results (common.QUICTest or common.MPQUICTest).
+	testType common.TestType
+	// module is the QUIC library's module path (common.QUICGoModule or
+	// common.MPQUICGoModule), for congestion-control reporting.
+	module string
+	// legStarted is called when a leg's measurement window opens (upload:
+	// right after the server's ready ack; download: when the leg begins);
+	// legEnding once the client has finished its own side of the leg
+	// (upload: end marker written; download: its result frame written),
+	// before it waits for the server's result frame, which the server
+	// writes right after cutting its own counters; legDone once the leg's
+	// result is complete, before it is returned, so it may add fields such
+	// as TestResult.MPQUIC. All may be nil and are not called for a leg
+	// that failed.
+	legStarted func(dir common.Direction)
+	legEnding  func(dir common.Direction)
+	legDone    func(dir common.Direction, r *common.TestResult)
+	// pathTag is the MP-QUIC connection's path-tag token, sent in the init
+	// line ("path-tag") so the server can tie the tags to the connection
+	// (pkg/mpquic/pathtag.go); empty for the standard QUIC test. Servers
+	// that predate it ignore the field.
+	pathTag string
+}
+
+func (r quicRun) started(dir common.Direction) {
+	if r.legStarted != nil {
+		r.legStarted(dir)
+	}
+}
+
+func (r quicRun) ending(dir common.Direction) {
+	if r.legEnding != nil {
+		r.legEnding(dir)
+	}
+}
+
+func (r quicRun) done(dir common.Direction, res *common.TestResult) {
+	if r.legDone != nil {
+		r.legDone(dir, res)
+	}
+}
+
+// standardQUICRun is the standard QUIC test: quic-go, no hooks.
+var standardQUICRun = quicRun{testType: common.QUICTest, module: common.QUICGoModule}
+
+// quicTestPayload returns the random payload a QUIC or MP-QUIC test cycles
+// through for testReq's size, sized from the MTU less the IP/UDP/QUIC
+// overhead of the server address's family.
+func quicTestPayload(testReq *common.TestRequest) ([]byte, error) {
 	QUICOverhead := 44
 
-	serverAddr = joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
 	if isIPv6Host(stripBrackets(testReq.ServerAddr)) {
 		QUICOverhead = 64
 	}
@@ -130,6 +194,15 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	if _, err := rand.Read(data); err != nil {
 		return nil, fmt.Errorf("failed to generate random test data: %w", err)
 	}
+	return data, nil
+}
+
+func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
+	data, err := quicTestPayload(testReq)
+	if err != nil {
+		return nil, err
+	}
 
 	tlsConf := c.quicTLSConfig()
 
@@ -156,6 +229,18 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	}
 	defer stream.Close()
 
+	return c.runQUICThroughput(stream, data, testReq, progressCallback, standardQUICRun)
+}
+
+// runQUICThroughput runs the framed throughput protocol (common.
+// QUICProtoVersion) over an open stream of either QUIC library: the init
+// line, the upload leg with per-frame acks, and unless testReq.OneWay the
+// download leg on the same stream. data is the payload cycled through
+// (quicTestPayload). The caller owns the connection: it closes it, and
+// closes it on cancellation to unblock this function.
+func (c *Client) runQUICThroughput(stream quicStream, data []byte, testReq *common.TestRequest, progressCallback common.ProgressCallback, run quicRun) (*common.TestResult, error) {
+	dataSize := len(data)
+
 	testParams := struct {
 		Type             common.TestType `json:"type"`
 		Size             common.TestSize `json:"size"`
@@ -163,11 +248,13 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 		Proto            int             `json:"proto"`
 		Mode             string          `json:"mode,omitempty"`
 		DownloadDuration int             `json:"download-duration,omitempty"`
+		PathTag          string          `json:"path-tag,omitempty"`
 	}{
-		Type:     common.QUICTest,
+		Type:     run.testType,
 		Size:     testReq.Size,
 		Duration: testReq.Duration,
 		Proto:    common.QUICProtoVersion,
+		PathTag:  run.pathTag,
 	}
 	if !testReq.OneWay {
 		testParams.Mode = common.TCPBidirMode
@@ -191,7 +278,9 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	startTime := time.Now()
 	sendDuration := time.Duration(testReq.Duration) * time.Second
+	run.started(common.DirectionUpload)
 
+	// State shared between the sender, the ack reader and the sampler.
 	var mu sync.Mutex
 	bytesSent := int64(0)
 	latencies := make([]float64, 0, 1024)
@@ -250,7 +339,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	if progressCallback != nil {
 		progressCallback(common.TestProgress{
-			TestType:    common.QUICTest,
+			TestType:    run.testType,
 			TestSize:    testReq.Size,
 			Progress:    0.0,
 			ElapsedTime: 0.0,
@@ -349,7 +438,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 				progress = math.Min(100, elapsed/float64(testReq.Duration)*100)
 			}
 			progressCallback(common.TestProgress{
-				TestType:    common.QUICTest,
+				TestType:    run.testType,
 				TestSize:    testReq.Size,
 				Progress:    progress,
 				ElapsedTime: elapsed,
@@ -373,7 +462,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	if progressCallback != nil {
 		progressCallback(common.TestProgress{
-			TestType:    common.QUICTest,
+			TestType:    run.testType,
 			TestSize:    testReq.Size,
 			Progress:    100.0,
 			ElapsedTime: sendEnd.Sub(startTime).Seconds(),
@@ -389,6 +478,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	if _, err := stream.Write(endFrame); err != nil {
 		return nil, fmt.Errorf("failed to send end marker: %w", err)
 	}
+	run.ending(common.DirectionUpload)
 
 	var result *common.TestResult
 	select {
@@ -404,7 +494,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 	latenciesSnapshot := append([]float64(nil), latencies...)
 	mu.Unlock()
 
-	result.Type = common.QUICTest
+	result.Type = run.testType
 	result.Size = testReq.Size
 	result.BytesSent = sentBytes
 	result.RequestSize = int64(dataSize)
@@ -441,10 +531,11 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 
 	result.Direction = common.DirectionUpload
 
-	result.CongestionControl = quicUploadCongestion(common.QUICGoModule)
+	result.CongestionControl = quicUploadCongestion(run.module)
+	run.done(common.DirectionUpload, result)
 	if !testReq.OneWay {
 		downloadCtx, downloadCancel := context.WithCancel(c.baseContext())
-		down, derr := runQUICDownloadLeg(downloadCtx, stream, ackReader, testReq, progressCallback)
+		down, derr := runQUICDownloadLeg(downloadCtx, stream, ackReader, testReq, progressCallback, run)
 		downloadCancel()
 		switch {
 		case derr != nil:

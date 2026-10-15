@@ -29,6 +29,8 @@ type ListenConfig struct {
 	Scheduler string
 	MaxPaths  int
 
+	noPathTags bool
+
 	alpns []string
 }
 
@@ -81,6 +83,7 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	sock.tagSink = !cfg.noPathTags
 	l := &Listener{sock: sock, scheduler: scheduler, maxPaths: maxPaths, conns: map[*ServerConn]struct{}{}}
 	l.tr = &mpq.Transport{Conn: sock, ConnContext: connContext}
 	qc := baseConfig(maxPaths)
@@ -168,6 +171,9 @@ type ServerConn struct {
 
 	mu   sync.Mutex
 	last Snapshot
+	// token is the client's path-tag token (SetPathTag); zero for a
+	// client that sends none.
+	token pathToken
 
 	// release runs Release's work once; a concurrent caller waits for it.
 	release sync.Once
@@ -235,23 +241,56 @@ func (c *ServerConn) baseline(created time.Time) Snapshot {
 	return s
 }
 
+// SetPathTag ties the client's path tags to this connection: tag is the
+// token from the test's init line (ClientConn.PathTag). An empty or
+// malformed token is ignored (a client may omit it), and the flows
+// then carry no client address.
+func (c *ServerConn) SetPathTag(tag string) {
+	token, ok := parsePathToken(tag)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	c.token = token
+	c.mu.Unlock()
+}
+
 // LegFlows returns this connection's per-tuple counters since the previous
 // call (or since its first packet), with the controller's figures of the path using
-// each tuple: one leg of the throughput test per call.
+// each tuple: one leg of the throughput test per call. A tuple a path tag
+// arrived from carries the client address the tag named (ClientLocal).
 func (c *ServerConn) LegFlows() []common.MPQUICFlow {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.snapshot(true)
 	out := legFlows(c.l.sock, c.last, now)
 	c.last = now
+	if c.token != (pathToken{}) {
+		tagged := c.l.sock.tagged(c.token)
+		for i := range out {
+			r, ok := parseTuple(out[i].Remote)
+			if !ok {
+				continue
+			}
+			if local, ok := tagged[r]; ok {
+				out[i].ClientLocal = local.String()
+			}
+		}
+	}
 	return out
 }
 
 // Release forgets the connection and sweeps idle tuple counters. It is
-// idempotent; concurrent callers wait for connection removal
+// idempotent; concurrent callers wait for connection and path-tag removal
 // to complete before returning.
 func (c *ServerConn) Release() {
 	c.release.Do(func() {
+		c.mu.Lock()
+		token := c.token
+		c.mu.Unlock()
+		if token != (pathToken{}) {
+			c.l.sock.forgetTags(token)
+		}
 		c.l.mu.Lock()
 		delete(c.l.conns, c)
 		c.l.mu.Unlock()

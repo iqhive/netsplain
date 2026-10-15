@@ -219,6 +219,13 @@ func applyClientWindow(result *common.TestResult, out tcpUploadOutcome, requestS
 	result.MaxThroughput = throughput
 }
 
+// applyClientReceiveWindow builds a stream's download result from what the
+// client received and the server's sender-side account. Each leg is measured
+// by its receiver: as the server's delivered bytes over the server's window
+// give the upload rate, the client's payload bytes over the client's receive
+// window give the download rate. Only the sender-side facts the client
+// cannot know are taken from the server's frame; nothing else on it (its
+// clock's timestamps, the echoed MTU hint) reaches the report.
 func applyClientReceiveWindow(srv *common.TestResult, out tcpDownloadOutcome, phaseStart time.Time, testReq *common.TestRequest) common.TestResult {
 	down := common.TestResult{
 		Type:          testReq.TestType,
@@ -246,6 +253,8 @@ func applyClientReceiveWindow(srv *common.TestResult, out tcpDownloadOutcome, ph
 		down.TCPRetransmitMethod = srv.TCPRetransmitMethod
 		down.Aborted = srv.Aborted
 		down.CongestionControl = srv.CongestionControl
+
+		down.CapturePressure = srv.CapturePressure
 	}
 
 	switch {

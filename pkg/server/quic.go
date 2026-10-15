@@ -54,7 +54,7 @@ func (s *Server) handleQUICConnections() error {
 
 	go func() {
 		for {
-			session, err := listener.Accept(context.Background())
+			conn, err := listener.Accept(context.Background())
 			if err != nil {
 				s.mu.Lock()
 				running := s.running
@@ -65,6 +65,7 @@ func (s *Server) handleQUICConnections() error {
 				return
 			}
 
+			session := quicGoSession{conn: conn}
 			if !s.trackQUIC(session) {
 				_ = session.CloseWithError(0, "server stopped")
 				return
@@ -108,6 +109,10 @@ const quicDownloadResultWait = 15 * time.Second
 // claimed payload is read.
 var errFrameTooLarge = errors.New("frame exceeds the size limit")
 
+// quicInit is the first JSON line of a QUIC session. Throughput sessions
+// carry size and duration; a bidirectional one adds the mode and the length
+// of the download leg. There is deliberately no payload or MTU field: the
+// server never sizes a buffer from a client-supplied number.
 type quicInit struct {
 	Type             common.TestType `json:"type"`
 	Size             common.TestSize `json:"size"`
@@ -115,9 +120,16 @@ type quicInit struct {
 	Mode             string          `json:"mode"`
 	Proto            int             `json:"proto"`
 	DownloadDuration int             `json:"download-duration"`
+	// PathTag is an MP-QUIC client's path-tag token (pkg/mpquic/pathtag.go);
+	// optional on MP-QUIC and from the standard QUIC test.
+	PathTag string `json:"path-tag"`
 }
 
-func (s *Server) handleQUICSession(session *quic.Conn) {
+// handleQUICSession serves one accepted QUIC connection of either library
+// (the standard QUIC listener's quic-go connections and the MP-QUIC
+// listener's): the first stream's init line selects the echo, sink or
+// framed throughput handler.
+func (s *Server) handleQUICSession(session quicSession) {
 	iqlog.Debugf("QUIC: New connection from %s", session.RemoteAddr())
 
 	defer func() { _ = session.CloseWithError(0, "session complete") }()
@@ -130,6 +142,7 @@ func (s *Server) handleQUICSession(session *quic.Conn) {
 		return
 	}
 
+	// First, read the test type to determine how to handle the session.
 	var init quicInit
 
 	if err := stream.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
@@ -140,6 +153,9 @@ func (s *Server) handleQUICSession(session *quic.Conn) {
 	if err := initDecoder.Decode(&init); err != nil {
 		iqlog.Errorf("Error decoding test init: %v", err)
 		return
+	}
+	if t, ok := session.(pathTagger); ok && init.PathTag != "" {
+		t.SetPathTag(init.PathTag)
 	}
 
 	switch {
@@ -153,7 +169,7 @@ func (s *Server) handleQUICSession(session *quic.Conn) {
 		_ = session.CloseWithError(quicErrProtocolViolation, "unsupported protocol version")
 		return
 	default:
-		if err := s.handleQUICThroughput(stream, io.MultiReader(initDecoder.Buffered(), stream), init, remoteIP(session)); err != nil {
+		if err := s.handleQUICThroughput(session, stream, io.MultiReader(initDecoder.Buffered(), stream), init, remoteIP(session)); err != nil {
 			_ = session.CloseWithError(quicErrProtocolViolation, err.Error())
 			return
 		}
@@ -166,9 +182,16 @@ func (s *Server) handleQUICSession(session *quic.Conn) {
 	}
 }
 
-const quicErrProtocolViolation quic.ApplicationErrorCode = 1
+// quicErrProtocolViolation is the application error code sent when a peer
+// breaks the framing rules (for example an oversized message). Untyped, so
+// it is both quicSession's uint64 code and quic-go's ApplicationErrorCode.
+const quicErrProtocolViolation = 1
 
-func (s *Server) handleQUICEchoTest(stream *quic.Stream, decoder *json.Decoder) {
+// Handle echo-based tests (like bufferbloat latency testing). decoder is
+// the session's bounded JSON decoder: one decoder for the whole session,
+// because a json.Decoder buffers ahead of the object it returns and a fresh
+// decoder per probe silently dropped any probe that arrived in the same read.
+func (s *Server) handleQUICEchoTest(stream quicStream, decoder *json.Decoder) {
 	ack := map[string]string{"status": "ready"}
 	if err := json.NewEncoder(stream).Encode(ack); err != nil {
 		iqlog.Errorf("Error sending acknowledgment: %v", err)
@@ -206,7 +229,9 @@ func (s *Server) handleQUICEchoTest(stream *quic.Stream, decoder *json.Decoder) 
 	}
 }
 
-func (s *Server) handleQUICSink(stream *quic.Stream, r io.Reader, duration int) {
+// handleQUICSink discards the bufferbloat load stream until the clamped
+// duration elapses, without interpreting raw bytes as JSON.
+func (s *Server) handleQUICSink(stream quicStream, r io.Reader, duration int) {
 	if duration <= 0 {
 		duration = 10
 	}
@@ -223,7 +248,15 @@ func (s *Server) handleQUICSink(stream *quic.Stream, r io.Reader, duration int) 
 	iqlog.Debugf("QUIC sink session ended: %d bytes in %.2fs", n, time.Since(start).Seconds())
 }
 
-func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init quicInit, remote netip.Addr) error {
+// handleQUICThroughput serves the framed, pipelined throughput protocol
+// (see common.QUICProtoVersion): payloads are discarded as they stream in,
+// every frame is acknowledged, and the upload result is sent after the end
+// frame. A bidirectional session then turns the stream around for the
+// download leg. Each leg's result frame is annotated by the session (see
+// quicSession.AnnotateResult) before it is written. It returns an error
+// only for a protocol violation that warrants closing the connection
+// immediately.
+func (s *Server) handleQUICThroughput(session quicSession, stream quicStream, r io.Reader, init quicInit, remote netip.Addr) error {
 	size := init.Size
 	if size == "" {
 		size = common.MediumTest
@@ -276,7 +309,7 @@ func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init qui
 			break
 		}
 		if length > common.MaxQUICFrameBytes {
-			iqlog.Warnf("QUIC throughput session on stream %d aborted: frame of %d bytes exceeds the limit", stream.StreamID(), length)
+			iqlog.Warnf("QUIC throughput session from %s aborted: frame of %d bytes exceeds the limit", remote, length)
 			return errFrameTooLarge
 		}
 		if _, err := io.CopyN(io.Discard, br, int64(length)); err != nil {
@@ -319,7 +352,8 @@ func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init qui
 		result.MaxThroughput = throughput
 	}
 
-	annotateQUICCongestion(common.QUICGoModule, common.DirectionUpload, &result)
+	session.AnnotateResult(common.DirectionUpload, &result)
+	result.CapturePressure = s.capturePressure(startTime, endTime)
 	if err := common.WriteResultFrame(stream, &result); err != nil {
 		iqlog.Errorf("Error sending test result: %v", err)
 		return nil
@@ -329,7 +363,7 @@ func (s *Server) handleQUICThroughput(stream *quic.Stream, r io.Reader, init qui
 		bytesReceived, frames, result.Duration, common.FormatThroughputDual(bytesReceived, result.Duration))
 
 	if bidir && endSeen {
-		s.quicDownloadPhase(stream, br, remote, size, downloadDuration)
+		s.quicDownloadPhase(session, stream, br, remote, size, downloadDuration)
 	}
 	return nil
 }
@@ -343,7 +377,14 @@ type quicAckOutcome struct {
 	err    error
 }
 
-func (s *Server) quicDownloadPhase(stream *quic.Stream, br *bufio.Reader, remote netip.Addr, size common.TestSize, durationSec int) {
+// quicDownloadPhase is the server->client leg of a bidirectional QUIC test,
+// run on the same stream right after the upload result frame. The server
+// streams fixed 64 KiB frames for durationSec while the client acks each one
+// with an echo of its send timestamp, then writes an end frame, waits for
+// the client's result frame (which, the stream being ordered, guarantees
+// every ack has been read), and finally writes its own result frame with
+// the sender-side figures and the round-trip statistics.
+func (s *Server) quicDownloadPhase(session quicSession, stream quicStream, br *bufio.Reader, remote netip.Addr, size common.TestSize, durationSec int) {
 	deadline := time.Now().Add(time.Duration(durationSec)*time.Second + quicSessionGrace)
 	_ = stream.SetReadDeadline(deadline)
 	_ = stream.SetWriteDeadline(deadline)
@@ -416,6 +457,9 @@ func (s *Server) quicDownloadPhase(stream *quic.Stream, br *bufio.Reader, remote
 		return
 	}
 
+	// Waiting for the client's result frame is what makes the round-trip set
+	// complete; a client that never sends it gets a result with whatever
+	// arrived before the ack stream ended, or none at all.
 	var acks quicAckOutcome
 	select {
 	case acks = <-ackCh:
@@ -443,7 +487,8 @@ func (s *Server) quicDownloadPhase(stream *quic.Stream, br *bufio.Reader, remote
 	if len(acks.rtts) >= 2 {
 		result.MinJitter, result.MeanJitter, result.MedianJitter, result.MaxJitter, result.JitterP95, result.JitterP99 = common.CalculateJitterStatistics(acks.rtts)
 	}
-	annotateQUICCongestion(common.QUICGoModule, common.DirectionDownload, &result)
+	session.AnnotateResult(common.DirectionDownload, &result)
+	result.CapturePressure = s.capturePressure(start, end)
 	_ = stream.SetWriteDeadline(time.Now().Add(quicDownloadWriteTimeout))
 	if err := common.WriteResultFrame(stream, &result); err != nil {
 		iqlog.Debugf("QUIC download result-frame write to %s failed: %v", remote, err)

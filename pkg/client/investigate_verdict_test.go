@@ -179,6 +179,42 @@ func TestVerdictSyntheticRace(t *testing.T) {
 	}
 }
 
+// A synthetic low-frequency race is not significant in the basic A/B test.
+// Independent mechanism arms must still establish the race and its location.
+func TestVerdictRareRaceFromMechanismArms(t *testing.T) {
+	trials := mkTrials(common.TFOArmEarly, 1, 20, nil)
+	trials = append(trials, mkTrials(common.TFOArmPlain, 0, 20, nil)...)
+	trials = append(trials, mkTrials(common.TFOArmSplit, 0, 10, nil)...)
+	trials = append(trials, mkTrials(common.TFOArmDelayedAck, 8, 8, nil)...)
+	trials = append(trials, mkTrials(common.TFOArmCookieOnly, 0, 6, func(_ int, t *trialRun) { t.SYNData = boolPtr(false) })...)
+	trials = append(trials, mkTrials(common.TFOArmAckTTL, 4, 8, func(_ int, t *trialRun) { t.AckTTL = 1 })...)
+	rep := &common.InvestigationReport{}
+	synthesizeTFOVerdict(&tfoEvidence{Address: "203.0.113.50", Port: 5201, Criterion: failStall, Trials: trials, Hops: syntheticHops()}, rep)
+	if rep.PValue == nil || *rep.PValue < 0.05 {
+		t.Fatalf("fixture: early vs plain p %v should not be significant", rep.PValue)
+	}
+	if rep.Mechanism != common.TFOMechanismEarlyResponseRace {
+		t.Fatalf("mechanism %q, want the race the mechanism arms show", rep.Mechanism)
+	}
+	if loc := rep.Location; loc == nil || loc.AfterHop != 0 || loc.UpToHop != 1 || loc.Method != "handshake-ACK TTL test" {
+		t.Fatalf("location %+v, want {0, 1} from the ACK TTL test", rep.Location)
+	}
+	if rep.Confidence != "medium" || rep.Severity != common.SeverityWarning {
+		t.Errorf("confidence %q severity %q, want medium/warning at an 5%% rate", rep.Confidence, rep.Severity)
+	}
+	if !strings.Contains(rep.Verdict, "5% [0.9-23.6%] (1/20)") {
+		t.Errorf("verdict %q should quote the synthetic rate", rep.Verdict)
+	}
+
+	quiet := mkTrials(common.TFOArmEarly, 0, 20, nil)
+	quiet = append(quiet, trials[20:]...)
+	rep = &common.InvestigationReport{}
+	synthesizeTFOVerdict(&tfoEvidence{Address: "203.0.113.50", Port: 5201, Criterion: failStall, Trials: quiet, Hops: syntheticHops()}, rep)
+	if rep.Mechanism != common.TFOMechanismNotReproduced {
+		t.Errorf("no natural stall: mechanism %q, want not-reproduced", rep.Mechanism)
+	}
+}
+
 // (b) TFO and plain fail alike: path loss, not TFO.
 func TestVerdictPathLoss(t *testing.T) {
 	trials := append(mkTrials(common.TFOArmEarly, 10, 40, nil), mkTrials(common.TFOArmPlain, 5, 20, nil)...)

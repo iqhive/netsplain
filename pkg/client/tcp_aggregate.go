@@ -6,12 +6,19 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
+// aggregateTCPStreams combines one leg of a parallel TCP run. Upload
+// results and nested Download objects are aggregated independently.
+// Rate is the sum of receiver-measured stream rates, falling back to bytes
+// over the client-clock window when unavailable. Min/Median/Max use the
+// aggregate interval series, or equal the mean when there is no series.
+// requestSize supplies the payload unit; zero uses the first stream's size.
 func aggregateTCPStreams(streams []common.TestResult, intervals []common.IntervalMetric, d common.Direction, testType common.TestType, size common.TestSize, parallel int, requestSize int64) common.TestResult {
 	var total common.TestResult
 	var throughputs []float64
 	var latencies []float64
 	var ttfbs []float64
 	var ccs []*common.CongestionControl
+	var pressure []common.CapturePressure
 	receiverKnown := true
 
 	for i := range streams {
@@ -56,6 +63,7 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 			total.Aborted = r.Aborted
 		}
 		ccs = append(ccs, r.CongestionControl)
+		pressure = append(pressure, r.CapturePressure...)
 	}
 
 	total.Type = testType
@@ -70,6 +78,8 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 	total.IntervalMetrics = intervals
 
 	total.CongestionControl = common.MergeCongestion(ccs)
+
+	total.CapturePressure = common.MergeCapturePressure(pressure)
 
 	aggregate := sumFloat64(throughputs)
 	if !receiverKnown {

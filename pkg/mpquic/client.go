@@ -45,6 +45,9 @@ type DialConfig struct {
 	TLSConfig *tls.Config
 	// HandshakeTimeout bounds the handshake; 0 means HandshakeTimeout.
 	HandshakeTimeout time.Duration
+
+	// noPathTags suppresses the path token and tag datagrams during tests.
+	noPathTags bool
 }
 
 // ClientConn is a dialled MP-QUIC connection with its own socket,
@@ -58,6 +61,9 @@ type ClientConn struct {
 	locals    []netip.Addr
 	dialStart time.Time
 	closeOnce sync.Once
+	// token identifies this connection's path tags (pathtag.go); zero
+	// when tags are off.
+	token pathToken
 	// probes tracks the goroutines validating the extra paths (openPaths);
 	// Close waits for them.
 	probes sync.WaitGroup
@@ -143,6 +149,10 @@ func dialOn(ctx context.Context, cfg DialConfig, server netip.AddrPort, sock *so
 		dialStart: start,
 	}
 	c.openPaths()
+	if !cfg.noPathTags {
+		c.token = newPathToken()
+		c.sock.sendPathTags(c.token, server)
+	}
 	return c, nil
 }
 
@@ -226,6 +236,15 @@ func (c *ClientConn) OpenStream(ctx context.Context) (Stream, error) {
 	return st, nil
 }
 
+// PathTag is the token of this connection's path tags, for the test's init
+// line (the server's ServerConn.SetPathTag); "" when tags are off.
+func (c *ClientConn) PathTag() string {
+	if c.token == (pathToken{}) {
+		return ""
+	}
+	return c.token.String()
+}
+
 // Negotiated reports whether the server accepted multipath (both ends
 // advertised it); without it the connection runs single-path QUIC.
 func (c *ClientConn) Negotiated() bool { return c.conn.ConnectionState().SupportsMultipath }
@@ -291,8 +310,13 @@ const (
 // PATH_RESPONSE is back; the server answers on the same path), so a
 // measurement that starts at once under-reports the first interval.
 // Nothing is sent on the stream. A path that failed (PathErrors) is not
-// waited for.
+// waited for. It then tags every path once more (pathtag.go): a tag lost
+// at dial time, or a NAT mapping that changed while the path came up,
+// still gets matched.
 func (c *ClientConn) WaitPaths(ctx context.Context) []netip.Addr {
+	if c.token != (pathToken{}) {
+		defer c.sock.sendPathTags(c.token, c.server)
+	}
 	if len(c.locals) < 2 {
 		return nil
 	}

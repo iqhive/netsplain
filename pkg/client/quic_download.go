@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
-	"github.com/quic-go/quic-go"
 )
 
 // quicDownloadOutcome is what the client measured on the download leg of a
@@ -35,11 +34,23 @@ type quicDownloadRates struct {
 	frames int64
 }
 
-func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Reader, testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
+// runQUICDownloadLeg runs the server->client leg of a QUIC test on the same
+// stream, right after the upload result frame has been consumed from br (the
+// upload's ack reader has returned by then, so this is the only reader). The
+// client acks every server frame with an echo of its send timestamp, writes
+// its own result frame after the server's end frame, which is the ordered
+// barrier the server waits on before it reports its round-trip statistics,
+// and returns the Download object built from the client's receive window and
+// the server's sender-side figures, or the error that becomes DownloadError.
+// The upload figures are never touched by a download failure. A leg whose
+// context is already cancelled is skipped and reports the cause.
+// progressCallback may be nil; run labels the leg and supplies its hooks.
+func runQUICDownloadLeg(ctx context.Context, stream quicStream, br *bufio.Reader, testReq *common.TestRequest, progressCallback common.ProgressCallback, run quicRun) (*common.TestResult, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
 	phaseStart := time.Now()
+	run.started(common.DirectionDownload)
 	dlSeconds := testReq.DownloadDurationSeconds()
 
 	stop := context.AfterFunc(ctx, func() {
@@ -65,7 +76,7 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 	if progressCallback != nil {
 		report = func(status string, progress, elapsed float64, bytes, frames int64) {
 			progressCallback(common.TestProgress{
-				TestType:        common.QUICTest,
+				TestType:        run.testType,
 				TestSize:        testReq.Size,
 				Direction:       common.DirectionDownload,
 				Progress:        progress,
@@ -157,7 +168,7 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 	}
 
 	clientResult := common.TestResult{
-		Type:            common.QUICTest,
+		Type:            run.testType,
 		Size:            testReq.Size,
 		Direction:       common.DirectionDownload,
 		StartTime:       out.recvStart,
@@ -171,6 +182,7 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 	if err := common.WriteResultFrame(stream, &clientResult); err != nil {
 		return fail(fmt.Errorf("download: failed to send the result frame: %w", err))
 	}
+	run.ending(common.DirectionDownload)
 
 	armRead(time.Now().Add(quicAckTimeout))
 	f, err := common.ReadFrameHeader(br, hdr)
@@ -196,7 +208,10 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 	down.MinJitter, down.MeanJitter, down.MedianJitter, down.MaxJitter = srv.MinJitter, srv.MeanJitter, srv.MedianJitter, srv.MaxJitter
 	down.JitterP95, down.JitterP99 = srv.JitterP95, srv.JitterP99
 
-	down.CongestionControl = quicDownloadCongestion(common.QUICGoModule, srv)
+	down.CongestionControl = quicDownloadCongestion(run.module, srv)
+	down.MPQUIC = srv.MPQUIC
+
+	down.CapturePressure = srv.CapturePressure
 
 	mean := common.BytesToMbps(out.bytesReceived, window)
 	down.MeanThroughput = mean
@@ -212,6 +227,7 @@ func runQUICDownloadLeg(ctx context.Context, stream *quic.Stream, br *bufio.Read
 		down.MedianThroughput = mean
 		down.MaxThroughput = mean
 	}
+	run.done(common.DirectionDownload, &down)
 	return &down, nil
 }
 

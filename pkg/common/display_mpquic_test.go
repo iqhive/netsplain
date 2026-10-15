@@ -9,7 +9,7 @@ import (
 // Each leg reports the pinned transport's per-path NewReno controllers.
 func mpquicFixture() TestResult {
 	lib := func(side CongestionSide) *CongestionControl {
-		return &CongestionControl{Algorithm: "newreno", Side: side, Source: CCSourceLibrary, Detail: "one controller per path"}
+		return &CongestionControl{Algorithm: "newreno", Side: side, Source: CCSourceLibrary, Detail: "mp-quic-go v0.3.1, one uncoupled controller per path"}
 	}
 	pid := uint32(1)
 	return TestResult{
@@ -49,7 +49,7 @@ func TestDisplayMPQUICResults(t *testing.T) {
 		"MP-QUIC TEST RESULTS",
 		"Large Up (10485760B)", "Large Down (262128B)",
 		"newreno (client)", "newreno (server)",
-		"  MP-QUIC: newreno, fixed by one controller per path",
+		"  MP-QUIC: newreno, fixed by mp-quic-go v0.3.1, one uncoupled controller per path",
 		"MP-QUIC PATHS",
 		"127.0.0.2:40000 → 127.0.0.1:5203",
 		"MP-QUIC: round-robin scheduler, multipath negotiated, max 4 paths; local addresses 127.0.0.1, 127.0.0.2",
@@ -96,7 +96,7 @@ func TestMPQUICPathRowsUnmatched(t *testing.T) {
 	r.MPQUIC.Paths[1].PacketsReceived = 0
 	r.Download.MPQUIC.Paths[1].PeerMatched = false
 	_, cols, anyDown := directionColumns(map[TestSize]TestResult{LargeTest: r})
-	rows := mpquicPathRows(cols, anyDown)
+	rows := mpquicPathRows(cols, anyDown, false)
 	if len(rows) != 4 {
 		t.Fatalf("rows: %d", len(rows))
 	}
@@ -182,5 +182,113 @@ func TestEnhancedMPQUICResults(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// withWindows supplies synthetic sender windows for both leg directions.
+func withWindows(r TestResult) TestResult {
+	r.MPQUIC.Paths[0].CwndBytes, r.MPQUIC.Paths[0].PeakCwndBytes = 65536, 1048576
+	r.MPQUIC.Paths[0].BytesInFlight, r.MPQUIC.Paths[0].PeakBytesInFlight = 0, 1048576
+	r.Download.MPQUIC.Paths[1].CwndBytes, r.Download.MPQUIC.Paths[1].PeakCwndBytes = 2048, 4096
+	r.Download.MPQUIC.Paths[1].BytesInFlight, r.Download.MPQUIC.Paths[1].PeakBytesInFlight = 1024, 3072
+	return r
+}
+
+func TestMPQUICWindowColumns(t *testing.T) {
+	_, cols, anyDown := directionColumns(map[TestSize]TestResult{LargeTest: mpquicFixture()})
+	if mpquicHasWindow(cols) || len(mpquicPathHeadersFor(false)) != 10 {
+		t.Fatal("the fixture has no windows: no extra columns")
+	}
+	out := captureStdoutOf(t, func() { DisplayMPQUICResults([]TestResult{mpquicFixture()}) })
+	if strings.Contains(out, "Cwnd") {
+		t.Errorf("window columns or note without data:\n%s", out)
+	}
+
+	r := withWindows(mpquicFixture())
+	_, cols, anyDown = directionColumns(map[TestSize]TestResult{LargeTest: r})
+	if !mpquicHasWindow(cols) {
+		t.Fatal("windows not detected")
+	}
+	headers := mpquicPathHeadersFor(true)
+	if len(headers) != 12 || headers[10] != "Cwnd End/Peak" || headers[11] != "In Flight End/Peak" {
+		t.Fatalf("headers %v", headers)
+	}
+	if len(mpquicPathHeaders) != 10 {
+		t.Fatal("mpquicPathHeadersFor must not grow the shared header slice")
+	}
+	rows := mpquicPathRows(cols, anyDown, true)
+	if len(rows) != 4 {
+		t.Fatalf("rows: %d", len(rows))
+	}
+	if got := rows[0].Data[9:]; got[0] != "64.00 KB / 1.00 MB" || got[1] != "0 B / 1.00 MB" {
+		t.Errorf("upload path 0 window cells %v", got)
+	}
+	if got := rows[1].Data[9:]; got[0] != "-" || got[1] != "-" {
+		t.Errorf("a path without a window reads '-': %v", got)
+	}
+	if got := rows[3].Data[9:]; got[0] != "2.00 KB / 4.00 KB" || got[1] != "1.00 KB / 3.00 KB" {
+		t.Errorf("download path 1 window cells %v", got)
+	}
+
+	out = captureStdoutOf(t, func() { DisplayMPQUICResults([]TestResult{r}) })
+	for _, want := range []string{"Cwnd End/Peak", "64.00 KB / 1.00 MB", "Cwnd and In Flight are the leg sender's congestion window"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+
+	r.MPQUIC.ServerFlows[0].CwndBytes, r.MPQUIC.ServerFlows[0].PeakCwndBytes = 28672, 40960
+	_, cols, anyDown = directionColumns(map[TestSize]TestResult{LargeTest: r})
+	if mpquicServerFlowsHaveWindow(cols) {
+		t.Fatal("an upload server flow's window counted as the sender's")
+	}
+
+	r.Download.MPQUIC.ServerFlows = []MPQUICFlow{{Local: "127.0.0.1:5203", Remote: "127.0.0.2:40000", TxPackets: 1000, TxBytes: 1000000, CwndBytes: 4096, PeakCwndBytes: 8192}}
+	_, cols, anyDown = directionColumns(map[TestSize]TestResult{LargeTest: r})
+	if !mpquicServerFlowsHaveWindow(cols) {
+		t.Fatal("download server flow window not detected")
+	}
+	rows = mpquicServerFlowRows(cols, anyDown, true)
+	if len(rows) != 2 {
+		t.Fatalf("server flow rows: %d", len(rows))
+	}
+	if got := rows[0].Data[8:]; got[0] != "-" || got[1] != "-" {
+		t.Errorf("upload server flow window cells %v, want '-'", got)
+	}
+	if got := rows[1].Data[8:]; got[0] != "4.00 KB / 8.00 KB" || got[1] != "0 B / 0 B" {
+		t.Errorf("download server flow window cells %v", got)
+	}
+	if got := mpquicServerFlowRows(cols, anyDown, false)[0].Data; len(got) != 8 {
+		t.Errorf("server flow row without windows: %v", got)
+	}
+}
+
+// The interactive UI's per-path lines: one heading per leg, one line per
+// path with the far end's figures when matched, the window when reported,
+// then the console notes.
+func TestMPQUICPathLines(t *testing.T) {
+	r := withWindows(mpquicFixture())
+	r.Download.MPQUIC.Paths[0].PeerMatched = false
+	lines := MPQUICPathLines([]TestResult{r})
+	text := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"Large Up: paths 2/2",
+		"  path 0 127.0.0.1:40000 → 127.0.0.1:5203: 8.0 Mbps (50.0%), lost declared 3, real 0, SRTT 20.0 ms, cwnd 64.00 KB / 1.00 MB, in flight 0 B / 1.00 MB",
+		"Large Down: paths 2/2",
+		"  path 0 127.0.0.1:40000 → 127.0.0.1:5203: 8.0 Mbps (50.0%), server counters not matched (NAT?)",
+		"cwnd 2.00 KB / 4.00 KB, in flight 1.00 KB / 3.00 KB",
+		"MP-QUIC: round-robin scheduler, multipath negotiated, max 4 paths",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q:\n%s", want, text)
+		}
+	}
+	one := mpquicFixture()
+	one.Download = nil
+	if l := MPQUICPathLines([]TestResult{one}); len(l) == 0 || !strings.HasPrefix(l[0], "Large Up: paths") {
+		t.Errorf("one-way lines %v", l)
+	}
+	if MPQUICPathLines([]TestResult{{Type: QUICTest}}) != nil {
+		t.Error("no MP-QUIC result, no lines")
 	}
 }

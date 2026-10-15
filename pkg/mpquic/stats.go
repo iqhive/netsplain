@@ -162,13 +162,21 @@ func parseTuple(s string) (netip.AddrPort, bool) {
 	return unmapAP(ap), true
 }
 
-// matchServerFlow matches by path ID or reversed endpoints.
+// matchServerFlow matches counters using path tags, then the shared path ID,
+// then an exact reversed tuple. Multiple tagged tuples for one path are
+// combined so NAT rebinding does not discard traffic counters.
 func matchServerFlow(flows []common.MPQUICFlow, id uint32, local, remote netip.AddrPort) (common.MPQUICFlow, bool) {
-	var byID []common.MPQUICFlow
+	var tagged, byID []common.MPQUICFlow
 	for _, f := range flows {
+		if cl, ok := parseTuple(f.ClientLocal); ok && cl == local {
+			tagged = append(tagged, f)
+		}
 		if f.PathID != nil && *f.PathID == id {
 			byID = append(byID, f)
 		}
+	}
+	if len(tagged) > 0 {
+		return mergeFlows(tagged), true
 	}
 	if len(byID) > 0 {
 		return mergeFlows(byID), true

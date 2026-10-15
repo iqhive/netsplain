@@ -10,6 +10,9 @@ func quicUploadCongestion(module string) *common.CongestionControl {
 	return common.QUICCongestion(module, common.CCSideClient)
 }
 
+// quicDownloadCongestion reports the server frame's congestion control.
+// If absent, it infers the pinned transport's controller and labels the
+// source and reason so the result remains distinct from a server report.
 func quicDownloadCongestion(module string, srv *common.TestResult) *common.CongestionControl {
 	if srv != nil && srv.CongestionControl != nil {
 		cc := *srv.CongestionControl
@@ -17,6 +20,9 @@ func quicDownloadCongestion(module string, srv *common.TestResult) *common.Conge
 		return &cc
 	}
 	detail := "older server did not report; assuming the default NewReno controller"
+	if module == common.MPQUICGoModule {
+		detail = "server did not report; mp-quic-go uses NewReno"
+	}
 	return &common.CongestionControl{
 		Algorithm: "newreno",
 		Side:      common.CCSideServer,

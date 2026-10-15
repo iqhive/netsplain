@@ -26,13 +26,47 @@ type batchReader interface {
 
 func newBatchReader(c *net.UDPConn) batchReader { return ipv4.NewPacketConn(c) }
 
-// ReadBatch counts packets against their local addresses.
+// ReadBatch reads like the fork's own reader and counts each datagram
+// against the local address the kernel reported for it. A listener takes
+// path tags (pathtag.go) out of the batch, so the fork never sees them, and
+// reads again when the batch held nothing else: the fork reads zero
+// messages without an error as a packet.
 func (s *socket) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
-	n, err := s.reader.ReadBatch(ms, flags)
-	for i := 0; i < n; i++ {
-		s.countRxOOB(ms[i].OOB[:ms[i].NN], ms[i].Addr, ms[i].N)
+	for {
+		n, err := s.reader.ReadBatch(ms, flags)
+		kept := 0
+		for i := 0; i < n; i++ {
+			m := &ms[i]
+			s.countRxOOB(m.OOB[:m.NN], m.Addr, m.N)
+			if len(m.Buffers) > 0 && s.takeTag(m.Buffers[0][:min(m.N, len(m.Buffers[0]))], m.Addr) {
+				continue
+			}
+			if kept != i {
+				moveMessage(&ms[kept], m)
+			}
+			kept++
+		}
+		if kept > 0 || n == 0 || err != nil {
+			return kept, err
+		}
 	}
-	return n, err
+}
+
+// moveMessage copies a received message's contents into an earlier slot of
+// the batch. The contents are copied, not the slices: the fork keeps each
+// slot's buffer in a parallel array and recycles it by index.
+func moveMessage(dst, src *ipv4.Message) {
+	n := 0
+	for i, b := range src.Buffers {
+		if i >= len(dst.Buffers) {
+			break
+		}
+		n += copy(dst.Buffers[i], b[:min(max(src.N-n, 0), len(b))])
+	}
+	dst.N = n
+	dst.NN = copy(dst.OOB, src.OOB[:src.NN])
+	dst.Addr = src.Addr
+	dst.Flags = src.Flags
 }
 
 // enablePacketInfo asks the kernel for each datagram's destination address

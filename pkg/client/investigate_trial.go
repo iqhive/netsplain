@@ -219,15 +219,21 @@ func abShouldStop(failures, n, minTrials, maxTrials int, halfWidth float64) bool
 	return (r.Upper-r.Lower)/2 <= halfWidth
 }
 
+// trialRequest builds a one-way TCP request with explicit size, duration
+// and parallelism to select throughput rather than echo handling. The
+// server may report on half-close or at the duration boundary. A leading
+// "trial" marker identifies deliberate resets even if only the split arm's
+// first trialSplitBytes bytes arrive (common.TrialRequestPrefix).
 func trialRequest(tfo bool) []byte {
 	b, _ := json.Marshal(struct {
+		Trial       bool            `json:"trial"`
 		Type        common.TestType `json:"type"`
 		Size        common.TestSize `json:"size"`
 		Parallel    int             `json:"parallel"`
 		Duration    int             `json:"duration"`
 		BufferSize  int             `json:"buffer-size"`
 		UseFastOpen bool            `json:"use-fast-open"`
-	}{common.TCPTest, common.SmallTest, 1, 1, 0, tfo})
+	}{true, common.TCPTest, common.SmallTest, 1, 1, 0, tfo})
 	return append(b, '\n')
 }
 

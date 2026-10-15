@@ -318,3 +318,31 @@ func TestCookieInvestigationRunsNoPlainControl(t *testing.T) {
 		t.Errorf("findings compare with plain TCP: %q", inv.Findings)
 	}
 }
+
+// The trial marker identifies deliberate resets for debug logging.
+// It leads the request so even the tfo_split SYN contains it when a trial
+// ends before the remaining request arrives.
+func TestTrialRequestMarksTrial(t *testing.T) {
+	for _, tfo := range []bool{false, true} {
+		req := trialRequest(tfo)
+		if !strings.HasSuffix(string(req), "\n") {
+			t.Fatalf("request %q is not one line", req)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(req, &got); err != nil {
+			t.Fatalf("decode %q: %v", req, err)
+		}
+		if got["trial"] != true || got["type"] != string(common.TCPTest) || got["use-fast-open"] != tfo || got["duration"] != float64(1) {
+			t.Errorf("request %q: want a one-second tcp test marked as a trial", req)
+		}
+		if !strings.HasPrefix(string(req), common.TrialRequestPrefix) {
+			t.Errorf("the trial marker must open the request (%q): %q", common.TrialRequestPrefix, req)
+		}
+		if len(common.TrialRequestPrefix) > trialSplitBytes {
+			t.Errorf("the marker (%d bytes) does not fit in the split arm's %d SYN bytes", len(common.TrialRequestPrefix), trialSplitBytes)
+		}
+		if len(req) <= trialSplitBytes {
+			t.Errorf("request is %d bytes, the split arm needs more than %d", len(req), trialSplitBytes)
+		}
+	}
+}

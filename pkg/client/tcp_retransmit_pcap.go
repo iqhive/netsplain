@@ -12,6 +12,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
+	nspcap "github.com/iqhive/netsplain/pkg/pcap"
 )
 
 type packetCaptureDetector struct {
@@ -184,7 +185,7 @@ func (d *packetCaptureDetector) analyzePacket(packet gopacket.Packet, localAddr,
 		return
 	}
 
-	payloadLen := uint32(len(tcp.Payload))
+	payloadLen := uint32(nspcap.TCPPayloadLen(packet, tcp))
 	if payloadLen == 0 {
 		return
 	}

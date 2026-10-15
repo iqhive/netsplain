@@ -47,6 +47,12 @@ type socket struct {
 	// datagram arrived on (pinning listener only).
 	lastLocal sync.Map // netip.AddrPort -> netip.Addr
 
+	// tagSink makes the socket take path tags (pathtag.go) out of the read
+	// path and record them in tags (a listener); ntags counts its entries,
+	// bounded by maxFlows like the counters.
+	tagSink bool
+	tags    sync.Map // tagKey -> *tagEntry
+	ntags   atomic.Int64
 }
 
 // maxFlows bounds the tuples a socket keeps counters for. A listener sweeps
@@ -204,6 +210,7 @@ func listenSocket(network string, laddr *net.UDPAddr) (*socket, error) {
 	}
 	s := newSocket(udp)
 	s.pin = s.bound.IsUnspecified()
+	s.tagSink = true
 	return s, nil
 }
 
@@ -329,15 +336,22 @@ func (s *socket) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return n, err
 }
 
-// ReadFrom counts packets against the bound address.
+// ReadFrom is the path a platform without out-of-band support (Windows)
+// reads through; it counts against the bound address and, on a listener,
+// keeps path tags from the fork.
 func (s *socket) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, addr, err := s.UDPConn.ReadFrom(b)
-	if err == nil {
+	for {
+		n, addr, err := s.UDPConn.ReadFrom(b)
+		if err != nil {
+			return n, addr, err
+		}
 		if ua, ok := addr.(*net.UDPAddr); ok {
 			s.countRx(s.bound, ua.AddrPort(), n)
 		}
+		if !s.takeTag(b[:n], addr) {
+			return n, addr, nil
+		}
 	}
-	return n, addr, err
 }
 
 // countRxOOB counts a datagram read with control messages against the
@@ -388,6 +402,7 @@ func (s *socket) snapshot(keep func(netip.AddrPort) bool) map[flowKey]flowCount 
 // carried nothing for flowIdleTimeout, so a long-running listener does not
 // accumulate one entry per past client tuple.
 func (s *socket) sweepIdle(now time.Time) {
+	s.sweepTags(now)
 	cutoff := now.Add(-flowIdleTimeout).UnixNano()
 	idle := map[netip.AddrPort]bool{}
 	live := map[netip.AddrPort]bool{}

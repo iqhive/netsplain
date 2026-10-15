@@ -8,15 +8,25 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
+// listenerCaps records what Start managed to set up, for the ServerInfo a
+// probe reply advertises. Start stores a fresh value before the accept
+// loops run and Stop clears it; handlers read it without taking s.mu,
+// which Start holds for the whole (key-generating) start-up.
 type listenerCaps struct {
+	// fastOpenTCP / fastOpenTLS: TCP_FASTOPEN was applied to the listener.
 	fastOpenTCP bool
 	fastOpenTLS bool
-
+	// savedSYN: TCP_SAVE_SYN was applied to the TCP listener, so
+	// ServerConnInfo.SYN is filled for its connections.
 	savedSYN bool
-
+	// hostCounters: this host's IP/TCP counters are readable, so
+	// ServerConnInfo.Host is filled.
 	hostCounters bool
-
+	// tlsPort is the TLS listener's port; 0 when it is not running.
 	tlsPort int
+	// mpquicPort is the MP-QUIC listener's UDP port; 0 when it is not
+	// running (SetMPQUIC not called, or it failed to start).
+	mpquicPort int
 }
 
 var buildVersion = sync.OnceValue(func() string {
@@ -49,6 +59,10 @@ func (s *Server) serverInfo(conn *common.ServerConnInfo) *common.ServerInfo {
 		}
 		if caps.hostCounters {
 			info.Capabilities = append(info.Capabilities, common.CapHostCounters)
+		}
+		if caps.mpquicPort != 0 {
+			info.MPQUICPort = caps.mpquicPort
+			info.Capabilities = append(info.Capabilities, common.CapMPQUIC)
 		}
 	}
 	return info

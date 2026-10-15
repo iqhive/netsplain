@@ -1,4 +1,3 @@
-// Package server accepts measurement sessions and reports receiver-side results.
 package server
 
 import "github.com/iqhive/netsplain/pkg/common"
@@ -14,9 +13,15 @@ func annotateQUICCongestion(module string, dir common.Direction, r *common.TestR
 	r.CongestionControl = common.QUICCongestion(module, common.CCSideServer)
 }
 
+// congestionHostInfo is the server host's congestion-control
+// configuration for ServerInfo.Congestion, with the controllers of the
+// QUIC libraries this binary links. It is never nil: a host with nothing
+// readable still reports its platform and Source unknown, which tells a
+// client this server knows how to report.
 func congestionHostInfo() *common.CongestionHostInfo {
 	h := common.ReadCongestionHostInfo()
 	h.QUIC = common.QUICCongestion(common.QUICGoModule, common.CCSideServer)
+	h.MPQUIC = common.QUICCongestion(common.MPQUICGoModule, common.CCSideServer)
 	return &h
 }
 

@@ -263,13 +263,17 @@ type MPQUICPath struct {
 // over one leg, plus that host's controller statistics for the path that
 // uses the tuple (PathID nil when none does).
 type MPQUICFlow struct {
-	Local     string  `json:"local"`
-	Remote    string  `json:"remote"`
-	TxPackets uint64  `json:"tx_packets"`
-	TxBytes   uint64  `json:"tx_bytes"`
-	RxPackets uint64  `json:"rx_packets"`
-	RxBytes   uint64  `json:"rx_bytes"`
-	PathID    *uint32 `json:"path_id,omitempty"`
+	Local  string `json:"local"`
+	Remote string `json:"remote"`
+	// ClientLocal is the client's source ip:port identified by its path tag.
+	// It associates a translated server-side tuple with a client path.
+	// Empty means no usable tag was reported.
+	ClientLocal string  `json:"client_local,omitempty"`
+	TxPackets   uint64  `json:"tx_packets"`
+	TxBytes     uint64  `json:"tx_bytes"`
+	RxPackets   uint64  `json:"rx_packets"`
+	RxBytes     uint64  `json:"rx_bytes"`
+	PathID      *uint32 `json:"path_id,omitempty"`
 	// DeclaredLost, SRTTMs and RTTVarMs are this host's controller figures
 	// for the path (meaningful when this host was the leg's sender).
 	DeclaredLost uint64  `json:"declared_lost,omitempty"`

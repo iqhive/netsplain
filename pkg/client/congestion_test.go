@@ -58,6 +58,10 @@ func TestQUICDownloadCongestion(t *testing.T) {
 			t.Fatalf("old server fallback %+v (cell %q)", old, old.Cell())
 		}
 	}
+	mp := quicDownloadCongestion(common.MPQUICGoModule, nil)
+	if mp.Cell() != "newreno? (server)" || mp.Detail != "server did not report; mp-quic-go uses NewReno" {
+		t.Fatalf("MP-QUIC fallback %+v", mp)
+	}
 }
 
 // The download copies its sender's congestion control and forces the side

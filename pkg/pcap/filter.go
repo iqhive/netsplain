@@ -15,6 +15,9 @@ type FilterOptions struct {
 	TLSPort  int
 	UDPPort  int
 	QUICPort int
+	// MPQUICPort is the server's MP-QUIC UDP port (--mp-quic-port), used
+	// when the mp_quic test is enabled. Zero produces no clause.
+	MPQUICPort int
 	// DNSPort and DNSServerAddr are the DNS test's server (--dns-server-port,
 	// --dns-server-ip), used when the dns test is enabled. The DNS server is
 	// not the netsplain server, so its clause carries its own host clause
@@ -40,15 +43,16 @@ type FilterOptions struct {
 //     FastOpen client falls back to the TCP port the same way)
 //   - udp, qos, mtu, bufferbloat: udp port UDPPort
 //   - quic, bufferbloat: udp port QUICPort
+//   - mp_quic: udp port MPQUICPort
 //   - dns: port DNSPort (UDP and TCP) to DNSServerAddr
 //
-// Identical clauses are emitted once, in the order tcp, tls, udp, quic.
-// The port clauses are combined with a "host" clause for
+// Identical clauses are emitted once, in the order tcp, tls, udp, quic,
+// mp_quic, and the port clauses are combined with a "host" clause for
 // ServerAddr when it names a concrete peer; the DNS clause is then ORed on.
 // When no clause applies the filter falls back to "tcp or udp" so a capture
 // is never silently empty.
 func GenerateCaptureFilter(opts FilterOptions) string {
-	var wantTCP, wantTLS, wantUDP, wantQUIC, wantDNS bool
+	var wantTCP, wantTLS, wantUDP, wantQUIC, wantMPQUIC, wantDNS bool
 	for _, test := range opts.EnabledTests {
 		switch test {
 		case "tcp", "tcp_fastopen":
@@ -59,6 +63,8 @@ func GenerateCaptureFilter(opts FilterOptions) string {
 			wantUDP = true
 		case "quic":
 			wantQUIC = true
+		case "mp_quic":
+			wantMPQUIC = true
 		case "dns":
 			wantDNS = true
 		case "bufferbloat":
@@ -98,6 +104,9 @@ func GenerateCaptureFilter(opts FilterOptions) string {
 	if wantQUIC && opts.QUICPort > 0 {
 		add(fmt.Sprintf("udp port %d", opts.QUICPort))
 	}
+	if wantMPQUIC && opts.MPQUICPort > 0 {
+		add(fmt.Sprintf("udp port %d", opts.MPQUICPort))
+	}
 
 	ports := strings.Join(clauses, " or ")
 	host := filterHost(opts.ServerAddr)
@@ -130,6 +139,22 @@ func GenerateCaptureFilter(opts FilterOptions) string {
 	default:
 		return "tcp or udp"
 	}
+}
+
+// ServerListenerTests returns the test types whose traffic reaches a server
+// with the given listeners: tcp, udp and quic always, tls_fastopen when the
+// TLS listener runs (tlsPort > 0) and mp_quic when the MP-QUIC listener runs
+// (mpquicPort > 0). With the matching FilterOptions ports it makes
+// GenerateCaptureFilter cover every port the server listens on.
+func ServerListenerTests(tlsPort, mpquicPort int) []string {
+	tests := []string{"tcp", "udp", "quic"}
+	if tlsPort > 0 {
+		tests = append(tests, "tls_fastopen")
+	}
+	if mpquicPort > 0 {
+		tests = append(tests, "mp_quic")
+	}
+	return tests
 }
 
 // filterHost returns the IP literal for a "host" clause, or "" when addr is

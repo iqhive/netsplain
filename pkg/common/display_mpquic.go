@@ -6,11 +6,6 @@ import (
 	"strings"
 )
 
-// This file renders the MP-QUIC (multipath QUIC) test: the QUIC table's
-// rows plus congestion control and a path count, then one row per path and
-// leg (where each leg's bytes went, and declared versus real loss), then
-// the notes a reader needs to interpret those figures.
-
 // DisplayMPQUICResults creates the MP-QUIC tables: "MP-QUIC TEST RESULTS"
 // (per leg, like QUIC) and "MP-QUIC PATHS" (per path and leg), followed by
 // the run's settings and caveats.
@@ -41,9 +36,10 @@ func DisplayMPQUICResults(results []TestResult) {
 	}
 	printECNAndDSCP(results)
 
-	if pathRows := mpquicPathRows(cols, anyDown); len(pathRows) > 0 {
+	withWindow := mpquicHasWindow(cols)
+	if pathRows := mpquicPathRows(cols, anyDown, withWindow); len(pathRows) > 0 {
 		fmt.Println()
-		DisplayTable("MP-QUIC PATHS", mpquicPathHeaders, pathRows)
+		DisplayTable("MP-QUIC PATHS", mpquicPathHeadersFor(withWindow), pathRows)
 	}
 	for _, line := range mpquicNotes(cols) {
 		fmt.Println(line)
@@ -54,6 +50,52 @@ func DisplayMPQUICResults(results []TestResult) {
 // the leg's sender and receiver: the client and server on Up, the server
 // and client on Down.
 var mpquicPathHeaders = []string{"Leg", "Path", "Local → Remote", "Mbps", "Share", "Pkts Sent", "Pkts Recv", "Declared Lost", "Real Lost", "SRTT (ms)"}
+
+// mpquicWindowHeaders show a leg sender's final and peak congestion windows.
+var mpquicWindowHeaders = []string{"Cwnd End/Peak", "In Flight End/Peak"}
+
+// mpquicPathHeadersFor includes congestion-window columns only when at
+// least one path reports a window.
+func mpquicPathHeadersFor(withWindow bool) []string {
+	if !withWindow {
+		return mpquicPathHeaders
+	}
+	return append(append([]string(nil), mpquicPathHeaders...), mpquicWindowHeaders...)
+}
+
+// mpquicPathHasWindow reports whether the leg's sender reported a
+// congestion window for the path. A window is never zero once known, so
+// zero means not reported; bytes in flight can legitimately be zero.
+func mpquicPathHasWindow(p MPQUICPath) bool {
+	return p.CwndBytes > 0 || p.PeakCwndBytes > 0
+}
+
+// mpquicHasWindow reports whether any path of any leg has a window.
+func mpquicHasWindow(cols []resultColumn) bool {
+	return anyColumn(cols, func(r TestResult) bool {
+		if r.MPQUIC == nil {
+			return false
+		}
+		for _, p := range r.MPQUIC.Paths {
+			if mpquicPathHasWindow(p) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// mpquicWindowCells renders a path's "Cwnd End/Peak" and "In Flight
+// End/Peak" cells: "-" for both when the sender reported no window for it.
+func mpquicWindowCells(p MPQUICPath) []string {
+	if !mpquicPathHasWindow(p) {
+		return []string{"-", "-"}
+	}
+	pair := func(end, peak uint64) string {
+		return FormatBytes(int64(end)) + " / " + FormatBytes(int64(peak))
+	}
+	return []string{pair(p.CwndBytes, p.PeakCwndBytes), pair(p.BytesInFlight, p.PeakBytesInFlight)}
+}
 
 // mpquicPathCarried reports whether a path carried the leg's traffic, by
 // the client's own socket bytes (what Mbps and SharePct are computed from):
@@ -87,9 +129,10 @@ func mpquicPathsCell(c resultColumn) string {
 
 // mpquicPathRows builds one "MP-QUIC PATHS" row per leg and path. The far
 // end's figures (the server's received packets on Up; its sent packets,
-// declared loss and RTT on Down) and the real loss are "-" when the
-// server's counters could not be matched to the path (NAT, or no report).
-func mpquicPathRows(cols []resultColumn, anyDown bool) []TableRow {
+// declared loss, RTT and window on Down) and the real loss are "-" when
+// the server's counters could not be matched to the path (NAT, or no
+// report). withWindow adds the congestion-window columns.
+func mpquicPathRows(cols []resultColumn, anyDown, withWindow bool) []TableRow {
 	var rows []TableRow
 	for _, c := range cols {
 		if c.R == nil || c.R.MPQUIC == nil {
@@ -97,7 +140,6 @@ func mpquicPathRows(cols []resultColumn, anyDown bool) []TableRow {
 		}
 		leg := congestionColumnLabel(c, anyDown)
 		if !anyDown {
-			// A one-way run still has a direction; say it.
 			leg += " Up"
 		}
 		down := c.Dir == DirectionDownload
@@ -112,23 +154,23 @@ func mpquicPathRows(cols []resultColumn, anyDown bool) []TableRow {
 				realLost = strconv.FormatInt(p.RealLost, 10)
 
 			case down:
-				// The sender is the server: its counters and controller
-				// figures are exactly what could not be matched.
+
 				sent, declared, srtt = "-", "-", "-"
 
 			default:
 				recv = "-"
 			}
-			rows = append(rows, TableRow{
-				Metric: leg,
-				Data: []string{
-					strconv.FormatUint(uint64(p.ID), 10),
-					p.Local + " → " + p.Remote,
-					getMbpsOrZero(p.Mbps),
-					fmt.Sprintf("%.1f%%", p.SharePct),
-					sent, recv, declared, realLost, srtt,
-				},
-			})
+			data := []string{
+				strconv.FormatUint(uint64(p.ID), 10),
+				p.Local + " → " + p.Remote,
+				getMbpsOrZero(p.Mbps),
+				fmt.Sprintf("%.1f%%", p.SharePct),
+				sent, recv, declared, realLost, srtt,
+			}
+			if withWindow {
+				data = append(data, mpquicWindowCells(p)...)
+			}
+			rows = append(rows, TableRow{Metric: leg, Data: data})
 		}
 	}
 	return rows
@@ -209,7 +251,70 @@ func mpquicNotes(cols []resultColumn) []string {
 	if anyColumn(cols, func(r TestResult) bool { return r.MPQUIC != nil && len(r.MPQUIC.Paths) > 0 }) {
 		lines = append(lines, "Per-path rates count UDP payload bytes (QUIC headers, retransmissions and ACKs included), so they sum to slightly more than the goodput")
 	}
+	if mpquicHasWindow(cols) {
+		lines = append(lines, "Cwnd and In Flight are the leg sender's congestion window and unacknowledged bytes on the path (the client on Up, the server on Down): at the leg's end, then the peak during it")
+	}
 	return lines
+}
+
+// MPQUICPathLines renders the MP-QUIC per-path report of results (one
+// size, one address) as plain text lines for the interactive UI, which
+// cannot use the console tables: one line per leg and path, then the same
+// notes as under the console tables. Nil when no result carries MP-QUIC
+// information.
+func MPQUICPathLines(results []TestResult) []string {
+	resultsBySize := make(map[TestSize]TestResult)
+	for _, r := range results {
+		if r.Type == MPQUICTest {
+			resultsBySize[r.Size] = r
+		}
+	}
+	if len(resultsBySize) == 0 {
+		return nil
+	}
+	_, cols, anyDown := directionColumns(resultsBySize)
+	var lines []string
+	for _, c := range cols {
+		if c.R == nil || c.R.MPQUIC == nil {
+			continue
+		}
+		label := congestionColumnLabel(c, anyDown)
+		if !anyDown {
+			label += " Up"
+		}
+		lines = append(lines, fmt.Sprintf("%s: paths %s", label, mpquicPathsCell(c)))
+		for _, p := range c.R.MPQUIC.Paths {
+			lines = append(lines, "  "+mpquicPathLine(p, c.Dir))
+		}
+	}
+	return append(lines, mpquicNotes(cols)...)
+}
+
+// mpquicPathLine is one path of one leg as a sentence-like line: rate and
+// share, loss (declared, and real when the server's counters matched),
+// SRTT, and the congestion window when the sender reported one.
+func mpquicPathLine(p MPQUICPath, dir Direction) string {
+	parts := []string{
+		fmt.Sprintf("path %d %s → %s: %s Mbps (%.1f%%)", p.ID, p.Local, p.Remote, getMbpsOrZero(p.Mbps), p.SharePct),
+	}
+	serverSends := dir == DirectionDownload
+	switch {
+	case p.PeerMatched:
+		parts = append(parts, fmt.Sprintf("lost declared %d, real %d", p.DeclaredLost, p.RealLost))
+	case serverSends:
+
+		parts = append(parts, "server counters not matched (NAT?)")
+	default:
+		parts = append(parts, fmt.Sprintf("lost declared %d, real -", p.DeclaredLost))
+	}
+	if p.SRTTMs > 0 {
+		parts = append(parts, "SRTT "+getDurationOrDash(p.SRTTMs)+" ms")
+	}
+	if mpquicPathHasWindow(p) {
+		w := mpquicWindowCells(p)
+		parts = append(parts, "cwnd "+w[0], "in flight "+w[1])
+	}
+	return strings.Join(parts, ", ")
 }
 
 // printEnhancedMPQUICResults is the enhanced view of the MP-QUIC test: the
@@ -228,9 +333,14 @@ func printEnhancedMPQUICResults(results []TestResult) {
 		fmt.Println()
 		DisplayTable("MP-QUIC PATH DETAILS", []string{"Leg", "Path", "Up (ms)", "RTTVar (ms)", "Bytes Sent", "Bytes Recv", "Peer Matched"}, rows)
 	}
-	if rows := mpquicServerFlowRows(cols, anyDown); len(rows) > 0 {
+	withWindow := mpquicServerFlowsHaveWindow(cols)
+	if rows := mpquicServerFlowRows(cols, anyDown, withWindow); len(rows) > 0 {
+		headers := []string{"Leg", "Server Local → Client", "Tx Pkts", "Tx Bytes", "Rx Pkts", "Rx Bytes", "Path", "Declared Lost", "SRTT (ms)"}
+		if withWindow {
+			headers = append(headers, mpquicWindowHeaders...)
+		}
 		fmt.Println()
-		DisplayTable("MP-QUIC SERVER FLOWS", []string{"Leg", "Server Local → Client", "Tx Pkts", "Tx Bytes", "Rx Pkts", "Rx Bytes", "Path", "Declared Lost", "SRTT (ms)"}, rows)
+		DisplayTable("MP-QUIC SERVER FLOWS", headers, rows)
 	}
 
 	up, down, failed := splitDirections(results)
@@ -269,9 +379,26 @@ func mpquicPathDetailRows(cols []resultColumn, anyDown bool) []TableRow {
 	return rows
 }
 
+// mpquicServerFlowsHaveWindow reports whether the server reported a
+// congestion window for any of its flows on a leg it sent (Down).
+func mpquicServerFlowsHaveWindow(cols []resultColumn) bool {
+	for _, c := range cols {
+		if c.R == nil || c.R.MPQUIC == nil || c.Dir != DirectionDownload {
+			continue
+		}
+		for _, f := range c.R.MPQUIC.ServerFlows {
+			if f.CwndBytes > 0 || f.PeakCwndBytes > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // mpquicServerFlowRows lists the server's own per-tuple counters per leg,
 // which are all there is when NAT kept them from matching a path.
-func mpquicServerFlowRows(cols []resultColumn, anyDown bool) []TableRow {
+// withWindow adds the server's congestion-window columns.
+func mpquicServerFlowRows(cols []resultColumn, anyDown, withWindow bool) []TableRow {
 	var rows []TableRow
 	for _, c := range cols {
 		if c.R == nil || c.R.MPQUIC == nil {
@@ -283,7 +410,7 @@ func mpquicServerFlowRows(cols []resultColumn, anyDown bool) []TableRow {
 			if f.PathID != nil {
 				path = strconv.FormatUint(uint64(*f.PathID), 10)
 			}
-			rows = append(rows, TableRow{Metric: leg, Data: []string{
+			data := []string{
 				f.Local + " → " + f.Remote,
 				strconv.FormatUint(f.TxPackets, 10),
 				getBytesOrDash(int64(f.TxBytes)),
@@ -292,7 +419,21 @@ func mpquicServerFlowRows(cols []resultColumn, anyDown bool) []TableRow {
 				path,
 				strconv.FormatUint(f.DeclaredLost, 10),
 				getDurationOrDash(f.SRTTMs),
-			}})
+			}
+			if withWindow {
+				// The columns are the leg sender's (see the note), so an
+				// Up leg, where the server only receives, shows "-" even
+				// if a server sent its receiver-side samples.
+				var w MPQUICPath
+				if c.Dir == DirectionDownload {
+					w = MPQUICPath{
+						CwndBytes: f.CwndBytes, PeakCwndBytes: f.PeakCwndBytes,
+						BytesInFlight: f.BytesInFlight, PeakBytesInFlight: f.PeakBytesInFlight,
+					}
+				}
+				data = append(data, mpquicWindowCells(w)...)
+			}
+			rows = append(rows, TableRow{Metric: leg, Data: data})
 		}
 	}
 	return rows

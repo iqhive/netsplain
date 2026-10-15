@@ -365,7 +365,8 @@ func phaseEnd(ctx context.Context) time.Time {
 func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progressCallback common.ProgressCallback) (*common.TestResult, error) {
 	if testReq.EnablePCAP && !c.IsPCAPActive() {
 		capturePath := filepath.Join(os.TempDir(), fmt.Sprintf("netsplain_bufferbloat_%d.pcap", time.Now().UnixNano()))
-		switch err := c.StartPCAPCapture(capturePath, []common.TestType{common.BufferbloatTest}); {
+
+		switch err := c.startPCAP(capturePath, nil, []common.TestType{common.BufferbloatTest}, c.pcapSnapLen()); {
 		case err == nil:
 			defer func() {
 				_ = c.StopPCAPCapture()
@@ -449,11 +450,13 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		BBProtocolTest: testReq.ProtoTest,
 	}
 
+	// ---- Uplink load.
 	var loadedLatUplink []float64
 	uplinkMeasured := false
 	if runUplink {
 		var bytesSent atomic.Int64
-
+		// The server's count of delivered UDP datagrams and bytes; the
+		// offered rate is not the uplink throughput on a lossy link.
 		var udpDelivered atomic.Int64
 		udpLoss := -1.0
 		var udpLossMu sync.Mutex
@@ -572,6 +575,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		}
 	}
 
+	// ---- Downlink load (TCP only).
 	var loadedLatDown []float64
 	downlinkMeasured := false
 	if runDownlink {

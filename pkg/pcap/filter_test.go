@@ -214,6 +214,13 @@ func TestGenerateCaptureFilter(t *testing.T) {
 		{name: "hostname adds no host clause", opts: with("server.example", "tcp"), want: "tcp port 5201"},
 		{name: "host only", opts: with("192.0.2.1"), want: "host 192.0.2.1"},
 
+		{name: "mp_quic uses the MP-QUIC port", opts: FilterOptions{UDPPort: 5201, MPQUICPort: 5203, EnabledTests: []string{"mp_quic"}}, want: "udp port 5203"},
+		{name: "mp_quic without a port", opts: with("", "mp_quic"), want: "tcp or udp"},
+		{
+			name: "mp_quic after quic",
+			opts: FilterOptions{QUICPort: 5202, MPQUICPort: 5203, ServerAddr: "192.0.2.1", EnabledTests: []string{"mp_quic", "quic"}},
+			want: "(udp port 5202 or udp port 5203) and (host 192.0.2.1)",
+		},
 		{
 			name: "dns has its own host and is ORed on",
 			opts: FilterOptions{TCPPort: 5201, DNSPort: 53, DNSServerAddr: "8.8.8.8", ServerAddr: "192.0.2.1", EnabledTests: []string{"tcp", "dns"}},
@@ -260,5 +267,53 @@ func TestGenerateAutoFilterDelegatesToGenerateCaptureFilter(t *testing.T) {
 		if got != want {
 			t.Errorf("GenerateAutoFilter(%d, %d, %d, %q, %v) = %q, want %q", tc.tcp, tc.udp, tc.quic, tc.addr, tc.tests, got, want)
 		}
+	}
+}
+
+// The automatic server capture covers every enabled listener, using both
+// default and custom ports, including TLS and MP-QUIC.
+func TestServerListenerFilter(t *testing.T) {
+	cases := []struct {
+		name                        string
+		tcp, tls, udp, quic, mpquic int
+		addr                        string
+		want                        string
+	}{
+		{
+			name: "defaults, TLS on, MP-QUIC off",
+			tcp:  5201, tls: 5202, udp: 5201, quic: 5202,
+			want: "tcp port 5201 or tcp port 5202 or udp port 5201 or udp port 5202",
+		},
+		{
+			name: "defaults, TLS and MP-QUIC on",
+			tcp:  5201, tls: 5202, udp: 5201, quic: 5202, mpquic: 5203, addr: "0.0.0.0",
+			want: "tcp port 5201 or tcp port 5202 or udp port 5201 or udp port 5202 or udp port 5203",
+		},
+		{
+			name: "defaults, TLS off",
+			tcp:  5201, udp: 5201, quic: 5202,
+			want: "tcp port 5201 or udp port 5201 or udp port 5202",
+		},
+		{
+			name: "custom ports on a bound address",
+			tcp:  6000, tls: 6443, udp: 6001, quic: 6002, mpquic: 6003, addr: "198.51.100.7",
+			want: "(tcp port 6000 or tcp port 6443 or udp port 6001 or udp port 6002 or udp port 6003) and (host 198.51.100.7)",
+		},
+		{
+			name: "shared ports are deduplicated",
+			tcp:  7000, tls: 7000, udp: 7000, quic: 7001, mpquic: 7001,
+			want: "tcp port 7000 or udp port 7000 or udp port 7001",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := GenerateCaptureFilter(FilterOptions{
+				TCPPort: tc.tcp, TLSPort: tc.tls, UDPPort: tc.udp, QUICPort: tc.quic, MPQUICPort: tc.mpquic,
+				ServerAddr: tc.addr, EnabledTests: ServerListenerTests(tc.tls, tc.mpquic),
+			})
+			if got != tc.want {
+				t.Errorf("filter = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

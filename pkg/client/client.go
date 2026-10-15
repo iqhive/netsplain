@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,14 +44,23 @@ type Client struct {
 	useIPv6          bool
 	tlsVerifyCert    bool
 	tlsSessionResume bool
-	config           interface{}
+	config           interface{} // Will hold config with MonitoringInterval() method
 	pcapCapture      *pcap.LiveCapture
+	lastPCAPRing     *pcap.RingSummary
 
+	// ctx is attached via SetContext (the API sets it from the HTTP
+	// request's context) so a caller that goes away stops the test instead
+	// of it running to completion against nobody. It is read-only once a
+	// test has started: SetContext must be called before running one.
 	ctx context.Context
 
 	detectedTFOMu      sync.Mutex
 	detectedTFOEnabled bool
 
+	// foProbes caches the startup TCP Fast Open probe per server address
+	// (fastopen_probe.go); inv records which investigations already ran
+	// for which address, so each runs at most once per Client
+	// (investigate.go).
 	foProbes fastOpenProbeCache
 	inv      investigationState
 }
@@ -156,7 +166,8 @@ func (c *Client) RunTCPTestWithProgress(params common.TCPTestParams, progressCal
 	return c.runTCPTestWithRequest(testReq, progressCallback, plateauCallback)
 }
 
-func (c *Client) runTCPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback, plateauCallback common.PlateauCallback) (*common.TestResult, error) {
+func (c *Client) runTCPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback, plateauCallback common.PlateauCallback) (result *common.TestResult, err error) {
+	defer func() { c.noteCapturePressure(result, err) }()
 	ctx, cancel := context.WithTimeout(c.baseContext(), 5*time.Second)
 	defer cancel()
 	if testReq.UseFastOpen {
@@ -1140,7 +1151,9 @@ func (c *Client) RunUDPTestWithRequest(testReq *common.TestRequest, progressCall
 	return c.runUDPTestWithRequest(testReq, progressCallback, plateauCallback)
 }
 
-func (c *Client) runUDPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback, plateauCallback common.PlateauCallback) (*common.TestResult, error) {
+func (c *Client) runUDPTestWithRequest(testReq *common.TestRequest, progressCallback common.ProgressCallback, plateauCallback common.PlateauCallback) (result *common.TestResult, err error) {
+	defer func() { c.noteCapturePressure(result, err) }()
+
 	addresses, err := c.resolveAddresses(testReq.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -3716,11 +3729,55 @@ func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*commo
 	}
 }
 
+// StartPCAPCapture captures the test traffic to outputFile, headers only
+// unless --pcap-full-packets is set.
 func (c *Client) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
+	return c.startPCAP(outputFile, nil, enabledTests, c.pcapSnapLen())
+}
+
+// StartPCAPRing starts a rotating capture within rot's byte budget.
+// The CLI pins segments for problems and investigations. Headers-only
+// capture is the default to limit copying and I/O while measuring traffic;
+// --pcap-full-packets retains complete payloads.
+func (c *Client) StartPCAPRing(rot pcap.RotationConfig, enabledTests []common.TestType) error {
+	return c.startPCAP("", &rot, enabledTests, c.pcapSnapLen())
+}
+
+// pcapSnapLen is the snapshot length of every client capture: headers only
+// unless --pcap-full-packets is set (see pcap.SnapLenFor).
+func (c *Client) pcapSnapLen() int {
+	full := false
+	if fc, ok := c.config.(common.PCAPFullPacketsConfig); ok {
+		full = fc.RequestPCAPFullPackets()
+	}
+	return pcap.SnapLenFor(full)
+}
+
+// PinPCAPCapture keeps the rotating capture's segments with packets between
+// from and to (see pcap.PacketCapture.Pin). It does nothing without a
+// rotating capture.
+func (c *Client) PinPCAPCapture(from, to time.Time, class pcap.PinClass, reason string) {
+	if c.pcapCapture != nil {
+		c.pcapCapture.Pin(from, to, class, reason)
+	}
+}
+
+// PCAPRingSummary describes the last rotating capture once StopPCAPCapture
+// has returned (nil for a single-file capture or none).
+func (c *Client) PCAPRingSummary() *pcap.RingSummary {
+	return c.lastPCAPRing
+}
+
+func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledTests []common.TestType, snapLen int) error {
 	if c.pcapCapture != nil {
 		return fmt.Errorf("PCAP capture already active")
 	}
 
+	// The real config exposes these through the Request* adapters (its
+	// cfggo accessors are func-typed fields, not methods); the method-shaped
+	// assertions remain for test doubles. Asserting only the method shape
+	// meant --pcap-filter, --pcap-buffer-size and --pcap-max-size were
+	// silently ignored.
 	var customFilter string
 	var bufferSize = 10000
 	var maxSize int64 = 100 * 1024 * 1024
@@ -3745,14 +3802,7 @@ func (c *Client) StartPCAPCapture(outputFile string, enabledTests []common.TestT
 
 	filter := customFilter
 	if filter == "" {
-		enabledTestStrings := make([]string, len(enabledTests))
-		for i, test := range enabledTests {
-			enabledTestStrings[i] = string(test)
-		}
-		filter = pcap.GenerateCaptureFilter(pcap.FilterOptions{
-			TCPPort: c.serverTCPPort, TLSPort: c.serverTLSPort, UDPPort: c.serverUDPPort, QUICPort: c.serverQUICPort,
-			ServerAddr: c.serverAddr, EnabledTests: enabledTestStrings,
-		})
+		filter = c.captureFilter(enabledTests)
 	}
 
 	config := pcap.CaptureConfig{
@@ -3760,6 +3810,12 @@ func (c *Client) StartPCAPCapture(outputFile string, enabledTests []common.TestT
 		Filter:         filter,
 		RingBufferSize: bufferSize,
 		MaxFileSize:    maxSize,
+		Rotation:       rot,
+		SnapLen:        snapLen,
+	}
+	where := outputFile
+	if rot != nil {
+		where = filepath.Join(rot.Dir, rot.Prefix+"*.pcap")
 	}
 
 	liveCapture, err := pcap.NewLiveCapture(config)
@@ -3772,14 +3828,38 @@ func (c *Client) StartPCAPCapture(outputFile string, enabledTests []common.TestT
 	}
 
 	c.pcapCapture = liveCapture
+	c.lastPCAPRing = nil
 
 	deviceName := liveCapture.DeviceName()
 	if deviceName == "" {
 		deviceName = "unknown"
 	}
-	iqlog.Infof("Started PCAP capture to %s on %s with filter: %s", outputFile, deviceName, filter)
+	iqlog.Infof("Started PCAP capture to %s on %s (%d bytes per packet) with filter: %s", where, deviceName, snapLen, filter)
 
 	return nil
+}
+
+func (c *Client) captureFilter(enabledTests []common.TestType) string {
+	tests := make([]string, 0, len(enabledTests)+1)
+	for _, test := range enabledTests {
+		tests = append(tests, string(test))
+		if test == common.TCPTest && c.useTLS {
+			tests = append(tests, "tls")
+		}
+	}
+	opts := pcap.FilterOptions{
+		TCPPort: c.serverTCPPort, TLSPort: c.serverTLSPort, UDPPort: c.serverUDPPort, QUICPort: c.serverQUICPort,
+		DNSPort: c.dnsServerPort, DNSServerAddr: c.dnsServerIP,
+		ServerAddr: c.serverAddr, EnabledTests: tests,
+	}
+	switch mc, ok := c.config.(common.MPQUICConfig); {
+	case ok:
+		opts.MPQUICPort = mc.RequestMPQUIC().WithDefaults(true).Port
+
+	default:
+		opts.MPQUICPort = common.DefaultMPQUICPort
+	}
+	return pcap.GenerateCaptureFilter(opts)
 }
 
 // StopPCAPCapture stops the client capture. It also succeeds when no capture was started.
@@ -3791,7 +3871,9 @@ func (c *Client) StopPCAPCapture() error {
 	capture := c.pcapCapture
 	c.pcapCapture = nil
 
-	if err := capture.StopLiveCapture(); err != nil {
+	err := capture.StopLiveCapture()
+	c.lastPCAPRing = capture.RingSummary()
+	if err != nil {
 		return fmt.Errorf("failed to stop PCAP capture: %w", err)
 	}
 
@@ -3915,6 +3997,8 @@ func (c *Client) RunTestsWithRequest(testReq *common.TestRequest) (*common.Multi
 			result, err = c.runUDPTestWithRequest(singleTestReq, nil, nil)
 		case common.QUICTest:
 			result, err = c.runQUICTestWithRequest(singleTestReq, nil)
+		case common.MPQUICTest:
+			result, err = c.runMPQUICTestWithRequest(singleTestReq, nil)
 		case common.DNSTest:
 			result, err = c.runDNSTestWithRequest(singleTestReq, nil)
 		case common.HTTPTest:
@@ -3970,6 +4054,7 @@ func resultsInTypeOrder(m map[common.TestType]common.TestResult) []common.TestRe
 	return out
 }
 
+// RunSingleTestWithRequest executes a single test based on the TestRequest configuration
 func (c *Client) RunSingleTestWithRequest(testReq *common.TestRequest) (*common.TestResult, error) {
 	switch testReq.TestType {
 	case common.TCPTest:
@@ -3978,6 +4063,8 @@ func (c *Client) RunSingleTestWithRequest(testReq *common.TestRequest) (*common.
 		return c.runUDPTestWithRequest(testReq, nil, nil)
 	case common.QUICTest:
 		return c.runQUICTestWithRequest(testReq, nil)
+	case common.MPQUICTest:
+		return c.runMPQUICTestWithRequest(testReq, nil)
 	case common.DNSTest:
 		return c.runDNSTestWithRequest(testReq, nil)
 	case common.HTTPTest:
