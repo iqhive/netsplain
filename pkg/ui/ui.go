@@ -35,6 +35,20 @@ const (
 	resultsScreen
 )
 
+// Test-selection constants define screen rows and model.selected keys.
+// "Run Selected Tests" follows the final test row.
+const (
+	testTCP = iota
+	testUDP
+	testQUIC
+	testMTU
+	testDNS
+	testBufferbloat
+	testMPQUIC
+	numSelectableTests
+	runSelectedRow = numSelectableTests
+)
+
 type connectionMode int
 
 const (
@@ -144,10 +158,15 @@ func NewModel(cfg *config.Config) model {
 		skippedMainMenu = false
 	}
 
+	selected := make(map[int]struct{})
+	if cfg != nil && cfg.MPQUICEnabled() {
+		selected[testMPQUIC] = struct{}{}
+	}
+
 	return model{
 		cfg:             cfg,
 		currentScreen:   initialScreen,
-		selected:        make(map[int]struct{}),
+		selected:        selected,
 		serverAddr:      serverAddr,
 		mode:            localMode,
 		apiEndpoint:     "http://localhost:5200",
@@ -329,11 +348,11 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor--
 		}
 	case "down", "j":
-		if m.cursor < 6 {
+		if m.cursor < runSelectedRow {
 			m.cursor++
 		}
 	case " ":
-		if m.cursor < 6 {
+		if m.cursor < numSelectableTests {
 			_, ok := m.selected[m.cursor]
 			switch {
 			case ok:
@@ -351,7 +370,7 @@ func (m model) updateTestSelection(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.progressCh = make(chan tea.Msg, 16)
 			return m, tea.Batch(m.runTests(), waitForActivity(m.progressCh))
 
-		case m.cursor == 6:
+		case m.cursor == runSelectedRow:
 			m.message = "Please select at least one test"
 		}
 	}
@@ -501,9 +520,12 @@ func formatProgressStats(p common.TestProgress) string {
 	return strings.Join(parts, " | ")
 }
 
+// countSelectedGroups mirrors the completedTests bookkeeping below: one unit
+// of work per selected test group per address, regardless of how many sizes
+// a group runs internally.
 func countSelectedGroups(selected map[int]struct{}) int {
 	count := 0
-	for i := 0; i <= 5; i++ {
+	for i := 0; i < numSelectableTests; i++ {
 		if _, ok := selected[i]; ok {
 			count++
 		}
@@ -585,7 +607,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 
 		c := client.NewClient(a.addr, tcpPort, m.cfg.TLSPort(), udpPort, m.cfg.QUICPort(), m.cfg.DNSServerPort(), m.cfg.DNSServerIP(), m.cfg.Verbose(), m.cfg.UseTLS(), m.cfg.UseIPv6(), m.cfg.TLSVerifyCert(), m.cfg.TLSSessionResume(), m.cfg)
 		firstResultForAddr := len(results)
-		if _, ok := m.selected[5]; ok {
+		if _, ok := m.selected[testBufferbloat]; ok {
 			label := fmt.Sprintf("Bufferbloat (%s)", a.label)
 			result, err := c.RunBufferbloatTestWithProgress(common.BufferbloatTestParams{
 				Duration:        m.cfg.BBDuration(),
@@ -608,7 +630,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[0]; ok {
+		if _, ok := m.selected[testTCP]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
 			for _, size := range sizes {
 				label := fmt.Sprintf("TCP %s (%s)", size, a.label)
@@ -629,7 +651,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[1]; ok {
+		if _, ok := m.selected[testUDP]; ok {
 			switch err := c.CheckUDPReachability(); {
 			case err != nil:
 				errs = append(errs, fmt.Sprintf("UDP (%s) skipped: %v", a.label, err))
@@ -655,7 +677,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[2]; ok {
+		if _, ok := m.selected[testQUIC]; ok {
 			sizes := []common.TestSize{common.SmallTest, common.MediumTest, common.LargeTest}
 			for _, size := range sizes {
 				label := fmt.Sprintf("QUIC %s (%s)", size, a.label)
@@ -674,7 +696,23 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[3]; ok {
+		if _, ok := m.selected[testMPQUIC]; ok {
+			label := fmt.Sprintf("MP-QUIC %s (%s)", common.LargeTest, a.label)
+			result, err := c.RunMPQUICTestWithProgress(common.QUICTestParams{
+				Size:     common.LargeTest,
+				Duration: m.cfg.Duration(),
+			}, throughputProgress(label))
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Sprintf("MP-QUIC (%s): %v", a.label, err))
+
+			default:
+				results = append(results, withAddress(*result, a.addr))
+			}
+			completedTests++
+		}
+
+		if _, ok := m.selected[testMTU]; ok {
 			label := fmt.Sprintf("MTU Discovery (%s)", a.label)
 			mtu, err := c.DiscoverMTUWithProgress(func(p common.TestProgress) { report(label, p) })
 			switch {
@@ -691,7 +729,7 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[4]; ok {
+		if _, ok := m.selected[testDNS]; ok {
 			label := fmt.Sprintf("DNS (%s)", a.label)
 			result, err := c.RunDNSTestWithProgress(common.DNSTestParams{
 				Queries:    m.cfg.DNSQueries(),
@@ -738,6 +776,10 @@ func (m model) runRemoteTestsWithProgress(ch chan tea.Msg) {
 	m.runRemoteTests(ch)
 }
 
+// runRemoteTests drives each selected test as a blocking REST call, so
+// unlike the local path there is no per-size progress to stream; runGroup
+// still announces a group before its call and reports it done afterwards,
+// so the overall bar advances instead of sitting frozen for the whole run.
 func (m model) runRemoteTests(ch chan tea.Msg) {
 	var results []common.TestResult
 	var errs []string
@@ -772,14 +814,14 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 		}
 	}
 
-	if _, ok := m.selected[0]; ok {
+	if _, ok := m.selected[testTCP]; ok {
 		runGroup("TCP", func() {
 			result, err := m.callRemoteAPI("/api/test/tcp", tcpAPIParams(m.cfg, serverHost(m.serverAddr)))
 			record("TCP", result, err)
 		})
 	}
 
-	if _, ok := m.selected[1]; ok {
+	if _, ok := m.selected[testUDP]; ok {
 		runGroup("UDP", func() {
 			result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
 				"server-addr":     serverHost(m.serverAddr),
@@ -795,14 +837,14 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 		})
 	}
 
-	if _, ok := m.selected[5]; ok {
+	if _, ok := m.selected[testBufferbloat]; ok {
 		runGroup("Bufferbloat", func() {
 			result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, serverHost(m.serverAddr)))
 			record("Bufferbloat", result, err)
 		})
 	}
 
-	if _, ok := m.selected[2]; ok {
+	if _, ok := m.selected[testQUIC]; ok {
 		runGroup("QUIC", func() {
 			result, err := m.callRemoteAPI("/api/test/quic", map[string]interface{}{
 				"server_addr":      serverHost(m.serverAddr),
@@ -817,7 +859,14 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 		})
 	}
 
-	if _, ok := m.selected[3]; ok {
+	if _, ok := m.selected[testMPQUIC]; ok {
+		runGroup("MP-QUIC", func() {
+			result, err := m.callRemoteAPI("/api/test/mp_quic", mpquicAPIParams(m.cfg, serverHost(m.serverAddr)))
+			record("MP-QUIC", result, err)
+		})
+	}
+
+	if _, ok := m.selected[testMTU]; ok {
 		runGroup("MTU Discovery", func() {
 			mtuResult, err := m.callRemoteMTU("/api/test/mtu", map[string]interface{}{
 				"server_addr": serverHost(m.serverAddr),
@@ -830,7 +879,7 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 		})
 	}
 
-	if _, ok := m.selected[4]; ok {
+	if _, ok := m.selected[testDNS]; ok {
 		runGroup("DNS", func() {
 			result, err := m.callRemoteAPI("/api/test/dns", map[string]interface{}{
 				"dns_server_ip":   m.cfg.DNSServerIP(),
@@ -1063,13 +1112,14 @@ func (m model) viewTestSelection() string {
 	}
 
 	tests := []string{
-		"TCP Test",
-		"UDP Test",
-		"QUIC Test",
-		"MTU Discovery",
-		"DNS Test",
-		"Bufferbloat Test",
-		"Run Selected Tests",
+		testTCP:         "TCP Test",
+		testUDP:         "UDP Test",
+		testQUIC:        "QUIC Test",
+		testMTU:         "MTU Discovery",
+		testDNS:         "DNS Test",
+		testBufferbloat: "Bufferbloat Test",
+		testMPQUIC:      "MP-QUIC Test",
+		runSelectedRow:  "Run Selected Tests",
 	}
 
 	for i, test := range tests {
@@ -1079,7 +1129,7 @@ func (m model) viewTestSelection() string {
 		}
 
 		switch {
-		case i < 6:
+		case i < numSelectableTests:
 			checkbox := "[ ]"
 			if _, ok := m.selected[i]; ok {
 				checkbox = "[x]"
@@ -1105,6 +1155,12 @@ func (m model) viewTestSelection() string {
 		s += fmt.Sprintf("%s %s\n", cursor, test)
 	}
 
+	_, mpquicTicked := m.selected[testMPQUIC]
+	if m.cursor == testMPQUIC || mpquicTicked {
+		s += "\n" + helpStyle.Render(mpquicSelectionHint(m.cfg, m.mode)) + "\n"
+	}
+
+	// Update help text based on whether we skipped the main menu
 	var helpText string
 	switch {
 	case m.skippedMainMenu:
@@ -1235,6 +1291,9 @@ func (m model) formatResult(result common.TestResult) string {
 		s.WriteString(fmt.Sprintf("Bufferbloat Test - Baseline: %.2fms, Loaded: %.2fms, Bufferbloat: %.2fms\n",
 			result.BaselineLatencyMs, loadedLatencyMs(result), result.BufferbloatMs))
 	}
+	for _, note := range common.CapturePressureNotes(result) {
+		s.WriteString("  ! " + note + "\n")
+	}
 
 	return s.String()
 }
@@ -1272,12 +1331,14 @@ func legLossSummary(result common.TestResult) string {
 		result.PacketLoss, result.PacketsLost, result.PacketsReordered, result.PayloadCorrupted)
 }
 
+// resultSectionOrder defines stable section ordering across renders.
 var resultSectionOrder = []common.TestType{
 	common.TCPTest,
 	common.TCPFastOpenTest,
 	common.TLSFastOpenTest,
 	common.UDPTest,
 	common.QUICTest,
+	common.MPQUICTest,
 	common.MTUTest,
 	common.DNSTest,
 	common.HTTPTest,
@@ -1330,12 +1391,25 @@ func (m model) formatGroupedResults() string {
 			continue
 		}
 
-		s.WriteString(fmt.Sprintf("\n%s Results:\n", strings.ToUpper(string(testType))))
+		title := strings.ToUpper(string(testType))
+		if testType == common.MPQUICTest {
+			title = "MP-QUIC"
+		}
+		s.WriteString(fmt.Sprintf("\n%s Results:\n", title))
 		s.WriteString(strings.Repeat("=", 80) + "\n")
 
 		switch testType {
 		case common.TCPTest, common.UDPTest, common.QUICTest:
 			s.WriteString(m.formatThroughputTable(testType, results))
+		case common.MPQUICTest:
+
+			s.WriteString(perAddress(results, func(r []common.TestResult) string {
+				out := m.formatThroughputTableFor(testType, r)
+				if lines := common.MPQUICPathLines(r); len(lines) > 0 {
+					out += strings.Join(lines, "\n") + "\n"
+				}
+				return out
+			}))
 		case common.DNSTest:
 			s.WriteString(m.formatLatencyTable(testType, results))
 		case common.MTUTest:
@@ -1898,4 +1972,46 @@ func serverHost(addr string) string {
 		return host
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")
+}
+
+// mpquicAPIParams builds the request body for /api/test/mp_quic (the
+// handler's snake_case keys). --mp-quic-local-addrs is not sent: it names
+// this machine's addresses, and the API host runs the client, so it uses
+// its own source address (one path) instead.
+func mpquicAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} {
+	o := cfg.RequestMPQUIC().WithDefaults(true)
+	return map[string]interface{}{
+		"server_addr":         serverAddr,
+		"server_mp_quic_port": o.Port,
+		"scheduler":           o.Scheduler,
+		"max_paths":           o.MaxPaths,
+		"size":                common.LargeTest,
+		"duration":            cfg.Duration(),
+		"one_way":             cfg.RequestOneWay(),
+		"verbose":             cfg.Verbose(),
+		"use_ipv6":            cfg.UseIPv6(),
+	}
+}
+
+// mpquicSelectionHint is the line under the test list describing the
+// MP-QUIC run the current settings give: size, port, scheduler, path
+// limit and local addresses (or why they are not used in remote mode).
+func mpquicSelectionHint(cfg *config.Config, mode connectionMode) string {
+	o := common.MPQUICOptions{}
+	if cfg != nil {
+		o = cfg.RequestMPQUIC()
+	}
+	o = o.WithDefaults(true)
+	hint := fmt.Sprintf("MP-QUIC: Large size, UDP port %d, %s scheduler, max %d paths", o.Port, o.Scheduler, o.MaxPaths)
+	switch {
+	case mode == remoteMode && len(o.LocalAddrs) > 0:
+		hint += "; the API host uses its own source address (--mp-quic-local-addrs names this machine's)"
+	case mode == remoteMode:
+		hint += "; one path from the API host's source address"
+	case len(o.LocalAddrs) > 0:
+		hint += "; local addresses " + strings.Join(o.LocalAddrs, ", ")
+	default:
+		hint += "; one path (set --mp-quic-local-addrs for several)"
+	}
+	return hint + ". The server must run with --mp-quic."
 }

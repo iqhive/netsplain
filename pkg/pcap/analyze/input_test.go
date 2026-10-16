@@ -136,7 +136,7 @@ func TestResolveIndexUnlistedAndMissing(t *testing.T) {
 		t.Fatalf("report: %d packets, notes %q", rep.Packets, rep.Notes)
 	}
 
-	if notes := strings.Join(rep.Notes, "\n"); !strings.Contains(notes, "first 2 segments were rotated out of the ring") || !strings.Contains(notes, "capture budget") {
+	if notes := strings.Join(rep.Notes, "\n"); !strings.Contains(notes, "first 2 segments were rotated out of the ring") || !strings.Contains(notes, "--pcap-ring-mb") {
 		t.Fatalf("notes %q do not say the capture's start was rotated out", rep.Notes)
 	}
 

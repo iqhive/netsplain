@@ -49,3 +49,14 @@ func TestFormatThroughputTableCongestionLine(t *testing.T) {
 		t.Errorf("no CC must mean no line:\n%s", table)
 	}
 }
+
+// An MP-QUIC result (e.g. from a remote API) renders as a throughput table
+// in the grouped view rather than as a raw result dump.
+func TestFormatGroupedResultsMPQUIC(t *testing.T) {
+	m := bareModel()
+	m.testResults = []common.TestResult{{Type: common.MPQUICTest, Size: common.LargeTest, MeanThroughput: 15, MinThroughput: 14, MaxThroughput: 16}}
+	out := m.formatGroupedResults()
+	if !strings.Contains(out, "MP-QUIC Results:") || !strings.Contains(out, "Min (Mbps)") {
+		t.Errorf("MP-QUIC grouped view:\n%s", out)
+	}
+}

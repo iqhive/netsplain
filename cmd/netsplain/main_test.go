@@ -290,6 +290,95 @@ func TestTestDuration(t *testing.T) {
 	}
 }
 
+// --mp-quic is an enable flag, not a selector: alone it adds MP-QUIC to the
+// default set, with --quic it adds it to QUIC, and with --all-tests=false
+// and nothing else selected it runs on its own. It is never in the default
+// set by itself, and the implicit TLS Fast Open semantics are unchanged.
+func TestSelectClientTestsMPQUIC(t *testing.T) {
+	defaults, _ := selectClientTests(newTestConfig(t, nil))
+	if hasTest(defaults, common.MPQUICTest) {
+		t.Fatalf("MP-QUIC must not be in the default set: %v", defaults)
+	}
+
+	tests, implicit := selectClientTests(newTestConfig(t, map[string]interface{}{"mp-quic": true}))
+	if len(tests) != len(defaults)+1 || tests[len(tests)-1] != common.MPQUICTest || !implicit {
+		t.Fatalf("--mp-quic: %v (implicit TLS %v), want the default set %v plus MP-QUIC, TLS implicit", tests, implicit, defaults)
+	}
+
+	tests, implicit = selectClientTests(newTestConfig(t, map[string]interface{}{"mp-quic": true, "quic": true}))
+	if len(tests) != 2 || tests[0] != common.QUICTest || tests[1] != common.MPQUICTest || implicit {
+		t.Fatalf("--quic --mp-quic: %v (implicit %v), want QUIC then MP-QUIC", tests, implicit)
+	}
+
+	tests, _ = selectClientTests(newTestConfig(t, map[string]interface{}{"mp-quic": true, "all-tests": false}))
+	if len(tests) != 1 || tests[0] != common.MPQUICTest {
+		t.Fatalf("--mp-quic --all-tests=false: %v, want MP-QUIC only", tests)
+	}
+}
+
+// The server's MP-QUIC wiring: off (nil, no start-up line) by default;
+// with --mp-quic the configured port, scheduler and path limit without the
+// client-only local addresses, and one line saying whether it listens.
+func TestServerMPQUICWiring(t *testing.T) {
+	cfg := newTestConfig(t, nil)
+	if o := serverMPQUICOptions(cfg); o != nil {
+		t.Fatalf("MP-QUIC must be off by default: %+v", o)
+	}
+	if line := mpquicListenerLine(nil, false, 0); line != "" {
+		t.Fatalf("default server must print nothing about MP-QUIC, got %q", line)
+	}
+
+	cfg = newTestConfig(t, map[string]interface{}{"server": true, "mp-quic": true, "mp-quic-port": 35299, "mp-quic-scheduler": "min-rtt", "mp-quic-max-paths": 6, "mp-quic-local-addrs": "127.0.0.1,127.0.0.2"})
+	o := serverMPQUICOptions(cfg)
+	if o == nil || o.Port != 35299 || o.Scheduler != common.MPQUICSchedulerMinRTT || o.MaxPaths != 6 || o.LocalAddrs != nil {
+		t.Fatalf("server options: %+v", o)
+	}
+	if got, want := mpquicListenerLine(o, true, 35299), "MP-QUIC listener: on UDP port 35299 (ALPN netsplain-mpquic-v1, scheduler min-rtt, max 6 paths)"; got != want {
+		t.Errorf("listening line %q, want %q", got, want)
+	}
+	if got := mpquicListenerLine(o, false, 0); got != "MP-QUIC listener: off (see warning above)" {
+		t.Errorf("failed listener line %q", got)
+	}
+}
+
+// The client's banner names the MP-QUIC port only when --mp-quic is set.
+func TestClientPortsLabel(t *testing.T) {
+	if got := clientPortsLabel(newTestConfig(t, nil)); got != "ports 5201/5202/5201/5202" {
+		t.Errorf("default banner ports %q", got)
+	}
+	if got := clientPortsLabel(newTestConfig(t, map[string]interface{}{"mp-quic": true})); got != "ports 5201/5202/5201/5202, MP-QUIC 5203" {
+		t.Errorf("--mp-quic banner ports %q", got)
+	}
+}
+
+// The MP-QUIC completion line names the paths and scheduler, and the
+// degradation notes of both legs once each.
+func TestMPQUICCompletion(t *testing.T) {
+	r := &common.TestResult{MPQUIC: &common.MPQUICInfo{Negotiated: true, Scheduler: "round-robin", Paths: make([]common.MPQUICPath, 2)}}
+	if d, n := mpquicCompletion(r); d != "2 paths, round-robin" || n != "" {
+		t.Errorf("two paths: %q %q", d, n)
+	}
+	note := "one local address: single path (give --mp-quic-local-addrs two or more addresses of the server's family for multipath)"
+	r = &common.TestResult{
+		MPQUIC:   &common.MPQUICInfo{Negotiated: true, Scheduler: "round-robin", Paths: make([]common.MPQUICPath, 1), Note: note},
+		Download: &common.TestResult{MPQUIC: &common.MPQUICInfo{Note: note}},
+	}
+	if d, n := mpquicCompletion(r); d != "1 path, round-robin" || n != note {
+		t.Errorf("one path: %q %q", d, n)
+	}
+	r.Download.MPQUIC.Note = "path 127.0.0.2:4000 carried no traffic"
+	if _, n := mpquicCompletion(r); n != note+"; path 127.0.0.2:4000 carried no traffic" {
+		t.Errorf("both legs' notes: %q", n)
+	}
+	r = &common.TestResult{MPQUIC: &common.MPQUICInfo{Negotiated: false, Scheduler: "round-robin", Paths: make([]common.MPQUICPath, 1), Note: "server did not negotiate multipath: ran single-path"}}
+	if d, _ := mpquicCompletion(r); d != "single path, round-robin" {
+		t.Errorf("not negotiated: %q", d)
+	}
+	if d, _ := mpquicCompletion(&common.TestResult{}); d != "no path report" {
+		t.Errorf("no report: %q", d)
+	}
+}
+
 // The congestion-control readiness line: this host's default and the
 // server's from the probe, or why the server's is unknown.
 func TestDescribeCongestionReadiness(t *testing.T) {

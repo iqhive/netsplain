@@ -1,4 +1,3 @@
-// Command netsplain runs network measurements from the command line.
 package main
 
 import (
@@ -70,6 +69,7 @@ func main() {
 	fmt.Println("  Run TCP test:   netsplain --client 192.168.1.10 --tcp")
 	fmt.Println("  Run UDP test:   netsplain --client 192.168.1.10 --udp")
 	fmt.Println("  Run QUIC test:  netsplain --client 192.168.1.10 --quic")
+	fmt.Println("  Add MP-QUIC:    netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1.20,10.0.0.20 (server started with --mp-quic)")
 	fmt.Println("  Run MTU test:   netsplain --client 192.168.1.10 --mtu-discovery")
 	fmt.Println("  Run DNS test:   netsplain --client 192.168.1.10 --dns --dns-server-ip 8.8.8.8 --dns-queries 20")
 	fmt.Println("  Run HTTP test:  netsplain --client --http --http-method GET --http-url https://httpbin.org/get")
@@ -149,8 +149,13 @@ func printBanner() {
 }
 
 func runServer(cfg *config.Config) {
-	fmt.Printf("Starting NetSplain server on %s:%d (TCP), %s:%d (TLS), %s:%d (UDP), %s:%d (QUIC)\n",
-		cfg.ServerAddress(), cfg.TCPPort(), cfg.ServerAddress(), cfg.TLSPort(), cfg.ServerAddress(), cfg.UDPPort(), cfg.ServerAddress(), cfg.QUICPort())
+	mpquicOpts := serverMPQUICOptions(cfg)
+	mpquicListen := ""
+	if mpquicOpts != nil {
+		mpquicListen = fmt.Sprintf(", %s:%d (MP-QUIC)", cfg.ServerAddress(), mpquicOpts.Port)
+	}
+	fmt.Printf("Starting NetSplain server on %s:%d (TCP), %s:%d (TLS), %s:%d (UDP), %s:%d (QUIC)%s\n",
+		cfg.ServerAddress(), cfg.TCPPort(), cfg.ServerAddress(), cfg.TLSPort(), cfg.ServerAddress(), cfg.UDPPort(), cfg.ServerAddress(), cfg.QUICPort(), mpquicListen)
 
 	if cfg.UseTLS() {
 		fmt.Println("TLS encryption enabled")
@@ -158,6 +163,8 @@ func runServer(cfg *config.Config) {
 
 	s := server.NewServer(cfg.ServerAddress(), cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.Verbose(), cfg.ServerTLSListener(), cfg.TLSCertFile(), cfg.TLSKeyFile())
 	s.SetTLSRequired(cfg.UseTLS())
+
+	s.SetMPQUIC(mpquicOpts)
 	if err := s.Start(); err != nil {
 		iqlog.Fatalf("Failed to start server: %v", err)
 	}
@@ -171,24 +178,35 @@ func runServer(cfg *config.Config) {
 	default:
 		fmt.Println("TLS listener: off (--tls-listener=false)")
 	}
+	if line := mpquicListenerLine(mpquicOpts, s.MPQUICListening(), s.GetMPQUICPort()); line != "" {
+		fmt.Println(line)
+	}
 
-	{
-		enabledTests := []common.TestType{common.TCPTest, common.UDPTest, common.QUICTest}
-		var err error
-		var target string
-		switch {
-		case cfg.PCAPExport() != "":
-			target = cfg.PCAPExport()
-			err = s.StartPCAPCapture(target, enabledTests)
-		case cfg.PCAPAuto() && pcap.LiveCaptureSupported():
-			rot := pcap.DefaultServerRotation()
-			target = rot.Prefix + "*.pcap"
-			err = s.StartPCAPRing(rot, enabledTests)
+	serverCapture := cfg.PCAPExport()
+	serverCaptureAuto := false
+	s.SetPCAPFullPackets(cfg.RequestPCAPFullPackets())
+	switch {
+	case serverCapture != "":
+		switch err := s.StartPCAPCapture(serverCapture, nil); {
+		case err != nil:
+			logCaptureFailure(false, err)
+			serverCapture = ""
+
+		case cfg.Verbose():
+			fmt.Printf("Started server PCAP capture to %s\n", serverCapture)
 		}
-		if err != nil {
-			logCaptureFailure(cfg.PCAPExport() == "", err)
-		} else if target != "" && cfg.Verbose() {
-			fmt.Printf("Started server PCAP capture to %s\n", target)
+
+	case cfg.PCAPAuto() && pcap.LiveCaptureSupported():
+		rot := autoRotation(cfg, "netsplain_server_", pcap.DefaultServerRotation())
+		switch err := s.StartPCAPRing(rot, nil); {
+		case err != nil:
+			logCaptureFailure(true, err)
+
+		default:
+			serverCaptureAuto = true
+			if cfg.Verbose() {
+				fmt.Printf("Started server PCAP capture (rotating) to %s\n", filepath.Join(rot.Dir, rot.Prefix+"*.pcap"))
+			}
 		}
 	}
 
@@ -250,6 +268,15 @@ func runServer(cfg *config.Config) {
 			fmt.Printf("Stopped server PCAP capture\n")
 		}
 	}
+	switch {
+	case serverCaptureAuto:
+		if line := describeRing("Server packet capture", s.PCAPRingSummary()); line != "" {
+			fmt.Println(line)
+		}
+
+	case serverCapture != "":
+		fmt.Println(describeSavedCapture("Server packet capture", serverCapture))
+	}
 
 	if err := s.Stop(); err != nil {
 		iqlog.Errorf("Error stopping server: %v", err)
@@ -265,6 +292,13 @@ func testEnabled(tests []common.TestType, test common.TestType) bool {
 	return false
 }
 
+// selectClientTests returns the tests a client run performs: the ones
+// selected by flag, or the default set when none was and --all-tests is on.
+// The default set includes the TLS Fast Open test even without --use-tls,
+// because TLS listeners are enabled by default; implicitTLS
+// reports that it was added that way, so the run skips it (instead of
+// failing it) against a server without a TLS listener. An explicit
+// --tls-fastopen, or --use-tls, keeps it a hard failure.
 func selectClientTests(cfg *config.Config) (tests []common.TestType, implicitTLS bool) {
 	if cfg.TCPTest() {
 		tests = append(tests, common.TCPTest)
@@ -299,6 +333,7 @@ func selectClientTests(cfg *config.Config) (tests []common.TestType, implicitTLS
 	if cfg.TCPMSSClampDetect() {
 		tests = append(tests, common.MSSClampTest)
 	}
+
 	if len(tests) == 0 && cfg.AllTests() {
 		if cfg.MTU() == 0 {
 			tests = append(tests, common.MTUTest)
@@ -313,7 +348,75 @@ func selectClientTests(cfg *config.Config) (tests []common.TestType, implicitTLS
 		tests = append(tests, common.HTTPTest)
 		tests = append(tests, common.BufferbloatTest)
 	}
+	if cfg.MPQUICEnabled() {
+		tests = append(tests, common.MPQUICTest)
+	}
 	return tests, implicitTLS
+}
+
+// serverMPQUICOptions is the server's MP-QUIC listener setting for
+// server.SetMPQUIC: nil (off, the default) unless --mp-quic is set. The
+// local addresses are a client setting and are dropped.
+func serverMPQUICOptions(cfg *config.Config) *common.MPQUICOptions {
+	if !cfg.MPQUICEnabled() {
+		return nil
+	}
+	o := cfg.RequestMPQUIC().WithDefaults(true)
+	o.LocalAddrs = nil
+	return &o
+}
+
+// mpquicListenerLine describes an enabled MP-QUIC listener's port, ALPN,
+// scheduler and path limit, or its startup failure. Disabled listeners
+// produce no line.
+func mpquicListenerLine(opts *common.MPQUICOptions, listening bool, port int) string {
+	switch {
+	case opts == nil:
+		return ""
+	case !listening:
+		return "MP-QUIC listener: off (see warning above)"
+	}
+	o := opts.WithDefaults(false)
+	return fmt.Sprintf("MP-QUIC listener: on UDP port %d (ALPN %s, scheduler %s, max %d paths)", port, common.MPQUICALPN, o.Scheduler, o.MaxPaths)
+}
+
+// clientPortsLabel lists the server ports in the client's connecting
+// banner: TCP/TLS/UDP/QUIC, plus the MP-QUIC port when --mp-quic is set.
+func clientPortsLabel(cfg *config.Config) string {
+	label := fmt.Sprintf("ports %d/%d/%d/%d", cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort())
+	if cfg.MPQUICEnabled() {
+		label += fmt.Sprintf(", MP-QUIC %d", cfg.MPQUICPort())
+	}
+	return label
+}
+
+// mpquicCompletion is the detail of the MP-QUIC test's completion line,
+// "2 paths, round-robin", and its degradation note (the upload's, plus
+// the download's when it says something else), "" when there is none.
+func mpquicCompletion(r *common.TestResult) (detail, note string) {
+	info := r.MPQUIC
+	if info == nil {
+		return "no path report", ""
+	}
+	paths := fmt.Sprintf("%d paths", len(info.Paths))
+	switch {
+	case !info.Negotiated:
+		paths = "single path"
+	case len(info.Paths) == 1:
+		paths = "1 path"
+	}
+	detail = paths
+	if info.Scheduler != "" {
+		detail += ", " + info.Scheduler
+	}
+	note = info.Note
+	if r.Download != nil && r.Download.MPQUIC != nil && r.Download.MPQUIC.Note != "" && r.Download.MPQUIC.Note != note {
+		if note != "" {
+			note += "; "
+		}
+		note += r.Download.MPQUIC.Note
+	}
+	return detail, note
 }
 
 func runClient(cfg *config.Config) {
@@ -340,15 +443,16 @@ func runClient(cfg *config.Config) {
 	}
 
 	if cfg.Client() != "" {
+		ports := clientPortsLabel(cfg)
 		switch {
 		case ipv4.IsValid() && ipv6.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv4 (%s) and IPv6 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String(), ipv6.String())
+			fmt.Printf("NetSplain client connecting to %s (%s), IPv4 (%s) and IPv6 (%s)\n", host, ports, ipv4.String(), ipv6.String())
 
 		case ipv4.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv4 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv4.String())
+			fmt.Printf("NetSplain client connecting to %s (%s), IPv4 (%s)\n", host, ports, ipv4.String())
 
 		case ipv6.IsValid():
-			fmt.Printf("NetSplain client connecting to %s (ports %d/%d/%d/%d), IPv6 (%s)\n", host, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), ipv6.String())
+			fmt.Printf("NetSplain client connecting to %s (%s), IPv6 (%s)\n", host, ports, ipv6.String())
 
 		default:
 			iqlog.Fatal("NetSplain client mode requires valid hostname or IP")
@@ -369,11 +473,15 @@ func runClient(cfg *config.Config) {
 	summary.ServerTLSPort = cfg.TLSPort()
 	summary.ServerUDPPort = cfg.UDPPort()
 	summary.ServerQUICPort = cfg.QUICPort()
+	if cfg.MPQUICEnabled() {
+		summary.ServerMPQUICPort = cfg.MPQUICPort()
+	}
 	summary.StartTime = time.Now()
 
-	var savedCaptures []string
 	var testsEnd time.Time
 	var invElapsed, invBeforeTestsEnd time.Duration
+
+	var savedCaptures []string
 
 	enabledTests, implicitTLSFastOpen := selectClientTests(cfg)
 	baseMTUHint := cfg.MTUHint()
@@ -494,32 +602,35 @@ func runClient(cfg *config.Config) {
 			firstResultForAddr := len(summary.Results)
 			c := client.NewClient(a.addr, cfg.TCPPort(), cfg.TLSPort(), cfg.UDPPort(), cfg.QUICPort(), cfg.DNSServerPort(), cfg.DNSServerIP(), cfg.Verbose(), cfg.UseTLS(), cfg.UseIPv6(), cfg.TLSVerifyCert(), cfg.TLSSessionResume(), cfg)
 
-			var addrCapture string
-			var addrCaptureAuto bool
-			{
-				pcapPath := cfg.PCAPExport()
-				autoCapture := false
-				switch {
-				case pcapPath == "" && cfg.PCAPAuto() && pcap.LiveCaptureSupported():
-					pcapPath = autoCapturePath("netsplain_client_" + strings.ToLower(a.label) + "_")
-					autoCapture = true
-
-				case pcapPath != "" && len(addresses) > 1:
-
-					pcapPath = pcapPathForAddress(pcapPath, a.label)
+			addrCapture := cfg.PCAPExport()
+			addrCaptureAuto := false
+			addrStart := time.Now()
+			switch {
+			case addrCapture != "":
+				if len(addresses) > 1 {
+					addrCapture = pcapPathForAddress(addrCapture, a.label)
 				}
-				if pcapPath != "" {
-					switch err := c.StartPCAPCapture(pcapPath, enabledTests); {
-					case err != nil:
-						logCaptureFailure(autoCapture, err)
-						discardFailedCapture(pcapPath, autoCapture)
-						pcapPath = ""
+				switch err := c.StartPCAPCapture(addrCapture, enabledTests); {
+				case err != nil:
+					logCaptureFailure(false, err)
+					addrCapture = ""
 
-					case cfg.Verbose():
-						fmt.Printf("Started PCAP capture to %s\n", pcapPath)
+				case cfg.Verbose():
+					fmt.Printf("Started PCAP capture to %s\n", addrCapture)
+				}
+
+			case cfg.PCAPAuto() && pcap.LiveCaptureSupported():
+				rot := autoRotation(cfg, "netsplain_client_"+strings.ToLower(a.label)+"_", pcap.DefaultClientRotation())
+				switch err := c.StartPCAPRing(rot, enabledTests); {
+				case err != nil:
+					logCaptureFailure(true, err)
+
+				default:
+					addrCaptureAuto = true
+					if cfg.Verbose() {
+						fmt.Printf("Started PCAP capture (rotating) to %s\n", filepath.Join(rot.Dir, rot.Prefix+"*.pcap"))
 					}
 				}
-				addrCapture, addrCaptureAuto = pcapPath, autoCapture
 			}
 
 			fmt.Println("\n--- Starting parallel low-bandwidth tests ---")
@@ -956,6 +1067,27 @@ func runClient(cfg *config.Config) {
 				}
 			}
 
+			if shouldRun(common.MPQUICTest) {
+				fmt.Printf("\nRunning MP-QUIC test (%s)...\n", legs)
+				result, err := c.RunMPQUICTestWithProgress(common.QUICTestParams{
+					Size:     common.LargeTest,
+					Duration: cfg.Duration(),
+				}, progress)
+				common.ClearProgress()
+				switch {
+				case err != nil:
+					recordFailure(fmt.Sprintf("MP-QUIC test for %s", a.label), err)
+
+				default:
+					summary.Results = append(summary.Results, *result)
+					detail, note := mpquicCompletion(result)
+					fmt.Printf("✓ MP-QUIC test completed (%s)\n", detail)
+					if note != "" {
+						fmt.Printf("  ! MP-QUIC: %s\n", note)
+					}
+				}
+			}
+
 			if addrIdx == 0 && shouldRun(common.HTTPTest) && cfg.HTTPURL() != "" {
 				fmt.Println("\nRunning HTTP tests...")
 				result, err := c.RunHTTPTest(common.HTTPTestParams{
@@ -1034,6 +1166,8 @@ func runClient(cfg *config.Config) {
 				invStart := time.Now()
 				problems, invs := investigateAddress(c, investigateMode(cfg), a.addr, summary.Results[firstResultForAddr:], interrupted)
 				invElapsed += time.Since(invStart)
+
+				pinRunCapture(c, addrStart, problems, len(invs))
 				summary.Problems = append(summary.Problems, problems...)
 				summary.Investigations = append(summary.Investigations, invs...)
 			}
@@ -1047,8 +1181,15 @@ func runClient(cfg *config.Config) {
 					fmt.Printf("Stopped PCAP capture\n")
 				}
 			}
-			if saved := finishCapture(addrCapture, addrCaptureAuto); saved != "" {
-				savedCaptures = append(savedCaptures, describeSavedCapture(a.label+" packet capture", saved, addrCaptureAuto))
+
+			switch {
+			case addrCaptureAuto:
+				if line := describeRing(a.label+" packet capture", c.PCAPRingSummary()); line != "" {
+					savedCaptures = append(savedCaptures, line)
+				}
+
+			case addrCapture != "":
+				savedCaptures = append(savedCaptures, describeSavedCapture(a.label+" packet capture", addrCapture))
 			}
 		}
 	}
@@ -1080,10 +1221,6 @@ func runClient(cfg *config.Config) {
 		fmt.Println()
 	}
 
-	for _, line := range savedCaptures {
-		fmt.Println(line)
-	}
-
 	common.PrintInvestigationResults(summary.Problems, summary.Investigations)
 
 	if cfg.ExportResults() != "" {
@@ -1094,6 +1231,10 @@ func runClient(cfg *config.Config) {
 		default:
 			fmt.Printf("Results exported to %s\n", cfg.ExportResults())
 		}
+	}
+
+	for _, line := range savedCaptures {
+		fmt.Println(line)
 	}
 
 	if cfg.JSONOutput() {

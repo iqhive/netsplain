@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -152,11 +153,19 @@ func (a *API) tryAcquireTestSlot() (release func(), ok bool) {
 	}
 }
 
+// StartServer starts the managed measurement server. useTLS opens the TLS
+// listener on a best-effort basis (as server.NewServer's argument means);
+// see startServer for making it required.
 func (a *API) StartServer(ctx context.Context, address string, tcpPort int, tlsPort int, udpPort int, quicPort int, verbose bool, useTLS bool, tlsCertFile, tlsKeyFile string) error {
-	return a.startServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, false, tlsCertFile, tlsKeyFile)
+	return a.startServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, useTLS, false, tlsCertFile, tlsKeyFile, nil)
 }
 
-func (a *API) startServer(address string, tcpPort, tlsPort, udpPort, quicPort int, verbose, tlsListener, tlsRequired bool, tlsCertFile, tlsKeyFile string) error {
+// startServer is StartServer with the TLS listener's two settings apart:
+// tlsListener opens it, and tlsRequired makes a failure to open it fail
+// the start (the API's explicit use_tls, the CLI's --use-tls) instead of
+// leaving the server running without TLS. mpquic, when not nil, also opens
+// the MP-QUIC listener (best effort, like the CLI's --mp-quic).
+func (a *API) startServer(address string, tcpPort, tlsPort, udpPort, quicPort int, verbose, tlsListener, tlsRequired bool, tlsCertFile, tlsKeyFile string, mpquic *common.MPQUICOptions) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -166,6 +175,7 @@ func (a *API) startServer(address string, tcpPort, tlsPort, udpPort, quicPort in
 
 	srv := server.NewServer(address, tcpPort, tlsPort, udpPort, quicPort, verbose, tlsListener || tlsRequired, tlsCertFile, tlsKeyFile)
 	srv.SetTLSRequired(tlsRequired)
+	srv.SetMPQUIC(mpquic)
 	if err := srv.Start(); err != nil {
 		return err
 	}
@@ -190,6 +200,7 @@ func serverTLSSettings(useTLS, tlsListener *bool) (listen, required bool) {
 	return listen || required, required
 }
 
+// serverPorts reports the ports the managed server is bound to, or nil.
 func (a *API) serverPorts() map[string]interface{} {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -204,6 +215,10 @@ func (a *API) serverPorts() map[string]interface{} {
 
 	if a.server.TLSListening() {
 		ports["tls_port"] = a.server.GetTLSPort()
+	}
+
+	if a.server.MPQUICListening() {
+		ports["mp_quic_port"] = a.server.GetMPQUICPort()
 	}
 	return ports
 }
@@ -671,15 +686,22 @@ func (a *API) HTTPHandler() http.Handler {
 			TLSListener *bool  `json:"tls_listener"`
 			TLSCertFile string `json:"tls_cert_file"`
 			TLSKeyFile  string `json:"tls_key_file"`
+
+			MPQUIC *serverMPQUICParams `json:"mp_quic"`
 		}
 
 		if err := decodeJSONBody(w, r, &params); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		mpquic, err := params.MPQUIC.options(params.UDPPort, params.QUICPort)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 
 		listenTLS, requireTLS := serverTLSSettings(params.UseTLS, params.TLSListener)
-		if err := a.startServer(params.Address, params.TCPPort, params.TLSPort, params.UDPPort, params.QUICPort, params.Verbose, listenTLS, requireTLS, params.TLSCertFile, params.TLSKeyFile); err != nil {
+		if err := a.startServer(params.Address, params.TCPPort, params.TLSPort, params.UDPPort, params.QUICPort, params.Verbose, listenTLS, requireTLS, params.TLSCertFile, params.TLSKeyFile, mpquic); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -889,6 +911,8 @@ func (a *API) HTTPHandler() http.Handler {
 
 		writeJSON(w, http.StatusOK, result)
 	})
+
+	mux.HandleFunc("/api/test/mp_quic", a.handleMPQUICTest)
 
 	mux.HandleFunc("/api/test/mtu", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -1765,6 +1789,12 @@ func (a *API) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"qos-bandwidth":     100,
 		"json-output":       false,
 		"verbose":           false,
+
+		"mp-quic":             false,
+		"mp-quic-port":        common.DefaultMPQUICPort,
+		"mp-quic-local-addrs": "",
+		"mp-quic-scheduler":   common.DefaultMPQUICScheduler,
+		"mp-quic-max-paths":   common.DefaultMPQUICMaxPaths,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1838,6 +1868,12 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		"qos_bandwidth":     true,
 		"json_output":       true,
 		"verbose":           true,
+
+		"mp_quic":             true,
+		"mp_quic_port":        true,
+		"mp_quic_local_addrs": true,
+		"mp_quic_scheduler":   true,
+		"mp_quic_max_paths":   true,
 	}
 
 	for field := range configUpdate {
@@ -1883,6 +1919,107 @@ func (a *API) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "runtime configuration updates are not supported; pass test parameters with each request", http.StatusNotImplemented)
+}
+
+// serverMPQUICParams is /api/server/start's optional "mp_quic" object.
+type serverMPQUICParams struct {
+	Port      int    `json:"port"`
+	Scheduler string `json:"scheduler"`
+	MaxPaths  int    `json:"max_paths"`
+}
+
+// options validates the request's MP-QUIC listener settings: nil (no
+// listener) when the object was absent. A non-zero port must differ from
+// the UDP and QUIC ports, which share its UDP space.
+func (p *serverMPQUICParams) options(udpPort, quicPort int) (*common.MPQUICOptions, error) {
+	if p == nil {
+		return nil, nil
+	}
+	o := common.MPQUICOptions{Port: p.Port, Scheduler: p.Scheduler, MaxPaths: p.MaxPaths}
+	if p.MaxPaths < 0 {
+		return nil, fmt.Errorf("mp_quic.max_paths must be between 1 and %d", common.MaxMPQUICMaxPaths)
+	}
+	if p.Port != 0 && (p.Port == udpPort || p.Port == quicPort) {
+		return nil, fmt.Errorf("mp_quic.port %d must differ from udp_port and quic_port", p.Port)
+	}
+	if err := common.ValidateMPQUICOptions(o, runtime.GOOS); err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+// handleMPQUICTest runs the MP-QUIC test (POST /api/test/mp_quic) against
+// a server started with --mp-quic (or /api/server/start with "mp_quic"):
+// server_addr, server_mp_quic_port (0 = 5203), local_addrs (one path per
+// address of the server's family), scheduler, max_paths, size (default
+// large), duration, one_way, verbose and use_ipv6. Options this host
+// cannot honour (e.g. several local addresses on Windows) are a 400.
+func (a *API) handleMPQUICTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var params struct {
+		ServerAddr       string          `json:"server_addr"`
+		ServerMPQUICPort int             `json:"server_mp_quic_port"`
+		LocalAddrs       []string        `json:"local_addrs"`
+		Scheduler        string          `json:"scheduler"`
+		MaxPaths         int             `json:"max_paths"`
+		Size             common.TestSize `json:"size"`
+		Duration         int             `json:"duration"`
+		OneWay           bool            `json:"one_way"`
+		Verbose          bool            `json:"verbose"`
+		UseIPv6          bool            `json:"use_ipv6"`
+	}
+	if err := decodeJSONBody(w, r, &params); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if params.ServerAddr == "" {
+		http.Error(w, "server_addr is required", http.StatusBadRequest)
+		return
+	}
+	if err := validateTestLimits(params.Duration, 0); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if params.MaxPaths < 0 {
+		http.Error(w, fmt.Sprintf("max_paths must be between 1 and %d", common.MaxMPQUICMaxPaths), http.StatusBadRequest)
+		return
+	}
+	opts := common.MPQUICOptions{
+		Port:       params.ServerMPQUICPort,
+		LocalAddrs: params.LocalAddrs,
+		Scheduler:  params.Scheduler,
+		MaxPaths:   params.MaxPaths,
+	}
+	if err := common.ValidateMPQUICOptions(opts, runtime.GOOS); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	size := params.Size
+	if size == "" {
+		size = common.LargeTest
+	}
+
+	release, ok := a.acquireTestSlot(w)
+	if !ok {
+		return
+	}
+	defer release()
+
+	c := a.setClient(client.NewClient(params.ServerAddr, 0, 0, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil))
+	c.SetContext(r.Context())
+	testReq := common.ConfigToTestRequest(params.ServerAddr, 0, 0, 0, 0, 53, "8.8.8.8", params.Verbose, false, params.UseIPv6, false, true, nil).
+		WithMPQUICParams(common.QUICTestParams{Size: size, Duration: params.Duration, OneWay: params.OneWay})
+	testReq.MPQUIC = opts
+	result, err := c.RunMPQUICTestWithRequest(testReq, nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // clientForRequest builds an independent client from this request's

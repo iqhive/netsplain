@@ -130,7 +130,7 @@ func (p *pass) coverageNotes() []string {
 		if p.in.Evicted > 1 {
 			gone = fmt.Sprintf("first %d segments were", p.in.Evicted)
 		}
-		notes = append(notes, fmt.Sprintf("The capture's %s rotated out of the ring before this analysis, so it %s and the traffic before that is missing; a larger capture budget keeps more.",
+		notes = append(notes, fmt.Sprintf("The capture's %s rotated out of the ring before this analysis, so it %s and the traffic before that is missing; a larger --pcap-ring-mb keeps more.",
 			gone, start))
 	case !from.IsZero() && !p.first.IsZero() && p.first.Sub(from) > windowStartGap:
 		notes = append(notes, fmt.Sprintf("The capture starts at %s, after the window start %s: the capture had not started or saw no traffic before then.",

@@ -3,128 +3,99 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/pcap"
 )
 
-func listDir(t *testing.T, dir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
+// The automatic capture's ring comes from the role's defaults, resized by
+// the --pcap-* rotation flags; 0 keeps a default, and a resized ring
+// without --pcap-pinned-mb takes its default pinned share (half).
+func TestAutoRotationFlags(t *testing.T) {
+	rot := autoRotation(newTestConfig(t, nil), "netsplain_server_", pcap.DefaultServerRotation())
+	def := pcap.DefaultServerRotation()
+	if rot.Dir != os.TempDir() || rot.Prefix != "netsplain_server_" || rot.SegmentBytes != def.SegmentBytes ||
+		rot.BudgetBytes != def.BudgetBytes || rot.PinnedBudgetBytes != def.PinnedBudgetBytes || rot.RotateInterval != def.RotateInterval {
+		t.Fatalf("defaults: %+v", rot)
 	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	return names
-}
 
-func writeAged(t *testing.T, path string, size int, age time.Duration) {
-	t.Helper()
-	if err := os.WriteFile(path, make([]byte, size), 0o600); err != nil {
-		t.Fatal(err)
+	rot = autoRotation(newTestConfig(t, map[string]interface{}{
+		"pcap-segment-mb": 8, "pcap-ring-mb": 64, "pcap-rotate-seconds": 30,
+	}), "netsplain_client_ipv4_", pcap.DefaultClientRotation())
+	if rot.SegmentBytes != 8<<20 || rot.BudgetBytes != 64<<20 || rot.PinnedBudgetBytes != 0 || rot.RotateInterval != 30*time.Second {
+		t.Fatalf("overrides: %+v", rot)
 	}
-	when := time.Now().Add(-age)
-	if err := os.Chtimes(path, when, when); err != nil {
-		t.Fatal(err)
-	}
-}
 
-func TestAutoCapturePathPrunesOldCapturesOfItsKind(t *testing.T) {
 	dir := t.TempDir()
-	for i := 0; i < 5; i++ {
-		writeAged(t, filepath.Join(dir, "netsplain_server_old"+string(rune('a'+i))+".pcap"), 100, time.Duration(i+1)*time.Hour)
-	}
-	writeAged(t, filepath.Join(dir, "netsplain_client_ipv4_x.pcap"), 100, 10*time.Hour)
-	writeAged(t, filepath.Join(dir, "netsplain_server_notes.txt"), 10, 10*time.Hour)
-	writeAged(t, filepath.Join(dir, "user.pcap"), 10, 10*time.Hour)
-	// Symlinks may need privileges (Windows); the check is skipped then.
-	linked := os.Symlink(filepath.Join(dir, "user.pcap"), filepath.Join(dir, "netsplain_server_link.pcap")) == nil
-
-	path := autoCapturePathIn(dir, "netsplain_server_")
-	if path == "" {
-		t.Fatal("autoCapturePathIn returned no path")
-	}
-	if !strings.HasPrefix(filepath.Base(path), "netsplain_server_") || filepath.Ext(path) != ".pcap" {
-		t.Fatalf("unexpected capture name %q", path)
-	}
-
-	want := []string{
-		"netsplain_client_ipv4_x.pcap",
-		"netsplain_server_notes.txt",
-		// The two newest old captures plus the new one.
-		"netsplain_server_olda.pcap",
-		"netsplain_server_oldb.pcap",
-		filepath.Base(path),
-		"user.pcap",
-	}
-	if linked {
-		want = append(want, "netsplain_server_link.pcap")
-	}
-	sort.Strings(want)
-	if got := listDir(t, dir); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("after pruning:\n got %v\nwant %v", got, want)
+	rot = autoRotation(newTestConfig(t, map[string]interface{}{"pcap-pinned-mb": 10, "pcap-dir": dir}), "x_", pcap.DefaultClientRotation())
+	if rot.PinnedBudgetBytes != 10<<20 || rot.BudgetBytes != pcap.DefaultClientRotation().BudgetBytes || rot.Dir != dir {
+		t.Fatalf("pinned override: %+v", rot)
 	}
 }
 
-// An unprivileged run cannot start the capture; the file created for it
-// must not be left behind. A --pcap file is the user's and stays.
-func TestDiscardFailedCapture(t *testing.T) {
-	dir := t.TempDir()
-	auto := autoCapturePathIn(dir, "netsplain_client_ipv4_")
-	explicit := filepath.Join(dir, "mine.pcap")
-	writeAged(t, explicit, 0, 0)
-
-	discardFailedCapture(auto, true)
-	discardFailedCapture(explicit, false)
-	discardFailedCapture("", true)
-
-	if got := listDir(t, dir); len(got) != 1 || got[0] != "mine.pcap" {
-		t.Fatalf("files left: %v, want only mine.pcap", got)
+// The end-of-run line says where the segments and the index are and how
+// to change or avoid the capture; a capture that kept nothing says nothing.
+func TestDescribeRing(t *testing.T) {
+	if line := describeRing("Server packet capture", nil); line != "" {
+		t.Errorf("nil summary: %q", line)
 	}
-}
-
-// A capture that recorded nothing (header only) is removed when automatic;
-// one with packets is kept and named, and an explicit file is always kept.
-func TestFinishCapture(t *testing.T) {
-	dir := t.TempDir()
-	empty := filepath.Join(dir, "netsplain_client_ipv4_empty.pcap")
-	full := filepath.Join(dir, "netsplain_client_ipv4_full.pcap")
-	explicitEmpty := filepath.Join(dir, "mine.pcap")
-	writeAged(t, empty, pcapHeaderOnlySize, 0)
-	writeAged(t, full, pcapHeaderOnlySize+80, 0)
-	writeAged(t, explicitEmpty, pcapHeaderOnlySize, 0)
-
-	if got := finishCapture(empty, true); got != "" {
-		t.Errorf("finishCapture(empty auto) = %q, want removed", got)
+	if line := describeRing("Server packet capture", &pcap.RingSummary{}); line != "" {
+		t.Errorf("empty capture: %q", line)
 	}
-	if _, err := os.Stat(empty); !os.IsNotExist(err) {
-		t.Errorf("empty automatic capture still exists (err %v)", err)
+	sum := &pcap.RingSummary{
+		Dir: "/tmp", IndexPath: "/tmp/netsplain_server_x.index.json", Segments: 3, Bytes: 3 << 20,
+		Pinned: 1, PinnedBytes: 1 << 20, Evicted: 2, EvictedBytes: 2 << 20,
+		Config: pcap.RotationConfig{Prefix: "netsplain_server_", BudgetBytes: 256 << 20, PinnedBudgetBytes: 128 << 20},
 	}
-	if got := finishCapture(full, true); got != full {
-		t.Errorf("finishCapture(full auto) = %q, want %q", got, full)
-	}
-	if got := finishCapture(explicitEmpty, false); got != explicitEmpty {
-		t.Errorf("finishCapture(explicit) = %q, want %q", got, explicitEmpty)
-	}
-	if _, err := os.Stat(explicitEmpty); err != nil {
-		t.Errorf("explicit capture removed: %v", err)
-	}
-	if got := finishCapture("", true); got != "" {
-		t.Errorf("finishCapture(\"\") = %q", got)
-	}
-
-	line := describeSavedCapture("IPv4 packet capture", full, true)
-	for _, want := range []string{full, "automatic", "--pcap-auto=false", "--pcap FILE"} {
+	line := describeRing("Server packet capture", sum)
+	for _, want := range []string{"3 segments", "1 pinned", filepath.Join("/tmp", "netsplain_server_*.pcap"), "/tmp/netsplain_server_x.index.json",
+		"2 older segments", "256 MB", "--pcap-ring-mb", "--pcap FILE", "--pcap-auto=false"} {
 		if !strings.Contains(line, want) {
-			t.Errorf("saved-capture line %q lacks %q", line, want)
+			t.Errorf("ring line %q lacks %q", line, want)
 		}
 	}
-	if line := describeSavedCapture("IPv4 packet capture", explicitEmpty, false); strings.Contains(line, "automatic") || !strings.Contains(line, explicitEmpty) {
-		t.Errorf("explicit saved-capture line %q", line)
+}
+
+func TestDescribeSavedCapture(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mine.pcap")
+	if err := os.WriteFile(path, make([]byte, 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if line := describeSavedCapture("IPv4 packet capture", path); !strings.Contains(line, path) || strings.Contains(line, "automatic") {
+		t.Errorf("saved-capture line %q", line)
+	}
+}
+
+type pinRecorder struct {
+	from, to time.Time
+	class    pcap.PinClass
+	reason   string
+	calls    int
+}
+
+func (p *pinRecorder) PinPCAPCapture(from, to time.Time, class pcap.PinClass, reason string) {
+	p.from, p.to, p.class, p.reason = from, to, class, reason
+	p.calls++
+}
+
+// A pass whose problem detector fired, or that ran an investigation, pins
+// its capture from the start of the pass; a clean pass pins nothing.
+func TestPinRunCapture(t *testing.T) {
+	start := time.Now().Add(-time.Minute)
+	var rec pinRecorder
+	pinRunCapture(&rec, start, nil, 0)
+	if rec.calls != 0 {
+		t.Fatal("a clean pass pinned its capture")
+	}
+	pinRunCapture(&rec, start, []common.DetectedProblem{{Kind: "tfo_stall"}}, 2)
+	if rec.calls != 1 || !rec.from.Equal(start) || rec.to.Before(start) || rec.class != pcap.PinInvestigation ||
+		rec.reason != "problem: tfo_stall; 2 investigation results" {
+		t.Fatalf("pin %+v", rec)
+	}
+	if got := runPinReason(nil, 1); got != "1 investigation results" {
+		t.Errorf("--investigate pass reason %q", got)
 	}
 }

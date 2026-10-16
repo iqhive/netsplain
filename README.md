@@ -20,6 +20,7 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **TLS/SSL Encryption**: Secure testing with configurable certificates; servers listen for TLS by default
 - **TCP Fast Open diagnostics**: every TCP and TLS test dials with TCP Fast Open, reports per stream whether SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often
 - **Congestion control reporting**: each throughput leg names the congestion control algorithm of its sender (the client's on upload, the server's on download), read from the socket where the OS allows it, in the console tables and the JSON
+- **Optional MP-QUIC**: a multipath QUIC throughput test over several local addresses (`--mp-quic`), with a per-path breakdown of rates and of declared versus real loss
 
 ## Features
 
@@ -47,6 +48,9 @@ netsplain --server --tls-listener=false
 
 # Server with API enabled
 netsplain --server --api-address 0.0.0.0:5200 --api-key your-secret-key --verbose
+
+# Server that also accepts MP-QUIC tests on UDP 5203
+netsplain --server --mp-quic
 ```
 
 ### Client Mode
@@ -78,6 +82,9 @@ netsplain --client 192.168.1.10 --tcp --investigate
 
 # IPv4-only testing
 netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
+
+# QUIC plus MP-QUIC over two local addresses (one path each); the server runs with --mp-quic
+netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1.20,10.0.0.20
 ```
 
 ### Configuration Options
@@ -90,6 +97,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--tls-port` - TLS-over-TCP port (default: 5202)
 - `--udp-port` - UDP port (default: 5201)
 - `--quic-port` - QUIC port (default: 5202); the server firewall must allow this port over UDP.
+- `--mp-quic-port` - MP-QUIC port (default: 5203, UDP); used only with `--mp-quic`. It must differ from `--quic-port` and `--udp-port`.
 - `--use-ipv6` - Enable IPv6 testing (default: true)
 
 #### Test Configuration
@@ -116,6 +124,7 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--udp` - Run UDP tests (default: false)
   CLI and interactive runs first require a reply to a small UDP probe. If the server's UDP measurement port does not respond after three attempts, the UDP throughput group is skipped for that address instead of sending traffic for every test size. Other tests continue.
 - `--quic` - Run QUIC tests (default: false)
+- `--mp-quic` - Enable MP-QUIC (default: false). It is an enable flag, not a test selector: the client adds the MP-QUIC test to whatever else runs (with no other test flag, to the default set), and the server opens its MP-QUIC listener. See [MP-QUIC](#mp-quic-multipath-quic).
 - `--mtu-discovery` - Run MTU discovery (default: false). Probes are sent with Don't-Fragment set (Linux, macOS, FreeBSD, Windows); on other platforms discovery reports an error rather than a fabricated MTU.
 - `--mtu-hint` - MTU hint for testing in bytes (0 = auto-detect from TCP MSS, default: 0)
 - `--qos` - Run QoS/DSCP validation tests (default: false)
@@ -126,6 +135,13 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 - `--tcp-buffer` - TCP socket buffer size in KB (default: 0 = kernel autotuning). A fixed size disables autotuning and caps each stream at roughly size/RTT, so only set it to reproduce a specific buffer configuration.
 - `--udp-packet` - UDP packet size in bytes for the large UDP test (default: 1400, range 16-65507); the small/medium sizes use `--small-payload-size`/`--medium-payload-size` or their built-in defaults.
 - `--udp-bandwidth` - UDP target bandwidth in Mbps (default: 1000)
+
+#### MP-QUIC Options
+Used only with `--mp-quic`; all of them work in `netsplain.json` under the same names.
+- `--mp-quic-port` - Server and client UDP port for MP-QUIC (default: 5203)
+- `--mp-quic-local-addrs` - Client: comma-separated local source addresses, one path each, primary first (default: empty, meaning one path from the routing table's source). Only addresses of the server address's family are used.
+- `--mp-quic-scheduler` - `round-robin` (default), `min-rtt` or `low-latency`
+- `--mp-quic-max-paths` - Paths per connection, 1-16 (default: 4), counting the handshake's path. Each end advertises it as its IETF Multipath QUIC path limit (`initial_max_path_id` = paths - 1), so on the server it caps the paths one client connection may open.
 
 #### QoS/DSCP Options
 - `--qos-mode` - QoS test mode: disabled, default, specific, full (default: "disabled")
@@ -294,6 +310,18 @@ curl -X POST http://localhost:5200/api/test/qos \
   -H "X-API-Key: test-key-123" \
   -H "Content-Type: application/json" \
   -d '{"server_addr": "localhost", "server_udp_port": 5202, "mode": "specific", "dscp": 46, "duration": 10, "bandwidth": 100}'
+
+# Start a server with the MP-QUIC listener (port 0 binds an ephemeral port, like the other ports)
+curl -X POST http://localhost:5200/api/server/start \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"address": "0.0.0.0", "tcp_port": 5201, "udp_port": 5201, "quic_port": 5202, "mp_quic": {"port": 5203, "scheduler": "round-robin", "max_paths": 4}}'
+
+# Run the MP-QUIC test via API (400 for options this host cannot use, e.g. two IPv4 addresses on FreeBSD)
+curl -X POST http://localhost:5200/api/test/mp_quic \
+  -H "X-API-Key: test-key-123" \
+  -H "Content-Type: application/json" \
+  -d '{"server_addr": "192.168.1.10", "server_mp_quic_port": 5203, "local_addrs": ["192.168.1.20", "10.0.0.20"], "scheduler": "round-robin", "duration": 10}'
 ```
 
 ## Configuration File
@@ -324,6 +352,11 @@ NetSplain supports configuration via `netsplain.json`:
   "tls-listener": true,
   "use-tcp-fast-open": true,
   "investigate": false,
+  "mp-quic": false,
+  "mp-quic-port": 5203,
+  "mp-quic-local-addrs": "",
+  "mp-quic-scheduler": "round-robin",
+  "mp-quic-max-paths": 4,
   "api-address": "0.0.0.0:5200",
   "api-key": "",
   "json": false,
@@ -331,7 +364,7 @@ NetSplain supports configuration via `netsplain.json`:
 }
 ```
 
-The keys are the flag names. The file is optional and read from the working directory; command-line flags override it.
+The keys are the flag names. The file is optional and read from the working directory; command-line flags override it. `{"mp-quic": true}` alone enables MP-QUIC on a server or client.
 
 ## TCP Fast Open diagnostics and investigations
 
@@ -390,7 +423,7 @@ A mode that cannot run here (platform, privileges, missing server capabilities) 
 
 ## Congestion control reporting
 
-Congestion control only governs the sender, so each throughput leg reports the algorithm of its own sender: the **Up** column is the client's socket, the **Down** column the server's. The TCP, TCP Fast Open, TLS Fast Open and QUIC tables gain a `Congestion Control` row, and the bufferbloat table a `Load Congestion Control` row (TCP/TLS or QUIC load only):
+Congestion control only governs the sender, so each throughput leg reports the algorithm of its own sender: the **Up** column is the client's socket, the **Down** column the server's. The TCP, TCP Fast Open, TLS Fast Open, QUIC and MP-QUIC tables gain a `Congestion Control` row, and the bufferbloat table a `Load Congestion Control` row (TCP/TLS or QUIC load only):
 
 ```
 │ TCP Send Buffer (KB)     │          2560 (OS default) │      4096 (server default) │
@@ -408,10 +441,10 @@ How each value is learnt (`source` in the JSON):
 | `socket` | Read from the measuring socket with `getsockopt(TCP_CONGESTION)`; sees per-route, BPF and `setsockopt` overrides | Linux, FreeBSD (TCP and TLS) |
 | `system-default` | The host's configured default; shown as `cubic?` | macOS (`net.inet.tcp.use_newreno`, `l4s` sysctls) |
 | `inferred` | No query exists; derived from the OS build or the library version; shown with `?` | Windows (CUBIC from build 16299), QUIC downloads from older servers |
-| `library` | Fixed by the QUIC library at a reviewed version | QUIC (quic-go: NewReno) |
+| `library` | Fixed by the QUIC library at a reviewed version | QUIC (quic-go: NewReno), MP-QUIC (mp-quic-go v0.3.1: NewReno, one uncoupled controller per path) |
 | `unknown` | Nothing to go on; `detail` says why | other platforms, older servers |
 
-- **QUIC** libraries do not expose their controller. NetSplain reads the linked quic-go version from the binary's build info and looks it up in a reviewed table (the reviewed quic-go versions hard-code NewReno). A version outside the table is reported as `inferred`.
+- **QUIC** libraries do not expose their controller. NetSplain reads the linked quic-go or mp-quic-go version from the binary's build info and looks it up in a reviewed table (the reviewed quic-go versions hard-code NewReno). A version outside the table is reported as `inferred`.
 - **Older servers** send no congestion control. TCP and TLS downloads then read `unknown (old server)`, a QUIC download `newreno? (server)` (inferred), even when the server really runs bbr.
 - **Bufferbloat**: a UDP load has no congestion control (NetSplain paces it) and reports none.
 - The per-address line before the TCP tests gives both hosts' configuration (see [TCP Fast Open readiness](#tcp-fast-open-readiness)); a server's probe reply carries it as `server-info.congestion`.
@@ -425,7 +458,46 @@ JSON (`--json`, `--export-results`, the API): `congestion_control` on each leg (
 }
 ```
 
-Limitations: macOS and Windows have no per-socket query, so their values are host defaults or inferences (an L4S/Prague or LEDBAT connection on macOS, or a Datacenter/DCTCP template on Windows, is not visible). Linux defaults are per network namespace, which is why the socket read is what each leg reports. QUIC values come from the library version, not a runtime query; there is no cwnd or state reporting (quic-go's qlog tracer would cost 10-15% of QUIC throughput). Trend CSV stores (`--store`) do not record congestion control.
+Limitations: macOS and Windows have no per-socket query, so their values are host defaults or inferences (an L4S/Prague or LEDBAT connection on macOS, or a Datacenter/DCTCP template on Windows, is not visible). Linux defaults are per network namespace, which is why the socket read is what each leg reports. QUIC values come from the library version, not a runtime query; there is no cwnd or state reporting (packet tracing adds measurement overhead). Trend CSV stores (`--store`) record the algorithm of each leg's sender (`cc_up`, `cc_down`); the supported 26-column base schema is expanded atomically on its first append. Readers limited to that base width skip wider rows.
+
+## MP-QUIC (multipath QUIC)
+
+`--mp-quic` adds a multipath QUIC throughput test. One QUIC connection sends over several paths at once, one per local address given with `--mp-quic-local-addrs`, and the result shows how the traffic was split.
+
+- **Implementation**: [mp-quic-go](https://github.com/qoke/mp-quic-go) at `v0.3.1`, which speaks IETF Multipath QUIC ([draft-ietf-quic-multipath-21](https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-21)). The test protocol on top is NetSplain's own, so **both ends must run NetSplain**. It runs on its own UDP port (`--mp-quic-port`, default **5203/udp**) with ALPN `netsplain-mpquic-v1`; the standard QUIC test (quic-go, port 5202) is untouched.
+- **Protocol compatibility**: both endpoints negotiate ALPN `netsplain-mpquic-v1`; unsupported protocols fail the TLS handshake.
+- **Enable it** with `--mp-quic` on both ends, or `"mp-quic": true` in `netsplain.json`. On the server the listener is best effort: if the port is taken it warns and TCP, UDP and QUIC still run, and it is advertised in the probe reply (`mp_quic_port`, capability `mp-quic`) only while it runs. On the client the test is added to whatever else runs; it runs the Large size, upload then download unless `--one-way`.
+- **Paths**: the client opens one path per `--mp-quic-local-addrs` address of the server address's family, primary first. With one address (or none) the test runs single-path and says so. Up to `--mp-quic-max-paths` paths (default 4). An address that is not one of the host's (a typo, an interface that is down) is left out with a note, `path 192.0.2.55 skipped: not usable on this host (bind: cannot assign requested address)`, and the test runs on the others; if none is usable it fails naming them. A path whose address cannot send once connected (no route from that source) is abandoned and the test runs on the others, with a note such as `path 10.0.0.20 failed: cannot reach the server from it (sendmsg: network is unreachable)`.
+- **Schedulers**: `round-robin` alternates eligible paths; `min-rtt` favors lower round-trip times; `low-latency` selects the eligible path with the smallest smoothed RTT. None estimates path capacity.
+
+```bash
+# Server (both ends must be NetSplain with MP-QUIC)
+netsplain --server --mp-quic
+
+# Client: QUIC and MP-QUIC over two interfaces
+netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1.20,10.0.0.20
+```
+
+The results show an `MP-QUIC TEST RESULTS` table (the QUIC rows, `Congestion Control` and `Paths`, the paths that carried traffic out of those opened) and an `MP-QUIC PATHS` table with one row per path and leg:
+
+```
+│ Leg         │  Path │                    Local → Remote │   Mbps │  Share │  Pkts Sent │  Pkts Recv │  Declared Lost │  Real Lost │  SRTT (ms) │
+│ Large Up    │     0 │ 127.0.0.1:40000 → 127.0.0.1:5203  │    8.0 │  50.0% │       1000 │       1000 │              3 │          0 │       20.0 │
+│ Large Up    │     1 │ 127.0.0.2:40000 → 127.0.0.1:5203  │    8.0 │  50.0% │       1000 │        999 │              0 │          1 │       40.0 │
+MP-QUIC: round-robin scheduler, multipath negotiated, max 4 paths; local addresses 127.0.0.1, 127.0.0.2
+```
+
+`Pkts Sent` and `Pkts Recv` are the leg's sender and receiver socket counters for the path's address tuple, so `Real Lost` is what actually went missing; `Declared Lost` is what the sender's QUIC stack declared lost. Both ends' counts are cut where the server ends each leg (the client's own cut is bracketed between finishing its side of the leg and reading the server's result), so the packets that cross the result frame are not reported as loss; in a bidirectional run `Real Lost` covers the whole connection in the leg's direction. When the leg's sender reports its per-path congestion window, two more columns follow: `Cwnd End/Peak` and `In Flight End/Peak`, the sender's congestion window and unacknowledged bytes on the path at the leg's end and the highest value during the leg (the client's on Up, the server's on Down; `-` for a path with no figures). `--enhanced-display` adds each path's bring-up time and RTT variance and the server's raw per-tuple counters (with its window on Down, where it is the sender). In the JSON, each leg carries `mp_quic` with `negotiated`, `scheduler`, `paths[]` (with `cwnd_bytes`, `bytes_in_flight`, `peak_cwnd_bytes` and `peak_bytes_in_flight` when reported) and `server_flows[]`, and the summary `server_mp_quic_port`. The API offers `POST /api/test/mp_quic` and an `mp_quic` object on `POST /api/server/start` (see [API Usage](#3-api-usage)).
+
+Errors identify missing listeners, protocol mismatches, unreachable UDP endpoints and local send failures. When a probe advertises a different listener port, the diagnostic includes that port.
+
+Caveats:
+- **Throughput ceiling**: the fork uses GSO only while a single path can send (otherwise one `sendmsg` per packet), which limits a host to roughly 0.8-1 Gbps whatever the number of paths. Above that, MP-QUIC figures measure CPU, not links.
+- RTT skew can affect scheduling and loss recovery. Compare declared loss with matched endpoint counters.
+- **Platforms**: Windows sends from one local address only; FreeBSD from one IPv4 address (several IPv6 addresses work). Several addresses on those are a configuration error. Only Linux has been run; macOS, Windows and FreeBSD are compiled only.
+- **Statistics**: per-path rates count UDP payload bytes, QUIC headers, retransmissions and ACKs included, so they add up to slightly more than the goodput. Per-path RTT mixes in the return path. The second path starts carrying traffic 2-3 RTTs after the handshake.
+- **Interactive UI** (`--cli-ui`): `MP-QUIC Test` is a row of the test selection (ticked from the start with `--mp-quic`); a hint under the list names the settings it will use. Locally it runs the Large size with the `--mp-quic-*` settings and live progress per leg; the results show the throughput table followed by one line per leg and path (rate, share, declared and real loss, SRTT, window) and the notes. In remote API mode it calls `POST /api/test/mp_quic` with the port, scheduler and path limit, but not `--mp-quic-local-addrs`, which names this machine's addresses: the API host runs one path from its own source address.
+- Not covered: trend CSV stores (scheduled jobs are TCP or UDP only) and sizes other than Large. The automatic PCAP filter includes `--mp-quic-port` on both ends. Both QUIC libraries honour the `QUIC_GO_*` environment variables and may each print a UDP buffer warning; the binary grows by about 1.4 MB.
 
 ## Examples
 
