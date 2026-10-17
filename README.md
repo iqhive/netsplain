@@ -4,6 +4,10 @@
   <img src="docs/hero.svg" width="836" alt="Animated NetSplain terminal: hexadecimal wordmark, illustrative TCP throughput convergence, UDP loss split into missing, reordered and corrupted packets, a build command, and the IQ Hive logo.">
 </p>
 
+## Badges
+
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 NetSplain is a comprehensive command-line network performance analysis and benchmarking tool designed for network engineers, system administrators, and developers. It is was inspired by iperf, and provides detailed performance metrics across multiple protocols including TCP, UDP, and QUIC, so that complex network performance issues introduced by platforms such firewalls, DPI or network filtering platforms, can be measured.
 
 ## Overview
@@ -560,3 +564,12 @@ Detected problems and investigations never change the exit status.
 - The end-of-test UDP control packet is padded to 512 bytes; the server does not answer smaller control packets from an address it has received no data from, so it cannot be used as a traffic amplifier.
 - Bufferbloat: `--bb-uplink`/`--bb-downlink` select the load phases (both flags unset means uplink). The headline loaded latency and bufferbloat figures are the worse of the two directions; per-direction figures and suitability verdicts are reported alongside. Probes that time out are counted as at-least-2-second samples rather than dropped, and the test waits for the queue to drain between phases.
 - The REST API accepts both `snake_case` and `dashed-case` JSON keys, serves one test at a time (a second concurrent test request receives HTTP 409), rejects durations above 3600 s and payload sizes above 64 MiB, and audits every authenticated request with a key fingerprint rather than key material.
+
+## Licence and trademarks
+
+Licensed under [Apache-2.0](LICENSE).
+
+The Apache licence does not grant general permission to use IQ Hive
+trademarks. See [Trademarks](TRADEMARKS.md).
+
+See [Contributing](CONTRIBUTING.md) for contribution terms and guidance.
