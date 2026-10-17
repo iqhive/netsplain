@@ -14,3 +14,5 @@
   server now drains the connection before reporting how many bytes it received.
 - The QoS size test now checks whether the complete control reply fits in a
   single datagram, including counters for remarked and unclassified packets.
+- When the REST server shuts down, it gives requests already in progress time
+  to finish.

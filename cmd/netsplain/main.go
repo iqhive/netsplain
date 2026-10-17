@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -244,7 +246,7 @@ func runServer(cfg *config.Config) {
 		}
 
 		go func() {
-			if err := apiServer.StartHTTPServer(cfg.APIAddress()); err != nil {
+			if err := apiServer.StartHTTPServer(cfg.APIAddress()); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				iqlog.Errorf("API server error: %v", err)
 			}
 		}()
@@ -258,6 +260,16 @@ func runServer(cfg *config.Config) {
 	<-sigChan
 
 	fmt.Println("\nShutting down server...")
+
+	if apiServer != nil {
+		switch err := apiServer.StopHTTPServer(); {
+		case err != nil:
+			iqlog.Errorf("Error stopping API server: %v", err)
+
+		case cfg.Verbose():
+			fmt.Printf("API server stopped\n")
+		}
+	}
 
 	if s.IsPCAPActive() {
 		switch err := s.StopPCAPCapture(); {

@@ -29,17 +29,31 @@ type API struct {
 	server      *server.Server
 	client      *client.Client
 	authManager *auth.AuthManager
-
+	// testSlot admits one measurement at a time: two tests sharing the NIC,
+	// CPU and bottleneck queue silently corrupt each other's results.
 	testSlot chan struct{}
 
+	// Scheduled testing (see schedule.go): trendStore is nil until
+	// SetTrendStore is called, which also loads and restarts any jobs
+	// persisted at jobsFilePath from a previous run.
 	scheduleMu   sync.Mutex
 	jobs         map[string]*scheduledJob
 	trendStore   trend.Store
 	jobsFilePath string
 
+	// Anomaly alerting (see schedule.go): disabled (anomalyAlert false)
+	// until SetAlertDefaults is called. defaultWebhook/defaultThreshold are
+	// the fallback a job uses when it does not set its own.
 	anomalyAlert     bool
 	defaultWebhook   string
 	defaultThreshold float64
+
+	// httpServer is the listener StartHTTPServer runs, kept so
+	// StopHTTPServer can shut it down; httpStopped makes a StartHTTPServer
+	// that loses the race with StopHTTPServer return instead of serving.
+	httpMu      sync.Mutex
+	httpServer  *http.Server
+	httpStopped bool
 }
 
 // NewAPI constructs the HTTP measurement interface.
@@ -1632,7 +1646,47 @@ func (a *API) StartHTTPServer(addr string) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	a.httpMu.Lock()
+	if a.httpStopped {
+		a.httpMu.Unlock()
+		return http.ErrServerClosed
+	}
+	a.httpServer = server
+	a.httpMu.Unlock()
+
 	return server.ListenAndServe()
+}
+
+// httpShutdownGrace bounds how long StopHTTPServer waits for in-flight API
+// requests before it closes their connections.
+const httpShutdownGrace = 5 * time.Second
+
+// StopHTTPServer stops the API listener started by StartHTTPServer, which
+// then returns http.ErrServerClosed. It stops accepting requests at once and
+// gives those in flight httpShutdownGrace to finish; a test endpoint that
+// streams for a whole measurement outlasts that, so its connection is then
+// closed. A StartHTTPServer that has not begun listening yet will not.
+func (a *API) StopHTTPServer() error {
+	a.httpMu.Lock()
+	a.httpStopped = true
+	server := a.httpServer
+	a.httpServer = nil
+	a.httpMu.Unlock()
+
+	if server == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		closeErr := server.Close()
+		if errors.Is(err, context.DeadlineExceeded) && closeErr == nil {
+			return nil
+		}
+		return fmt.Errorf("failed to shut down API server: %w", err)
+	}
+	return nil
 }
 
 func (a *API) handleKeyManagement(w http.ResponseWriter, r *http.Request) {
