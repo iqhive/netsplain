@@ -514,6 +514,8 @@ func readTrialResult(br *bufio.Reader, conn net.Conn, deadline time.Time) *commo
 	return &res
 }
 
+// dialTrial dials a trial connection with the arm's socket options set
+// before connect.
 func dialTrial(ctx context.Context, ip net.IP, sp trialSpec) (*net.TCPConn, error) {
 	d := net.Dialer{
 		Control: func(network, address string, rc syscall.RawConn) error {
@@ -543,23 +545,13 @@ func dialTrial(ctx context.Context, ip net.IP, sp trialSpec) (*net.TCPConn, erro
 			return serr
 		},
 	}
-	if sp.LocalPort > 0 {
-		laddr := &net.TCPAddr{Port: sp.LocalPort}
-		if ip.To4() == nil {
-			laddr.IP = net.IPv6unspecified
-		}
-		d.LocalAddr = laddr
-	}
-	var c net.Conn
-	var err error
-	for attempt := 0; ; attempt++ {
-		c, err = d.DialContext(ctx, "tcp", net.JoinHostPort(sp.Addr, strconv.Itoa(sp.Port)))
 
-		if err == nil || sp.LocalPort == 0 || !errors.Is(err, unix.EADDRINUSE) || attempt >= 20 || ctx.Err() != nil {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	laddr := &net.TCPAddr{Port: sp.LocalPort}
+	if ip.To4() == nil {
+		laddr.IP = net.IPv6unspecified
 	}
+	d.LocalAddr = laddr
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(sp.Addr, strconv.Itoa(sp.Port)))
 	if err != nil {
 		return nil, err
 	}
@@ -571,6 +563,10 @@ func dialTrial(ctx context.Context, ip net.IP, sp trialSpec) (*net.TCPConn, erro
 	return tc, nil
 }
 
+// dialTrialCookieOnly opens a connection with a zero-length MSG_FASTOPEN:
+// the SYN carries the cached cookie but no data, so the server accepts the
+// connection at SYN time yet has nothing to answer until the request
+// follows the handshake.
 func dialTrialCookieOnly(ctx context.Context, ip net.IP, sp trialSpec) (*net.TCPConn, error) {
 	family := unix.AF_INET
 	var sa unix.Sockaddr
@@ -596,17 +592,16 @@ func dialTrialCookieOnly(ctx context.Context, ip net.IP, sp trialSpec) (*net.TCP
 			_ = unix.Close(fd)
 		}
 	}()
-	if sp.LocalPort > 0 {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-			return nil, fmt.Errorf("SO_REUSEADDR: %w", err)
-		}
-		var lsa unix.Sockaddr = &unix.SockaddrInet4{Port: sp.LocalPort}
-		if family == unix.AF_INET6 {
-			lsa = &unix.SockaddrInet6{Port: sp.LocalPort}
-		}
-		if err := unix.Bind(fd, lsa); err != nil {
-			return nil, fmt.Errorf("bind %d: %w", sp.LocalPort, err)
-		}
+
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return nil, fmt.Errorf("SO_REUSEADDR: %w", err)
+	}
+	var lsa unix.Sockaddr = &unix.SockaddrInet4{Port: sp.LocalPort}
+	if family == unix.AF_INET6 {
+		lsa = &unix.SockaddrInet6{Port: sp.LocalPort}
+	}
+	if err := unix.Bind(fd, lsa); err != nil {
+		return nil, fmt.Errorf("bind %d: %w", sp.LocalPort, err)
 	}
 	if err := unix.Sendto(fd, nil, unix.MSG_FASTOPEN, sa); err != nil && !errors.Is(err, unix.EINPROGRESS) {
 		return nil, fmt.Errorf("sendto MSG_FASTOPEN: %w", err)
