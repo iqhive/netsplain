@@ -451,6 +451,8 @@ type TestSummary struct {
 
 	Problems       []DetectedProblem `json:"problems,omitempty"`
 	Investigations []TestResult      `json:"investigations,omitempty"`
+
+	PCAPAnalysis []PCAPAnalysis `json:"pcap_analysis,omitempty"`
 }
 
 // TestRequest consolidates all possible test parameters into a single struct

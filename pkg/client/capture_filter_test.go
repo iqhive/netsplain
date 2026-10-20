@@ -12,6 +12,10 @@ func (c mpquicPortConfig) RequestMPQUIC() common.MPQUICOptions {
 	return common.MPQUICOptions{Port: c.port}
 }
 
+// The client's automatic capture filter covers every enabled test's
+// server port: TLS for the TLS Fast Open test (and for the TCP tests, with
+// --use-tls or for the tfo-path investigation's TLS arms), the MP-QUIC
+// port and the DNS test's own server were missing.
 func TestClientCaptureFilter(t *testing.T) {
 	defaults := []common.TestType{
 		common.MTUTest, common.QoSTest, common.DNSTest, common.TCPFastOpenTest, common.TLSFastOpenTest,
@@ -38,6 +42,12 @@ func TestClientCaptureFilter(t *testing.T) {
 		{
 			name:   "TCP over TLS only",
 			client: NewClient("192.0.2.10", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, true, false, false, true, nil),
+			tests:  []common.TestType{common.TCPTest},
+			want:   "(tcp port 5201 or tcp port 5202) and (host 192.0.2.10)",
+		},
+		{
+			name:   "TCP without TLS still covers the TLS port",
+			client: NewClient("192.0.2.10", 5201, 5202, 5201, 5202, 53, "8.8.8.8", false, false, false, false, true, nil),
 			tests:  []common.TestType{common.TCPTest},
 			want:   "(tcp port 5201 or tcp port 5202) and (host 192.0.2.10)",
 		},

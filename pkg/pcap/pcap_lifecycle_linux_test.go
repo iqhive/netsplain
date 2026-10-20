@@ -113,3 +113,36 @@ func TestLiveCaptureStopWithoutStart(t *testing.T) {
 		t.Error("capture reported active after StopLiveCapture")
 	}
 }
+
+// Sync waits for the kernel to hand over packets that arrived before it
+// was called: until the loop records a packet stamped after the call, or
+// a read timeout on a quiet link. Without the wait the post-run analysis
+// missed the last datagrams of a UDP download.
+func TestLiveCaptureSyncAwaitsDelivery(t *testing.T) {
+	lc := &LiveCapture{loopDone: make(chan struct{})}
+
+	since := time.Now()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		lc.lastPacketNs.Store(since.Add(time.Millisecond).UnixNano())
+	}()
+	start := time.Now()
+	lc.awaitDelivery(since, time.Minute)
+	if waited := time.Since(start); waited > 10*time.Second {
+		t.Fatalf("awaitDelivery waited %v after a newer packet was recorded", waited)
+	}
+
+	lc.lastPacketNs.Store(since.Add(-time.Millisecond).UnixNano())
+	start = time.Now()
+	lc.awaitDelivery(since, 60*time.Millisecond)
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Fatalf("awaitDelivery returned after %v with no packet newer than the call", waited)
+	}
+
+	close(lc.loopDone)
+	start = time.Now()
+	lc.awaitDelivery(since, time.Minute)
+	if waited := time.Since(start); waited > 10*time.Second {
+		t.Fatalf("awaitDelivery waited %v after the capture loop exited", waited)
+	}
+}

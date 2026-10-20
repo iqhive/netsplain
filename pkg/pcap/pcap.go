@@ -323,6 +323,34 @@ func (pc *PacketCapture) Pin(from, to time.Time, class PinClass, reason string) 
 	return true
 }
 
+// Sync writes every buffered packet to disk and returns this capture's own
+// files that hold packets, oldest first (a rotating capture's retained
+// segments, the open one included, or the output file), so the run's
+// capture can be analyzed while it is still open. The post-run analysis
+// reads them before Stop, because Stop's final budget pass may evict the
+// run's segments. It returns nil for a capture that is not running.
+func (pc *PacketCapture) Sync() ([]string, error) {
+	pc.mutex.Lock()
+	defer pc.mutex.Unlock()
+	if !pc.active {
+		return nil, nil
+	}
+	err := pc.flushRingBuffer()
+	if pc.file != nil {
+		if cerr := pc.batch.commit(pc.file); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+
+	if pc.ring != nil {
+		return pc.ring.ownPaths(), err
+	}
+	if pc.file == nil {
+		return nil, err
+	}
+	return []string{pc.config.OutputFile}, err
+}
+
 // RingSummary describes a rotating capture's segments and index, also
 // after Stop; it is nil for a single-file capture.
 func (pc *PacketCapture) RingSummary() *RingSummary {

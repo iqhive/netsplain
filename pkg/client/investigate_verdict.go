@@ -179,7 +179,7 @@ func analyzeTFOEvidence(ev *tfoEvidence) *tfoAnalysis {
 
 	a.walk = summarizeWalk(ev.Hops)
 	a.race = raceGapThreshold(ev.Trials)
-	a.server = summarizeServerEvidence(ev.Trials, ev.Hops)
+	a.server = summarizeServerEvidence(ev.Trials, ev.Hops, ev.Metrics)
 	a.flows = classifyFlows(ev.Trials, crit)
 	return a
 }
@@ -757,7 +757,7 @@ type serverEvidenceSummary struct {
 	pathLossConfirmed bool
 }
 
-func summarizeServerEvidence(trials []trialRun, hops []common.PathHop) serverEvidenceSummary {
+func summarizeServerEvidence(trials []trialRun, hops []common.PathHop, metrics *tcpMetricsInfo) serverEvidenceSummary {
 	var s serverEvidenceSummary
 	mismatch := map[string]int{}
 	for _, t := range trials {
@@ -786,7 +786,7 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop) serverEvi
 				mismatch["the TFO cookie was missing"]++
 				ok = false
 			}
-			if syn.PayloadLen >= 0 && t.SYNBytes > 0 && syn.PayloadLen != t.SYNBytes {
+			if syn.PayloadLen >= 0 && t.SYNBytes > 0 && !synDataAsSent(syn.PayloadLen, t, sv, metrics) {
 				mismatch[fmt.Sprintf("SYN data %d B arrived as %d B", t.SYNBytes, syn.PayloadLen)]++
 				ok = false
 			}
@@ -823,7 +823,7 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop) serverEvi
 	if s.synSeen > 0 {
 		switch {
 		case s.synIntact == s.synSeen:
-			s.findings = append(s.findings, fmt.Sprintf("The server received the TFO SYN intact in %d of %d trials (option 34 with cookie, all SYN data, window scale as sent).", s.synIntact, s.synSeen))
+			s.findings = append(s.findings, fmt.Sprintf("The server received the TFO SYN intact in %d of %d trials (option 34 with cookie, the SYN data and window scale as sent).", s.synIntact, s.synSeen))
 
 		default:
 			s.findings = append(s.findings, fmt.Sprintf("The server received %d of %d TFO SYNs altered: %s.", s.synSeen-s.synIntact, s.synSeen, strings.Join(s.mismatches, "; ")))
@@ -851,6 +851,58 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop) serverEvi
 	}
 	s.summary = strings.Join(parts, "; ")
 	return s
+}
+
+// Linux SYN-data sizing (net/ipv4/tcp_output.c tcp_send_syn_data): the
+// MSS clamp is the MSS the TFO cache holds for the server, or
+// TCP_MSS_DEFAULT when it holds none; the SYN carries at most the MSS of
+// the path MTU under that clamp, less MAX_TCP_OPTION_SPACE, which the
+// kernel reserves for options middleboxes may add.
+const (
+	linuxTCPMSSDefault     = 536
+	linuxMaxTCPOptionSpace = 40
+	tcpHeaderLen           = 20
+	ipv4HeaderLen          = 20
+	ipv6HeaderLen          = 40
+)
+
+// synDataAsSent reports whether the server's SYN payload of got bytes is
+// what the client's kernel put in the SYN for a first write of
+// t.SYNBytes. A write longer than the kernel's SYN-data limit is cut to
+// that limit, the rest following the handshake, so a SYN that arrives at
+// exactly the limit is as sent. The limit uses the cached MSS and the
+// path MTU at the trial's end; the MTU the SYN left under may have been
+// larger, so the limit from the cached MSS alone counts too. Without the
+// cache entry the limit is unknown and a shorter, non-empty SYN payload is
+// given the benefit of the doubt.
+func synDataAsSent(got int, t trialRun, sv *common.ServerConnInfo, m *tcpMetricsInfo) bool {
+	if got == t.SYNBytes {
+		return true
+	}
+	if got > t.SYNBytes || got == 0 {
+		return false
+	}
+	if m == nil || !m.Found {
+		return true
+	}
+	clamp := m.FastOpenMSS
+	if clamp <= 0 {
+		clamp = linuxTCPMSSDefault
+	}
+	caps := []int{clamp - linuxMaxTCPOptionSpace}
+	if t.Final != nil && t.Final.PMTU > 0 {
+		hdr := ipv4HeaderLen + tcpHeaderLen
+		if !serverConnIPv4(sv) {
+			hdr = ipv6HeaderLen + tcpHeaderLen
+		}
+		caps = append(caps, min(clamp, int(t.Final.PMTU)-hdr)-linuxMaxTCPOptionSpace)
+	}
+	for _, c := range caps {
+		if c > 0 && got == min(t.SYNBytes, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // serverConnIPv4 reports whether the server saw the connection over IPv4:

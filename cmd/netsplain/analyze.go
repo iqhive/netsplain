@@ -8,18 +8,27 @@ import (
 	"github.com/iqhive/netsplain/pkg/config"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 	"os"
-	"time"
 )
 
 func runAnalyzePCAP(cfg *config.Config) int {
-	inputs, err := analyze.ResolveInputs(cfg.AnalyzePCAP(), time.Time{}, time.Time{})
+	from, to, err := cfg.AnalyzePCAPWindow()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	local, err := cfg.AnalyzePCAPLocalAddrs()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	inputs, err := analyze.ResolveInputs(cfg.AnalyzePCAP(), from, to)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	reports := make([]*common.PCAPAnalysis, 0, len(inputs))
 	for _, in := range inputs {
-		report, err := analyze.Analyze(context.Background(), in, analyze.Options{UseHostAddrs: true})
+		report, err := analyze.Analyze(context.Background(), in, analyze.Options{From: from, To: to, LocalAddrs: local, UseHostAddrs: true})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1

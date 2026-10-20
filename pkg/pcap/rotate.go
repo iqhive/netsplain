@@ -628,6 +628,21 @@ func (r *segmentRing) segmentsOf(fs *foreignSet) []*segment {
 	return out
 }
 
+// ownPaths lists this capture's retained segments that hold packets,
+// oldest first, the open one included; earlier runs' segments and legacy
+// files are not this capture's.
+func (r *segmentRing) ownPaths() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, s := range r.segs {
+		if s.set == nil && !s.legacy && s.packets > 0 {
+			out = append(out, s.path)
+		}
+	}
+	return out
+}
+
 func (r *segmentRing) ownIndexLocked(now time.Time) RingIndex {
 	return RingIndex{
 		Version:               ringIndexVersion,

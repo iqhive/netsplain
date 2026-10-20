@@ -3762,6 +3762,15 @@ func (c *Client) PinPCAPCapture(from, to time.Time, class pcap.PinClass, reason 
 	}
 }
 
+// SyncPCAPCapture flushes the running capture and returns its files (see
+// pcap.PacketCapture.Sync); nil without a capture.
+func (c *Client) SyncPCAPCapture() ([]string, error) {
+	if c.pcapCapture == nil {
+		return nil, nil
+	}
+	return c.pcapCapture.Sync()
+}
+
 // PCAPRingSummary describes the last rotating capture once StopPCAPCapture
 // has returned (nil for a single-file capture or none).
 func (c *Client) PCAPRingSummary() *pcap.RingSummary {
@@ -3839,11 +3848,13 @@ func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledT
 	return nil
 }
 
+// captureFilter covers every enabled test's server ports, including
+// MP-QUIC, the configured DNS endpoint and TLS when selected.
 func (c *Client) captureFilter(enabledTests []common.TestType) string {
 	tests := make([]string, 0, len(enabledTests)+1)
 	for _, test := range enabledTests {
 		tests = append(tests, string(test))
-		if test == common.TCPTest && c.useTLS {
+		if test == common.TCPTest || test == common.TCPFastOpenTest {
 			tests = append(tests, "tls")
 		}
 	}

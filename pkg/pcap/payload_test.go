@@ -109,6 +109,28 @@ func TestTCPPayloadLenTruncatedCapture(t *testing.T) {
 	}
 }
 
+// WirePayloadLen adds the bytes a snapshot length cut off, and only when
+// the capture info describes the data it is given.
+func TestWirePayloadLen(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		payload, data       int
+		captureLen, wireLen int
+		want                int
+	}{
+		{"truncated", 62, 128, 128, 1514, 1448},
+		{"whole packet", 1448, 1514, 1514, 1514, 1448},
+		{"no payload captured", 0, 128, 128, 65549, 65421},
+		{"info of other data", 62, 100, 128, 1514, 62},
+		{"original shorter than captured", 10, 60, 60, 54, 10},
+	} {
+		ci := gopacket.CaptureInfo{CaptureLength: tc.captureLen, Length: tc.wireLen}
+		if got := WirePayloadLen(tc.payload, tc.data, ci); got != tc.want {
+			t.Errorf("%s: WirePayloadLen(%d, %d, %d/%d) = %d, want %d", tc.name, tc.payload, tc.data, tc.captureLen, tc.wireLen, got, tc.want)
+		}
+	}
+}
+
 // HeaderSnapLen holds the largest headers the capture expects: Ethernet
 // with two VLAN tags, IPv6 and TCP with 40 bytes of options.
 func TestHeaderSnapLenHoldsHeaders(t *testing.T) {

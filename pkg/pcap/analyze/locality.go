@@ -199,10 +199,10 @@ func resolveLocality(opts *Options, seen map[netip.Addr]struct{}, modes map[neti
 	}
 	if len(byTTL) > 0 {
 		return localityResult{by: LocalByTTL, local: byTTL,
-			note: "The capturing host is " + joinAddrs(byTTL) + ", inferred from TTLs: its packets leave unrouted (initial TTL 64, 128 or 255) and its peers' arrive lower."}
+			note: "The capturing host is " + joinAddrs(byTTL) + ", inferred from TTLs: its packets leave unrouted (initial TTL 64, 128 or 255) and its peers' arrive lower; --analyze-pcap-local overrides it."}
 	}
 	return localityResult{by: LocalByUnknown,
-		note: "Which host captured could not be determined (no address configured, none of this host's addresses in the capture, TTLs inconclusive), so findings name endpoints instead of this host or the far end."}
+		note: "Which host captured could not be determined (no address configured, none of this host's addresses in the capture, TTLs inconclusive), so findings name endpoints instead of this host or the far end; --analyze-pcap-local sets it."}
 }
 
 func disjoint(a, b []netip.Addr) bool {

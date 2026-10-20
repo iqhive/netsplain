@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
 	"github.com/iqhive/cfggo"
@@ -131,7 +132,6 @@ type Config struct {
 	AllTestSizes            func() bool   `cfggo:"all-test-sizes" default:"false" help:"Run all test sizes including small/medium for TCP/TLS tests"`
 	Impair                  func() string `cfggo:"impair" default:"" help:"Emulate network impairment on client-sent UDP packets (the upload leg), without OS-specific tooling: loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1% (any subset; omit for none)"`
 
-	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"Summarize capture files and their flows as JSON"`
 	PCAPExport         func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
 	PCAPFilter         func() string `cfggo:"pcap-filter" default:"" help:"Custom BPF filter for packet capture (auto-generated if empty)"`
 	PCAPBufferSize     func() int    `cfggo:"pcap-buffer-size" default:"10000" help:"PCAP ring buffer size in packets"`
@@ -143,6 +143,11 @@ type Config struct {
 	PCAPPinnedMB       func() int    `cfggo:"pcap-pinned-mb" default:"0" help:"Automatic capture: MB of pinned segments kept; beyond it the oldest loss pins, then the oldest investigation pins, are dropped (0 = half of --pcap-ring-mb)"`
 	PCAPRotateSeconds  func() int    `cfggo:"pcap-rotate-seconds" default:"0" help:"Automatic capture: close a segment once its first packet is this many seconds old, even if it is small (0 = 300)"`
 	PCAPFullPackets    func() bool   `cfggo:"pcap-full-packets" default:"false" help:"Capture whole packets instead of headers only (128 bytes). Applies to every client and server capture (automatic, --pcap FILE and bufferbloat). Off by default: headers carry every analysis netsplain does, and whole packets cost CPU and disk that can limit throughput on fast links"`
+	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"Analyze existing captures and exit: a .pcap/.pcapng file, a rotating capture's <set>.index.json (all its segments) or a directory (every capture set and loose capture in it). Print a JSON summary of packets and flows."`
+	AnalyzePCAPFrom    func() string `cfggo:"analyze-pcap-from" default:"" help:"--analyze-pcap: analyze only packets at or after this time (RFC 3339, e.g. 2025-01-01T07:00:00Z)"`
+	AnalyzePCAPTo      func() string `cfggo:"analyze-pcap-to" default:"" help:"--analyze-pcap: analyze only packets at or before this time (RFC 3339)"`
+	AnalyzePCAPLocal   func() string `cfggo:"analyze-pcap-local" default:"" help:"--analyze-pcap: comma-separated addresses of the host that captured (default: this host's interface addresses, else inferred from TTLs)"`
+	PCAPAnalyze        func() bool   `cfggo:"pcap-analyze" default:"true" help:"After each address's tests, analyze the run's own capture (automatic or --pcap, headers only, at most 256 MB) for TCP loss and recovery, handshake options and MSS, ECN/DSCP marking and UDP sequence; notable findings are printed as PCAP ANALYSIS and pin the capture segments; every result is in the JSON as pcap_analysis"`
 	MaxConcurrentTests func() int    `cfggo:"max-concurrent-tests" default:"8" help:"Maximum number of tests to run concurrently"`
 	AllTests           func() bool   `cfggo:"all-tests" default:"true" help:"Run all tests by default when none specified"`
 	NoParallel         func() bool   `cfggo:"no-parallel" default:"false" help:"Disable parallel execution of tests"`
@@ -346,8 +351,61 @@ func (c *Config) Validate() error {
 	if err := c.validateMPQUIC(); err != nil {
 		return err
 	}
+	if err := c.validateAnalyzePCAP(); err != nil {
+		return err
+	}
 
 	return nil
+}
+
+// validateAnalyzePCAP checks the --analyze-pcap* flags, so a malformed
+// time or address fails at startup with the flag's name rather than after
+// the captures were resolved.
+func (c *Config) validateAnalyzePCAP() error {
+	if _, _, err := c.AnalyzePCAPWindow(); err != nil {
+		return err
+	}
+	if _, err := c.AnalyzePCAPLocalAddrs(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// AnalyzePCAPWindow parses --analyze-pcap-from and --analyze-pcap-to (RFC
+// 3339); a zero time leaves that side of the window open.
+func (c *Config) AnalyzePCAPWindow() (from, to time.Time, err error) {
+	if v := strings.TrimSpace(stringAccessor(c.AnalyzePCAPFrom)); v != "" {
+		if from, err = time.Parse(time.RFC3339, v); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("analyze-pcap-from: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(stringAccessor(c.AnalyzePCAPTo)); v != "" {
+		if to, err = time.Parse(time.RFC3339, v); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("analyze-pcap-to: %w", err)
+		}
+	}
+	if !from.IsZero() && !to.IsZero() && !to.After(from) {
+		return time.Time{}, time.Time{}, fmt.Errorf("analyze-pcap-to must be after analyze-pcap-from")
+	}
+	return from, to, nil
+}
+
+// AnalyzePCAPLocalAddrs parses --analyze-pcap-local, a comma-separated
+// list of IP addresses; nil when unset.
+func (c *Config) AnalyzePCAPLocalAddrs() ([]netip.Addr, error) {
+	var out []netip.Addr
+	for _, part := range strings.Split(stringAccessor(c.AnalyzePCAPLocal), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("analyze-pcap-local: %w", err)
+		}
+		out = append(out, a.Unmap())
+	}
+	return out, nil
 }
 
 // validateMPQUIC checks the --mp-quic* flags when MP-QUIC is enabled; they

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -463,33 +464,66 @@ func TestServerEvidenceSummary(t *testing.T) {
 		}
 		return tr
 	}
-	s := summarizeServerEvidence([]trialRun{stalledView(0)}, syntheticHops())
+	s := summarizeServerEvidence([]trialRun{stalledView(0)}, syntheticHops(), nil)
 	if s.synIntact != 1 || s.missingSegs != 30 || s.location != nil || !s.pathLossConfirmed {
 		t.Fatalf("path-loss summary %+v", s)
 	}
-	s = summarizeServerEvidence([]trialRun{stalledView(30)}, syntheticHops())
+	s = summarizeServerEvidence([]trialRun{stalledView(30)}, syntheticHops(), nil)
 	if s.location == nil || s.location.UpToHop != common.HopDestination || s.location.AfterHop != 3 {
 		t.Fatalf("host-drop summary %+v", s.location)
 	}
 
 	v6 := stalledView(0)
 	v6.Server.SYN.Family = 6
-	s = summarizeServerEvidence([]trialRun{v6}, syntheticHops())
+	s = summarizeServerEvidence([]trialRun{v6}, syntheticHops(), nil)
 	if s.hostDroppedKnown != 0 || strings.Contains(strings.Join(s.findings, " "), "not by the server host") {
 		t.Fatalf("IPv6 flow judged by IPv4 counters: %+v", s.findings)
 	}
 	v6 = stalledView(30)
 	v6.Server.SYN = nil
 	v6.Server.ClientAddr = "[2001:db8::5]:40000"
-	if s = summarizeServerEvidence([]trialRun{v6}, syntheticHops()); s.location != nil {
+	if s = summarizeServerEvidence([]trialRun{v6}, syntheticHops(), nil); s.location != nil {
 		t.Fatalf("IPv6 flow located by IPv4 counters: %+v", s.location)
 	}
 
 	bad := stalledView(0)
 	bad.Server.SYN.Options.WScale = 7
-	s = summarizeServerEvidence([]trialRun{bad}, nil)
+	s = summarizeServerEvidence([]trialRun{bad}, nil, nil)
 	if s.synIntact != 0 || !strings.Contains(strings.Join(s.findings, " "), "window scale 10 sent, 7 received") {
 		t.Fatalf("rewritten SYN: %+v", s.findings)
+	}
+}
+
+// A first write longer than the kernel's SYN-data limit leaves in the SYN
+// cut to that limit (cached MSS or path MTU, less 40 B of option space),
+// the rest after the handshake: that SYN is as sent, while a cut below the
+// limit or data stripped on the way is still reported.
+func TestServerEvidenceSYNDataKernelLimit(t *testing.T) {
+	cache := &tcpMetricsInfo{Found: true, CookieLen: 8, FastOpenMSS: 1460}
+	for _, tc := range []struct {
+		name    string
+		sent    int
+		got     int
+		pmtu    uint32
+		metrics *tcpMetricsInfo
+		intact  bool
+	}{
+		{"cut to the cached MSS limit", 2048, 1420, 1500, cache, true},
+		{"cut to the path MTU limit", 2048, 1320, 1400, cache, true},
+		{"cut below the limit", 2048, 1000, 1500, cache, false},
+		{"data stripped", 2048, 0, 1500, nil, false},
+	} {
+		tr := mkTrials(common.TFOArmEarly, 0, 1, nil)[0]
+		tr.SYNBytes = tc.sent
+		tr.Final = &common.TCPKernelStats{PMTU: tc.pmtu}
+		tr.Server = &common.ServerConnInfo{
+			SYN: &common.SYNInfo{Family: 4, Options: &common.TCPOptions{MSS: 1460, WScale: -1, FastOpen: true, FastOpenCookieLen: 8}, PayloadLen: tc.got},
+		}
+		s := summarizeServerEvidence([]trialRun{tr}, nil, tc.metrics)
+		flagged := strings.Contains(strings.Join(s.findings, " "), fmt.Sprintf("SYN data %d B arrived as %d B", tc.sent, tc.got))
+		if (s.synIntact == 1) != tc.intact || flagged == tc.intact {
+			t.Errorf("%s: intact %d/%d, findings %q", tc.name, s.synIntact, s.synSeen, s.findings)
+		}
 	}
 }
 

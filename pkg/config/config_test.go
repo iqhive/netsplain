@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Helper to create a Config with a custom Client and ServerPort
@@ -253,5 +256,56 @@ func TestGetAddressesFor(t *testing.T) {
 	_, _, _, err = cfg.GetAddressesFor("nonexistent.invalid")
 	if err == nil {
 		t.Error("expected error for unresolvable hostname")
+	}
+}
+
+// The --analyze-pcap window and local addresses parse at startup; a bad
+// value names its flag, and a peer capture needs a capture to compare.
+func TestAnalyzePCAPFlags(t *testing.T) {
+	from := time.Date(2025, 1, 1, 7, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		set     map[string]interface{}
+		wantErr string
+		from    time.Time
+		to      time.Time
+		local   []netip.Addr
+	}{
+		{name: "unset"},
+		{name: "window", set: map[string]interface{}{"analyze-pcap": "x.pcap", "analyze-pcap-from": "2025-01-01T07:00:00Z", "analyze-pcap-to": "2025-01-01T09:30:00+02:00"},
+			from: from, to: from.Add(30 * time.Minute)},
+		{name: "open end", set: map[string]interface{}{"analyze-pcap-from": "2025-01-01T07:00:00Z"}, from: from},
+		{name: "bad from", set: map[string]interface{}{"analyze-pcap-from": "yesterday"}, wantErr: "analyze-pcap-from"},
+		{name: "bad to", set: map[string]interface{}{"analyze-pcap-to": "2025-01-01 07:00"}, wantErr: "analyze-pcap-to"},
+		{name: "to before from", set: map[string]interface{}{"analyze-pcap-from": "2025-01-01T07:00:00Z", "analyze-pcap-to": "2025-01-01T06:00:00Z"},
+			wantErr: "analyze-pcap-to must be after analyze-pcap-from"},
+		{name: "local addresses", set: map[string]interface{}{"analyze-pcap-local": " 192.0.2.5, ::ffff:192.0.2.1 ,2001:db8::5"},
+			local: []netip.Addr{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::5")}},
+		{name: "bad local", set: map[string]interface{}{"analyze-pcap-local": "192.0.2.5,host"}, wantErr: "analyze-pcap-local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newInitConfig(t, tc.set)
+			err := cfg.Validate()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Validate = %v, want an error naming %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			gotFrom, gotTo, _ := cfg.AnalyzePCAPWindow()
+			if !gotFrom.Equal(tc.from) || !gotTo.Equal(tc.to) {
+				t.Errorf("window %s - %s, want %s - %s", gotFrom, gotTo, tc.from, tc.to)
+			}
+			local, _ := cfg.AnalyzePCAPLocalAddrs()
+			if !reflect.DeepEqual(local, tc.local) {
+				t.Errorf("local %v, want %v", local, tc.local)
+			}
+		})
+	}
+	if !newInitConfig(t, nil).PCAPAnalyze() {
+		t.Error("--pcap-analyze must default to on")
 	}
 }

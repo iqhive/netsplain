@@ -48,6 +48,8 @@ type LiveCapture struct {
 
 	loopTID  atomic.Int32
 	pressure *pressureMonitor
+
+	lastPacketNs atomic.Int64
 }
 
 const pcapReadTimeout = 100 * time.Millisecond
@@ -255,6 +257,32 @@ func (lc *LiveCapture) StopLiveCapture() error {
 	return lc.Stop()
 }
 
+func (lc *LiveCapture) Sync() ([]string, error) {
+	lc.mutex.RLock()
+	started := lc.started
+	lc.mutex.RUnlock()
+	if started {
+		lc.awaitDelivery(time.Now(), pcapReadTimeout+50*time.Millisecond)
+	}
+	return lc.PacketCapture.Sync()
+}
+
+func (lc *LiveCapture) awaitDelivery(since time.Time, limit time.Duration) {
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for lc.lastPacketNs.Load() < since.UnixNano() {
+		select {
+		case <-deadline.C:
+			return
+		case <-lc.loopDone:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 const drainTimeout = 5 * time.Second
 
 func (lc *LiveCapture) captureLoop() {
@@ -278,6 +306,7 @@ func (lc *LiveCapture) captureLoop() {
 		if err := lc.capturePacketOwned(data, ci.Timestamp, ci.Length); err != nil {
 			continue
 		}
+		lc.lastPacketNs.Store(ci.Timestamp.UnixNano())
 		if !observed && lc.FileFull() {
 			lc.closeHandle()
 		}
