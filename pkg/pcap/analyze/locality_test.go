@@ -61,7 +61,7 @@ func TestLocality(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.host != nil {
-				analyze.SetHostInterfaces(t, tc.host)
+				analyzetest.HostInterfaces(t, tc.host)
 			}
 			c := oneConn(t, tc.client, tc.server, tc.clientTTL, tc.serverTTL)
 			f, rec := analyzetest.Recorder()

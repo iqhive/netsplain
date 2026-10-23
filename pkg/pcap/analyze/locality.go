@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"net"
+	"github.com/iqhive/netsplain/pkg/pcap/analyze/internal/hostif"
 )
 
 // Locality is an address's position relative to the capture point.
@@ -34,40 +34,6 @@ const (
 	LocalByTTL            = "ttl"
 	LocalByUnknown        = "unknown"
 )
-
-// hostAddr is one address of this host and its interface's MTU.
-type hostAddr struct {
-	Addr netip.Addr
-	MTU  int
-}
-
-// hostInterfaces lists this host's interface addresses; tests replace it.
-var hostInterfaces = func() ([]hostAddr, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	var out []hostAddr
-	for _, ifc := range ifaces {
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if addr, ok := netip.AddrFromSlice(ip); ok {
-				out = append(out, hostAddr{Addr: addr.Unmap(), MTU: ifc.MTU})
-			}
-		}
-	}
-	return out, nil
-}
 
 // initialTTL reports whether ttl is a common initial TTL: a packet seen
 // with it has not crossed a router yet.
@@ -174,7 +140,7 @@ func resolveLocality(opts *Options, seen map[netip.Addr]struct{}, modes map[neti
 	}
 	byTTL := inferLocalByTTL(modes, flows)
 	if opts.UseHostAddrs {
-		host, _ := hostInterfaces()
+		host, _ := hostif.List()
 		mtu := make(map[netip.Addr]int, len(host))
 		var match []netip.Addr
 		for _, h := range host {

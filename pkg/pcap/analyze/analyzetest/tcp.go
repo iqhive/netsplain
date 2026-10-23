@@ -216,7 +216,8 @@ func (c *TCPConn) emit(i int, tcp *layers.TCP, payload int, withTS bool, o []Seg
 }
 
 // SYN sends the client's SYN, with payload bytes of TCP Fast Open data.
-// The data counts toward the client sequence number.
+// The data counts as sent: if the SYN-ACK does not acknowledge it, Resend
+// it from relative 1.
 func (c *TCPConn) SYN(payload int, o ...SegOption) {
 	tcp := &layers.TCP{SYN: true, Seq: c.isn[0], Window: 64240, Options: c.synOptions(0)}
 	c.emit(0, tcp, payload, false, o)
@@ -261,6 +262,13 @@ func (c *TCPConn) Data(fromClient bool, n int, o ...SegOption) (relSeq uint32) {
 	return rel
 }
 
+// Resend retransmits n bytes from relative sequence relSeq.
+func (c *TCPConn) Resend(fromClient bool, relSeq uint32, n int, o ...SegOption) {
+	i := side(fromClient)
+	tcp := &layers.TCP{ACK: true, PSH: true, Seq: c.isn[i] + relSeq, Ack: c.isn[1-i] + c.next[1-i], Window: c.window(i)}
+	c.emit(i, tcp, n, true, o)
+}
+
 // FIN sends a FIN-ACK from the given side.
 func (c *TCPConn) FIN(fromClient bool) {
 	i := side(fromClient)
@@ -275,3 +283,6 @@ func (c *TCPConn) RST(fromClient bool, o ...SegOption) {
 	tcp := &layers.TCP{RST: true, ACK: true, Seq: c.isn[i] + c.next[i], Ack: c.isn[1-i] + c.next[1-i]}
 	c.emit(i, tcp, 0, false, o)
 }
+
+// ISN is the side's initial sequence number.
+func (c *TCPConn) ISN(fromClient bool) uint32 { return c.isn[side(fromClient)] }

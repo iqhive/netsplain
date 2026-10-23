@@ -10,7 +10,23 @@ import (
 
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
+	"github.com/iqhive/netsplain/pkg/pcap/analyze/internal/hostif"
 )
+
+// HostInterfaces makes this host's interface addresses addr -> MTU for one
+// test, so that Options.UseHostAddrs (the post-run analysis) finds them
+// whatever host the test runs on. Not for parallel tests: the list is one
+// variable for the whole process.
+func HostInterfaces(t testing.TB, addrs map[string]int) {
+	t.Helper()
+	list := make([]hostif.Addr, 0, len(addrs))
+	for a, mtu := range addrs {
+		list = append(list, hostif.Addr{Addr: netip.MustParseAddr(a).Unmap(), MTU: mtu})
+	}
+	saved := hostif.List
+	hostif.List = func() ([]hostif.Addr, error) { return list, nil }
+	t.Cleanup(func() { hostif.List = saved })
+}
 
 // Run analyzes c with opts and the given factories (added to
 // opts.Analyzers) and fails the test on an error.
