@@ -44,6 +44,9 @@ func formatPCAPAnalysis(a *PCAPAnalysis, all bool) string {
 		if a.Source != "" {
 			writeWrapped(&b, "  Source: ", a.Source, "          ")
 		}
+		if a.PeerSource != "" {
+			writeWrapped(&b, "  Compared with: ", a.PeerSource, "                 ")
+		}
 		if len(findings) == 0 {
 			b.WriteString("  No findings.\n")
 		}

@@ -31,10 +31,36 @@ type Analyzer interface {
 	Finish(env *Env) Result
 }
 
+// Side says which capture of a pair a packet comes from.
+type Side uint8
+
+const (
+	// SideLocal is the capture given first (usually this host's).
+	SideLocal Side = 0
+	// SidePeer is the other end's capture of the same flows.
+	SidePeer Side = 1
+)
+
+// PairAnalyzer compares two captures of the same flows, taken at different
+// points of the path. One instance sees every packet of the local capture,
+// then every packet of the peer capture, then finishes with both
+// environments. Flow pointers belong to their own capture's table.
+type PairAnalyzer interface {
+	Name() string
+	Observe(side Side, p *Packet)
+	Finish(local, peer *Env) Result
+}
+
 // Factory makes an Analyzer; the registry lists one per analyzer.
 type Factory struct {
 	Name string
 	New  func() Analyzer
+}
+
+// PairFactory makes a PairAnalyzer.
+type PairFactory struct {
+	Name string
+	New  func() PairAnalyzer
 }
 
 // Result is what an analyzer reports. The core sets each finding's
@@ -82,13 +108,14 @@ type Options struct {
 	MaxBytes int64
 	// Labels name flows: the first match wins, an exact Local first, then
 	// protocol, server port and time.
-	Labels    []FlowLabel
-	Analyzers []Factory
+	Labels        []FlowLabel
+	Analyzers     []Factory
+	PairAnalyzers []PairFactory // only used by AnalyzePair
 }
 
 // oneCaptureNote is on every single-capture analysis: one capture point
 // cannot place anything on a hop.
-const oneCaptureNote = "One capture point: loss and changes are placed before or after this host, not on a hop."
+const oneCaptureNote = "One capture point: loss and changes are placed before or after this host, not on a hop; add the other end's capture with --analyze-pcap-peer to compare."
 
 // Analyze reads in and runs opts.Analyzers over it. It returns an error
 // only when no file of in could be read as a capture; everything else
@@ -96,14 +123,47 @@ const oneCaptureNote = "One capture point: loss and changes are placed before or
 // a note on the report.
 func Analyze(ctx context.Context, in Input, opts Options) (*common.PCAPAnalysis, error) {
 	start := time.Now()
-	p := newPass(ctx, in, opts)
+	p := newPass(ctx, in, opts, SideLocal, nil)
 	if err := p.run(); err != nil {
 		return nil, err
 	}
 	env := p.finish()
-	rep := p.report(env, p.finishSingle(env))
+	rep := p.report(env, p.finishSingle(env), true)
 	rep.AnalysisMs = millis(time.Since(start))
 	return rep, nil
+}
+
+// AnalyzePair analyzes two captures of the same flows: each with the
+// single-capture analyzers of its own options, and both with
+// lopts.PairAnalyzers. It returns [local, peer]; the pair analyzers'
+// reports and findings go on the local one, whose PeerSource names the
+// peer capture.
+func AnalyzePair(ctx context.Context, local, peer Input, lopts, popts Options) ([]common.PCAPAnalysis, error) {
+	start := time.Now()
+	pairs := make([]*pairRun, 0, len(lopts.PairAnalyzers))
+	for _, f := range lopts.PairAnalyzers {
+		pairs = append(pairs, &pairRun{name: f.Name, a: f.New()})
+	}
+	lp := newPass(ctx, local, lopts, SideLocal, pairs)
+	if err := lp.run(); err != nil {
+		return nil, err
+	}
+	pp := newPass(ctx, peer, popts, SidePeer, pairs)
+	if err := pp.run(); err != nil {
+		return nil, err
+	}
+	lenv, penv := lp.finish(), pp.finish()
+	lres := lp.finishSingle(lenv)
+	pres := pp.finishSingle(penv)
+	for _, pr := range pairs {
+		lres = append(lres, pr.finish(lenv, penv))
+	}
+	l := lp.report(lenv, lres, false)
+	l.PeerSource = peer.Source
+	r := pp.report(penv, pres, false)
+	l.AnalysisMs = millis(time.Since(start))
+	r.AnalysisMs = l.AnalysisMs
+	return []common.PCAPAnalysis{*l, *r}, nil
 }
 
 func millis(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
@@ -118,11 +178,12 @@ type passStats struct {
 }
 
 type pass struct {
-	ctx  context.Context
-	in   Input
-	opts Options
-
+	ctx    context.Context
+	in     Input
+	opts   Options
+	side   Side
 	single []*analyzerRun
+	pairs  []*pairRun
 
 	dec   decoder
 	pkt   Packet
@@ -141,8 +202,8 @@ type pass struct {
 	localAddrs []netip.Addr
 }
 
-func newPass(ctx context.Context, in Input, opts Options) *pass {
-	p := &pass{ctx: ctx, in: in, opts: opts,
+func newPass(ctx context.Context, in Input, opts Options, side Side, pairs []*pairRun) *pass {
+	p := &pass{ctx: ctx, in: in, opts: opts, side: side, pairs: pairs,
 		flows: newFlowTable(opts.Labels), ttl: newTTLStats()}
 	for _, f := range opts.Analyzers {
 		p.single = append(p.single, &analyzerRun{name: f.Name, a: f.New()})
@@ -222,6 +283,9 @@ func (p *pass) packet(data []byte, ci gopacket.CaptureInfo, link uint32) {
 	p.stats.decoded++
 	for _, r := range p.single {
 		r.observe(pk)
+	}
+	for _, r := range p.pairs {
+		r.observe(p.side, pk)
 	}
 }
 
@@ -312,5 +376,41 @@ func (r *analyzerRun) finish(env *Env) (out namedResult) {
 		}
 	}()
 	out.res = r.a.Finish(env)
+	return out
+}
+
+// pairRun is analyzerRun for a PairAnalyzer.
+type pairRun struct {
+	name   string
+	a      PairAnalyzer
+	failed string
+}
+
+func (r *pairRun) observe(side Side, p *Packet) {
+	if r.failed != "" {
+		return
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			r.failed = fmt.Sprintf("failed at packet %d: %v", p.Index, v)
+			iqlog.Debugf("pcap pair analyzer %s %s\n%s", r.name, r.failed, debug.Stack())
+		}
+	}()
+	r.a.Observe(side, p)
+}
+
+func (r *pairRun) finish(local, peer *Env) (out namedResult) {
+	out.name = r.name
+	if r.failed != "" {
+		out.failed = r.failed
+		return out
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			out.failed = fmt.Sprintf("failed when finishing: %v", v)
+			iqlog.Debugf("pcap pair analyzer %s %s\n%s", r.name, out.failed, debug.Stack())
+		}
+	}()
+	out.res = r.a.Finish(local, peer)
 	return out
 }

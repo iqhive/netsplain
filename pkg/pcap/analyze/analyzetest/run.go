@@ -40,6 +40,21 @@ func Run(t testing.TB, c *Capture, opts analyze.Options, f ...analyze.Factory) *
 	return rep
 }
 
+// RunPair analyzes local and peer as two ends of the same flows with the
+// pair analyzer pf, and both with the factories f.
+func RunPair(t testing.TB, local, peer *Capture, lopts, popts analyze.Options, pf analyze.PairFactory, f ...analyze.Factory) []common.PCAPAnalysis {
+	t.Helper()
+	lopts.Analyzers = append(lopts.Analyzers, f...)
+	popts.Analyzers = append(popts.Analyzers, f...)
+	lopts.PairAnalyzers = append(lopts.PairAnalyzers, pf)
+	reps, err := analyze.AnalyzePair(context.Background(),
+		analyze.FileInput("capture", local.Path()), analyze.FileInput("peer capture", peer.Path()), lopts, popts)
+	if err != nil {
+		t.Fatalf("AnalyzePair: %v", err)
+	}
+	return reps
+}
+
 // Finding returns the report's first finding of kind, or nil.
 func Finding(rep *common.PCAPAnalysis, kind string) *common.PCAPFinding {
 	for i := range rep.Findings {

@@ -21,7 +21,7 @@ const (
 	windowStartGap = 5 * time.Second
 )
 
-func (p *pass) report(env *Env, results []namedResult) *common.PCAPAnalysis {
+func (p *pass) report(env *Env, results []namedResult, single bool) *common.PCAPAnalysis {
 	rep := &common.PCAPAnalysis{
 		Label:       p.in.Label,
 		Source:      p.in.Source,
@@ -44,7 +44,9 @@ func (p *pass) report(env *Env, results []namedResult) *common.PCAPAnalysis {
 		rep.LocalAddrs = append(rep.LocalAddrs, a.String())
 	}
 
-	rep.Notes = append(rep.Notes, oneCaptureNote)
+	if single {
+		rep.Notes = append(rep.Notes, oneCaptureNote)
+	}
 	if p.localNote != "" {
 		rep.Notes = append(rep.Notes, p.localNote)
 	}

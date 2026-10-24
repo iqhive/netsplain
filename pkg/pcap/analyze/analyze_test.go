@@ -94,7 +94,7 @@ func TestReportFindings(t *testing.T) {
 		t.Fatalf("detail %v", detail)
 	}
 	notes := strings.Join(rep.Notes, "\n")
-	for _, want := range []string{"One capture point", "b analyzer's detail could not be encoded", "inferred from TTLs"} {
+	for _, want := range []string{"One capture point", "--analyze-pcap-peer", "b analyzer's detail could not be encoded", "inferred from TTLs"} {
 		if !strings.Contains(notes, want) {
 			t.Errorf("notes lack %q:\n%s", want, notes)
 		}
@@ -165,9 +165,62 @@ func TestAnalyzeWindow(t *testing.T) {
 	}
 }
 
-// An empty input is an error; report the missing files.
+// pairProbe records which side's packets a pair analyzer saw, in order.
+type pairProbe struct{ sides []analyze.Side }
+
+func (p *pairProbe) Name() string                                 { return "pair" }
+func (p *pairProbe) Observe(side analyze.Side, _ *analyze.Packet) { p.sides = append(p.sides, side) }
+func (p *pairProbe) Finish(local, peer *analyze.Env) analyze.Result {
+	switched := 0
+	for i := 1; i < len(p.sides); i++ {
+		if p.sides[i] != p.sides[i-1] {
+			switched++
+		}
+	}
+	return analyze.Result{Summary: fmt.Sprintf("%d packets, sides switched %d times, %s vs %s", len(p.sides), switched, local.LocalBy, peer.LocalBy),
+		Findings: []common.PCAPFinding{{Kind: "pair-change", Severity: common.SeverityWarning, Summary: "something changed"}}}
+}
+
+// A pair analysis feeds one pair analyzer every local packet, then every
+// peer packet, and puts its result on the local report; each capture gets
+// its own single-capture analyzers.
+func TestAnalyzePair(t *testing.T) {
+	local := smallCapture(t)
+	peer := analyzetest.New(t)
+	conn := analyzetest.NewTCP(peer, peer, client4, server4, analyzetest.ClientTTL(52))
+	conn.Handshake()
+	conn.Data(true, 1448)
+	pf := analyze.PairFactory{Name: "pair", New: func() analyze.PairAnalyzer { return &pairProbe{} }}
+	reps := analyzetest.RunPair(t, local, peer, analyze.Options{}, analyze.Options{}, pf, factory("count", analyze.Result{}, 0))
+	if len(reps) != 2 {
+		t.Fatalf("%d reports", len(reps))
+	}
+	l, p := reps[0], reps[1]
+	if l.PeerSource != peer.Path() || l.Label != "capture" || p.Label != "peer capture" {
+		t.Fatalf("labels %q/%q, peer source %q", l.Label, p.Label, l.PeerSource)
+	}
+	if len(l.Analyzers) != 2 || l.Analyzers[1].Summary != "27 packets, sides switched 1 times, ttl vs ttl" || len(p.Analyzers) != 1 {
+		t.Fatalf("local analyzers %+v, peer %+v", l.Analyzers, p.Analyzers)
+	}
+	if l.Analyzers[0].Summary != "23 packets" || p.Analyzers[0].Summary != "4 packets" {
+		t.Fatalf("single analyzers shared between captures: %q / %q", l.Analyzers[0].Summary, p.Analyzers[0].Summary)
+	}
+	if analyzetest.Finding(&l, "pair-change") == nil || len(p.Findings) != 0 {
+		t.Fatalf("pair findings: local %v, peer %v", analyzetest.Kinds(&l), analyzetest.Kinds(&p))
+	}
+	for _, r := range reps {
+		if strings.Contains(strings.Join(r.Notes, "\n"), "One capture point") {
+			t.Errorf("%s: a pair analysis carries the one-capture note", r.Label)
+		}
+	}
+}
+
+// An empty input is an error; a cancelled pair analysis still reports.
 func TestAnalyzeErrors(t *testing.T) {
 	if _, err := analyze.Analyze(context.Background(), analyze.Input{Source: "nothing"}, analyze.Options{}); err == nil {
 		t.Fatal("an input without files analyzed")
+	}
+	if _, err := analyze.AnalyzePair(context.Background(), analyze.FileInput("capture", smallCapture(t).Path()), analyze.Input{}, analyze.Options{}, analyze.Options{}); err == nil {
+		t.Fatal("a pair without a peer capture analyzed")
 	}
 }

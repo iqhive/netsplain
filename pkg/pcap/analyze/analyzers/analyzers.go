@@ -1,0 +1,18 @@
+// Package analyzers registers capture analyzers in report order.
+package analyzers
+
+import (
+	"github.com/iqhive/netsplain/pkg/pcap/analyze"
+	"github.com/iqhive/netsplain/pkg/pcap/analyze/handshake"
+)
+
+func Single() []analyze.Factory {
+	return []analyze.Factory{
+		handshake.Factory,
+	}
+}
+
+func Pair() []analyze.PairFactory {
+	// TODO: Compare packet headers and losses between the two capture points.
+	return []analyze.PairFactory{}
+}

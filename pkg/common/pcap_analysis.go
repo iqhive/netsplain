@@ -20,6 +20,9 @@ type PCAPAnalysis struct {
 	Source string `json:"source"`
 	// Files are the files read, in order.
 	Files []string `json:"files,omitempty"`
+	// PeerSource is the other end's capture compared with this one by the
+	// pair analyzers.
+	PeerSource string `json:"peer_source,omitempty"`
 	// From/To is the time window asked for (zero = unbounded).
 	From time.Time `json:"from,omitzero"`
 	To   time.Time `json:"to,omitzero"`

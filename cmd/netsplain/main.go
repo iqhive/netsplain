@@ -80,6 +80,7 @@ func main() {
 	fmt.Println("  Enhanced mode:  netsplain --client 192.168.1.10 --enhanced-display")
 	fmt.Println("  PCAP capture:   netsplain --client 192.168.1.10 --pcap /tmp/capture.pcap")
 	fmt.Println("  Custom filter:  netsplain --client 192.168.1.10 --pcap /tmp/capture.pcap --pcap-filter \"tcp port 5201\"")
+	fmt.Println("  Analyze capture: netsplain --analyze-pcap /tmp/netsplain_client_ipv4_<set>.index.json")
 	fmt.Println("\nFor more options, use --help")
 }
 
@@ -617,6 +618,8 @@ func runClient(cfg *config.Config) {
 			addrCapture := cfg.PCAPExport()
 			addrCaptureAuto := false
 			addrStart := time.Now()
+
+			var addrInvestigations []common.TestResult
 			switch {
 			case addrCapture != "":
 				if len(addresses) > 1 {
@@ -1182,6 +1185,23 @@ func runClient(cfg *config.Config) {
 				pinRunCapture(c, addrStart, problems, len(invs))
 				summary.Problems = append(summary.Problems, problems...)
 				summary.Investigations = append(summary.Investigations, invs...)
+				addrInvestigations = invs
+			}
+
+			if cfg.PCAPAnalyze() && (addrCaptureAuto || addrCapture != "") && c.IsPCAPActive() && !wasInterrupted() {
+				ctx, cancel := contextUntil(interrupted)
+				an := analyzeAddressCapture(ctx, c, a.label, a.addr, addrStart, summary.Results[firstResultForAddr:], addrInvestigations,
+					serverPorts{TCP: cfg.TCPPort(), TLS: cfg.TLSPort(), UDP: cfg.UDPPort(), QUIC: cfg.QUICPort(),
+						MPQUIC: cfg.MPQUICPort(), DNS: cfg.DNSServerPort(), UseTLS: cfg.UseTLS()})
+				cancel()
+				if an != nil {
+					summary.PCAPAnalysis = append(summary.PCAPAnalysis, *an)
+					if reason := analysisPinReason(an); reason != "" {
+						c.PinPCAPCapture(addrStart, time.Now(), pcap.PinLoss, reason)
+					}
+					fmt.Printf("✓ PCAP analysis of the %s: %d packets, %d findings (%d notable) in %.2f s\n",
+						an.Label, an.Packets, len(an.Findings), len(an.Notable()), an.AnalysisMs/1000)
+				}
 			}
 
 			if c.IsPCAPActive() {
@@ -1234,6 +1254,7 @@ func runClient(cfg *config.Config) {
 	}
 
 	common.PrintInvestigationResults(summary.Problems, summary.Investigations)
+	common.PrintPCAPAnalysis(summary.PCAPAnalysis, false)
 
 	if cfg.ExportResults() != "" {
 		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {

@@ -282,6 +282,8 @@ func TestAnalyzePCAPFlags(t *testing.T) {
 		{name: "local addresses", set: map[string]interface{}{"analyze-pcap-local": " 192.0.2.5, ::ffff:192.0.2.1 ,2001:db8::5"},
 			local: []netip.Addr{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::5")}},
 		{name: "bad local", set: map[string]interface{}{"analyze-pcap-local": "192.0.2.5,host"}, wantErr: "analyze-pcap-local"},
+		{name: "peer without capture", set: map[string]interface{}{"analyze-pcap-peer": "server.pcap"}, wantErr: "analyze-pcap-peer needs --analyze-pcap"},
+		{name: "peer with capture", set: map[string]interface{}{"analyze-pcap": "client.pcap", "analyze-pcap-peer": "server.pcap"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := newInitConfig(t, tc.set)

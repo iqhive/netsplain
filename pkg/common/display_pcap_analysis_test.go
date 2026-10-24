@@ -20,7 +20,7 @@ func pcapAnalysisFixture() PCAPAnalysis {
 			{Analyzer: "sample-counts", Kind: "count-above-limit", Severity: SeverityCritical,
 				Summary:  "packet count exceeded the sample limit on one flow in this capture even though the other five flows stayed below the limit throughout the measurement",
 				Evidence: []string{"120 packets counted on the busiest flow", "sample limit was 100 packets per flow"},
-				FixHint:  "compare with the server's capture to verify the packet count"},
+				FixHint:  "compare with the server's capture (--analyze-pcap-peer) to verify the packet count"},
 			{Analyzer: "sample-counts", Kind: "count-near-limit", Severity: SeverityWarning, Summary: "another flow reached 98 packets"},
 			{Analyzer: "sample-timing", Kind: "timing-unavailable", Severity: SeverityInfo, Summary: "no timing samples for the first flow"},
 			{Analyzer: "sample-timing", Kind: "timing-window", Severity: SeverityInfo, Summary: "the timing window covered ten seconds"},
@@ -84,11 +84,13 @@ func TestFormatPCAPAnalysisNotable(t *testing.T) {
 func TestFormatPCAPAnalysisAll(t *testing.T) {
 	a := pcapAnalysisFixture()
 	a.Incomplete = true
+	a.PeerSource = "/tmp/server.index.json"
 	empty := PCAPAnalysis{Label: "peer capture", Packets: 0}
 	got := FormatPCAPAnalysis([]PCAPAnalysis{a, empty}, true)
 	for _, want := range []string{
 		"incomplete\n",
 		"  Source: /tmp/netsplain_client_ipv4_",
+		"  Compared with: /tmp/server.index.json\n",
 		"[INFO]     no timing samples for the first flow\n",
 		"\n  Analyzers:\n    sample-counts: 6 flows counted\n    sample-timing: nothing to report\n",
 		"\n  Notes:\n    - One capture point:",
