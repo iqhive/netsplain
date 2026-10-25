@@ -4,11 +4,13 @@ package analyzers
 import (
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/handshake"
+	"github.com/iqhive/netsplain/pkg/pcap/analyze/marking"
 )
 
 func Single() []analyze.Factory {
 	return []analyze.Factory{
 		handshake.Factory,
+		marking.Factory,
 	}
 }
 
