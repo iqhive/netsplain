@@ -262,11 +262,28 @@ func (c *TCPConn) Data(fromClient bool, n int, o ...SegOption) (relSeq uint32) {
 	return rel
 }
 
+// Lose advances the side's sequence by n bytes without writing them: data
+// lost before the capture point.
+func (c *TCPConn) Lose(fromClient bool, n int) (relSeq uint32) {
+	i := side(fromClient)
+	rel := c.next[i]
+	c.next[i] += uint32(n)
+	return rel
+}
+
 // Resend retransmits n bytes from relative sequence relSeq.
 func (c *TCPConn) Resend(fromClient bool, relSeq uint32, n int, o ...SegOption) {
 	i := side(fromClient)
 	tcp := &layers.TCP{ACK: true, PSH: true, Seq: c.isn[i] + relSeq, Ack: c.isn[1-i] + c.next[1-i], Window: c.window(i)}
 	c.emit(i, tcp, n, true, o)
+}
+
+// AckTo sends an ACK from the given side (fromClient: the client acks)
+// acknowledging the other side's data up to relative sequence rel.
+func (c *TCPConn) AckTo(fromClient bool, rel uint32, o ...SegOption) {
+	i := side(fromClient)
+	tcp := &layers.TCP{ACK: true, Seq: c.isn[i] + c.next[i], Ack: c.isn[1-i] + rel, Window: c.window(i)}
+	c.emit(i, tcp, 0, true, o)
 }
 
 // FIN sends a FIN-ACK from the given side.
@@ -283,6 +300,9 @@ func (c *TCPConn) RST(fromClient bool, o ...SegOption) {
 	tcp := &layers.TCP{RST: true, ACK: true, Seq: c.isn[i] + c.next[i], Ack: c.isn[1-i] + c.next[1-i]}
 	c.emit(i, tcp, 0, false, o)
 }
+
+// Next is the side's next relative sequence number.
+func (c *TCPConn) Next(fromClient bool) uint32 { return c.next[side(fromClient)] }
 
 // ISN is the side's initial sequence number.
 func (c *TCPConn) ISN(fromClient bool) uint32 { return c.isn[side(fromClient)] }

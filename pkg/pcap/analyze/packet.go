@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"time"
 
@@ -91,6 +92,40 @@ func (p *Packet) TCPOptions() common.TCPOptions {
 		p.opts = common.ParseTCPOptions(p.TCP.Contents[20:hl])
 	}
 	return p.opts
+}
+
+// TCPTimestamps returns the TCP timestamp option's TSval and TSecr; ok is
+// false when the segment carries none.
+func (p *Packet) TCPTimestamps() (val, ecr uint32, ok bool) {
+	if p.TCP == nil {
+		return 0, 0, false
+	}
+	for i := range p.TCP.Options {
+		o := &p.TCP.Options[i]
+		if o.OptionType == layers.TCPOptionKindTimestamps && len(o.OptionData) == 8 {
+			return binary.BigEndian.Uint32(o.OptionData[0:4]), binary.BigEndian.Uint32(o.OptionData[4:8]), true
+		}
+	}
+	return 0, 0, false
+}
+
+// SACKBlocks appends the segment's SACK blocks to dst as (left, right)
+// sequence pairs, in option order (the first is the most recent, and a
+// D-SACK when it lies below the cumulative ACK).
+func (p *Packet) SACKBlocks(dst [][2]uint32) [][2]uint32 {
+	if p.TCP == nil {
+		return dst
+	}
+	for i := range p.TCP.Options {
+		o := &p.TCP.Options[i]
+		if o.OptionType != layers.TCPOptionKindSACK || len(o.OptionData)%8 != 0 {
+			continue
+		}
+		for b := o.OptionData; len(b) >= 8; b = b[8:] {
+			dst = append(dst, [2]uint32{binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint32(b[4:8])})
+		}
+	}
+	return dst
 }
 
 // GoPacket decodes the record with gopacket (lazily, without copying), its

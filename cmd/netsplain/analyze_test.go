@@ -204,7 +204,7 @@ func TestAnalyzeCapturesRunsEveryAnalyzer(t *testing.T) {
 		}
 		return out
 	}
-	single := []string{"handshake", "marking", "udp-seq"}
+	single := []string{"tcp-loss", "handshake", "marking", "udp-seq"}
 	path := fixtureCapture(t, t.TempDir(), "client.pcap")
 	reps, err := analyzeCaptures(context.Background(), newTestConfig(t, map[string]interface{}{"analyze-pcap": path}))
 	if err != nil {
