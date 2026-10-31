@@ -538,7 +538,7 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 	}
 	fd.Severity = sev
 	if n.unknown {
-		fd.Evidence = append(fd.Evidence, "which end captured is unknown (pass --analyze-pcap-local)")
+		fd.Evidence = append(fd.Evidence, analyze.UnknownSideEvidence)
 	}
 	af := g.affectedFlows()
 	for _, a := range af[:min(len(af), maxFindingFlows)] {
@@ -616,13 +616,8 @@ func ratio(a, b int64) float64 {
 	return float64(a) / float64(b)
 }
 
-func fmtPct(share float64) string {
-	p := 100 * share
-	if p < 10 {
-		return fmt.Sprintf("%.2f%%", p)
-	}
-	return fmt.Sprintf("%.1f%%", p)
-}
+// fmtPct formats a share as a percentage, as every analyzer does.
+func fmtPct(share float64) string { return analyze.FormatPercent(share) }
 
 // plural is "1 position" or "3 positions".
 func plural(n int64, one string) string {

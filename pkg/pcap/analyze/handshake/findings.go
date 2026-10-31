@@ -44,7 +44,7 @@ const (
 
 // unknownSide is the evidence line of every finding whose wording would
 // depend on which end captured.
-const unknownSide = "which end captured is unknown (pass --analyze-pcap-local)"
+const unknownSide = analyze.UnknownSideEvidence
 
 // The detail document.
 type detail struct {

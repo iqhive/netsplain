@@ -56,7 +56,7 @@ const (
 
 // unknownSide is the evidence line of every finding whose wording would
 // depend on which end captured.
-const unknownSide = "which end captured is unknown (pass --analyze-pcap-local)"
+const unknownSide = analyze.UnknownSideEvidence
 
 // flowView is a flow as Finish judges it.
 type flowView struct {
@@ -189,14 +189,9 @@ func share(n, m int64) float64 {
 	return float64(n) / float64(m)
 }
 
-// pct formats the fraction of matching packets.
-func pct(n, m int64) string {
-	p := 100 * share(n, m)
-	if p >= 10 {
-		return fmt.Sprintf("%.0f%%", p)
-	}
-	return fmt.Sprintf("%.1f%%", p)
-}
+// pct formats n/m as a percentage, as every analyzer does: "6.00%",
+// "97.0%".
+func pct(n, m int64) string { return analyze.FormatPercent(share(n, m)) }
 
 func conns(n int) string {
 	return fmt.Sprintf("%d %s", n, plural(int64(n), "connection", "connections"))

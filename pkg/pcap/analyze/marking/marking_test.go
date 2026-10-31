@@ -145,7 +145,7 @@ func TestCleanECN(t *testing.T) {
 	}
 	rep, d := analyzeCapture(t, c, analyze.Options{})
 	wantKinds(t, rep)
-	want := "ECN: 1 of 1 TCP connections negotiated, 0 CE marks received; DSCP received: CS0 100%"
+	want := "ECN: 1 of 1 TCP connections negotiated, 0 CE marks received; DSCP received: CS0 100.0%"
 	if got := rep.Analyzers[0].Summary; got != want {
 		t.Fatalf("summary %q, want %q", got, want)
 	}
@@ -165,7 +165,7 @@ func TestBleachedDownload(t *testing.T) {
 	rep, _ := analyzeCapture(t, c, analyze.Options{})
 	wantKinds(t, rep, "ecn-bleached")
 	f := finding(t, rep, "ecn-bleached")
-	want := "ECN was negotiated with 203.0.113.50:5201 on 1 connection but 100% of its data packets arrived not ECN-capable: a box on the path clears the ECN field (bleaching), or 203.0.113.50:5201 does not mark; a capture at 203.0.113.50:5201 tells which"
+	want := "ECN was negotiated with 203.0.113.50:5201 on 1 connection but 100.0% of its data packets arrived not ECN-capable: a box on the path clears the ECN field (bleaching), or 203.0.113.50:5201 does not mark; a capture at 203.0.113.50:5201 tells which"
 	if f.Summary != want || f.Severity != common.SeverityWarning {
 		t.Fatalf("%s %q, want %q", f.Severity, f.Summary, want)
 	}
@@ -183,11 +183,11 @@ func TestCEMarks(t *testing.T) {
 		summary        string
 	}{
 		{name: "6%", client: client, server: server, marks: 6, sev: common.SeverityWarning,
-			summary: "6.0% of the ECN-capable packets from 203.0.113.50:5201 arrived marked Congestion Experienced (6): a queue on the path towards this host signals congestion with ECN instead of dropping"},
+			summary: "6.00% of the ECN-capable packets from 203.0.113.50:5201 arrived marked Congestion Experienced (6): a queue on the path towards this host signals congestion with ECN instead of dropping"},
 		{name: "2%", client: client, server: server, marks: 2, sev: common.SeverityInfo,
-			summary: "2.0% of the ECN-capable packets from 203.0.113.50:5201 arrived marked Congestion Experienced (2)"},
+			summary: "2.00% of the ECN-capable packets from 203.0.113.50:5201 arrived marked Congestion Experienced (2)"},
 		{name: "ipv6", client: client6, server: server6, marks: 6, sev: common.SeverityWarning,
-			summary: "6.0% of the ECN-capable packets from [2001:db8::50]:5201 arrived marked Congestion Experienced (6)"},
+			summary: "6.00% of the ECN-capable packets from [2001:db8::50]:5201 arrived marked Congestion Experienced (6)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := analyzetest.New(t)
@@ -324,7 +324,7 @@ func TestECNOnNonNegotiated(t *testing.T) {
 			}
 			return tosNotECT
 		}, kind: "ecn-high-ce",
-			summary: "CE marks on 67% of the packets from 203.0.113.50:5201: this looks like a box rewriting the TOS byte rather than congestion"},
+			summary: "CE marks on 66.7% of the packets from 203.0.113.50:5201: this looks like a box rewriting the TOS byte rather than congestion"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := analyzetest.New(t)
@@ -356,7 +356,7 @@ func TestECT1Remarked(t *testing.T) {
 	rep, _ := analyzeCapture(t, c, analyze.Options{})
 	wantKinds(t, rep, "ecn-ect1-remarked")
 	f := finding(t, rep, "ecn-ect1-remarked")
-	want := "17% of 203.0.113.50:5201's ECN-capable packets arrived as ECT(1) though classic ECN sends ECT(0): remarked on the path, or 203.0.113.50:5201 uses L4S"
+	want := "16.7% of 203.0.113.50:5201's ECN-capable packets arrived as ECT(1) though classic ECN sends ECT(0): remarked on the path, or 203.0.113.50:5201 uses L4S"
 	if f.Summary != want || f.Severity != common.SeverityInfo {
 		t.Fatalf("%s %q, want %q", f.Severity, f.Summary, want)
 	}
@@ -432,7 +432,7 @@ func TestDSCPVaries(t *testing.T) {
 				}
 				return tosAF12
 			}, nil)
-		}, summary: "Packets of one connection from 203.0.113.50:5201 arrived with DSCP AF11 (70%) and AF12 (30%): a policer on the path re-marks part of the traffic (e.g. AF11 to AF12)"},
+		}, summary: "Packets of one connection from 203.0.113.50:5201 arrived with DSCP AF11 (70.0%) and AF12 (30.0%): a policer on the path re-marks part of the traffic (e.g. AF11 to AF12)"},
 		{name: "one change", build: func(c *analyzetest.Capture) {
 			conn := newConn(c, client, server)
 			conn.Handshake()
