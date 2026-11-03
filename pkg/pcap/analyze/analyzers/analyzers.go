@@ -5,6 +5,7 @@ import (
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/handshake"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/marking"
+	"github.com/iqhive/netsplain/pkg/pcap/analyze/pathdiff"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/tcploss"
 	"github.com/iqhive/netsplain/pkg/pcap/analyze/udpseq"
 )
@@ -19,7 +20,9 @@ func Single() []analyze.Factory {
 	}
 }
 
+// Pair returns a factory per pair analyzer, in report order.
 func Pair() []analyze.PairFactory {
-	// TODO: Compare packet headers and losses between the two capture points.
-	return []analyze.PairFactory{}
+	return []analyze.PairFactory{
+		pathdiff.Factory,
+	}
 }

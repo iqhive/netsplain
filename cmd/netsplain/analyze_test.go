@@ -196,6 +196,8 @@ func TestAnalyzeAddressCapture(t *testing.T) {
 	}
 }
 
+// The offline mode runs every registered analyzer: the four single-capture
+// ones on each capture, and path-diff on the local report of a pair.
 func TestAnalyzeCapturesRunsEveryAnalyzer(t *testing.T) {
 	names := func(a common.PCAPAnalysis) []string {
 		var out []string
@@ -219,7 +221,7 @@ func TestAnalyzeCapturesRunsEveryAnalyzer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(reps) != 2 || !reflect.DeepEqual(names(reps[0]), single) || !reflect.DeepEqual(names(reps[1]), single) {
+	if len(reps) != 2 || !reflect.DeepEqual(names(reps[0]), append(single, "path-diff")) || !reflect.DeepEqual(names(reps[1]), single) {
 		t.Fatalf("pair ran %v and %v", names(reps[0]), names(reps[1]))
 	}
 }
