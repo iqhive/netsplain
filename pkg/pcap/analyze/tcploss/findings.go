@@ -675,7 +675,12 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 			if s.retxBytes == 0 || ratio(s.dsack, s.retxBytes) < spuriousShare || s.dsack < spuriousSegments*s.mss {
 				return fd, false
 			}
-			sev = common.SeverityWarning
+			switch pct := ratio(s.dsack, s.dataBytes); {
+			case pct >= dupArrivalWarning:
+				sev = common.SeverityWarning
+			case pct >= dupArrivalInfo:
+				sev = common.SeverityInfo
+			}
 			fd.Summary = fmt.Sprintf("%s of this host's retransmissions to %s were unnecessary: %s already had the data (D-SACK) on %s.",
 				fmtPct(ratio(s.dsack, s.retxBytes)), n.peer, n.peer, conns)
 			fd.Evidence = append(fd.Evidence, fmt.Sprintf("%s reported %s as received twice of %s retransmitted", n.peer, common.FormatBytes(s.dsack), common.FormatBytes(s.retxBytes)))
@@ -772,7 +777,7 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 	}
 	fd.Severity = sev
 	if n.unknown && g.key.kind != KindResetInjected {
-		fd.Evidence = append(fd.Evidence, analyze.UnknownSideEvidence)
+		fd.Evidence = append(fd.Evidence, "which end captured is unknown (pass --analyze-pcap-local)")
 	}
 	fd.Flows = g.flowIDs()
 	if l := g.label(); l != "" {
@@ -868,7 +873,7 @@ func summary(d *Detail, rtts []float64, retx, sent int64, allLocal bool) string 
 		}
 		return s
 	}
-	s := fmt.Sprintf("%d TCP connections, %s carried", t.Connections, common.FormatBytes(t.DataBytes))
+	s := fmt.Sprintf("%s, %s carried", plural(int64(t.Connections), "TCP connection"), common.FormatBytes(t.DataBytes))
 	var loss []string
 	if sent > 0 {
 		who := " (this host)"
@@ -919,8 +924,13 @@ func ratio(a, b int64) float64 {
 	return float64(a) / float64(b)
 }
 
-// fmtPct formats a share as a percentage, as every analyzer does.
-func fmtPct(share float64) string { return analyze.FormatPercent(share) }
+func fmtPct(share float64) string {
+	p := 100 * share
+	if p < 10 {
+		return fmt.Sprintf("%.2f%%", p)
+	}
+	return fmt.Sprintf("%.1f%%", p)
+}
 
 // plural is "1 gap" or "3 gaps".
 func plural(n int64, one string) string {

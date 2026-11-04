@@ -130,7 +130,7 @@ func TestTCPLoss(t *testing.T) {
 				if up.DataBytes != 200*seg || up.RetransBytes != 0 || up.Holes != 0 || up.Sender != "local" || !up.FIN {
 					t.Errorf("upload %+v", up)
 				}
-				if s := rep.Analyzers[0].Summary; !strings.Contains(s, "1 TCP connections") || !strings.Contains(s, "retransmitted 0.00% (this host)") || !strings.Contains(s, "RTT 20.") {
+				if s := rep.Analyzers[0].Summary; !strings.Contains(s, "1 TCP connection,") || !strings.Contains(s, "retransmitted 0.00% (this host)") || !strings.Contains(s, "RTT 20.") {
 					t.Errorf("summary %q", s)
 				}
 			},
@@ -180,6 +180,25 @@ func TestTCPLoss(t *testing.T) {
 				}
 				up := dir(t, det.Flows[0], "client")
 				if up.RTORetrans != 1 || up.RTOEvents != 1 || up.FastRetrans != 0 || up.RTOStallMs < 300 || up.RTOStallMs > 301 {
+					t.Errorf("upload %+v", up)
+				}
+			},
+		},
+		{
+			name: "a few spurious retransmissions in a long upload are no finding",
+			build: func(c *analyzetest.Capture) {
+				conn := analyzetest.NewTCP(c, c, client4, server4)
+				handshake(c, conn, 0)
+				for range 10 {
+					send(conn, true, 1200)
+					first := conn.Data(true, seg)
+					conn.Resend(true, first, seg)
+					conn.ACK(false)
+					conn.ACK(false, analyzetest.SACK([2]uint32{first, first + seg}))
+				}
+			},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				if up := dir(t, det.Flows[0], "client"); up.DSACKBytes != 10*seg || up.RetransBytes != 10*seg {
 					t.Errorf("upload %+v", up)
 				}
 			},
@@ -292,6 +311,35 @@ func TestTCPLoss(t *testing.T) {
 			kinds: []string{tcploss.KindReordering},
 			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
 				if down := dir(t, det.Flows[0], "server"); down.FilledReordered != 1 || down.FilledLateBytes != 0 || down.RetransBytes != 0 || down.DataBytes != 50*seg {
+					t.Errorf("download %+v", down)
+				}
+			},
+		},
+		{
+			name: "original arriving after its retransmission is reordering, not loss",
+			build: func(c *analyzetest.Capture) {
+				hb := &holdBack{c: c}
+				conn := analyzetest.NewTCP(hb, c, client4, server4)
+				handshake(c, conn, 0)
+				burst(conn, false, 20)
+				delayed := conn.Next(false)
+				hb.seq = conn.ISN(false) + delayed
+				burst(conn, false, 30)
+				next := conn.Next(false)
+				for range 3 {
+					conn.AckTo(true, delayed, analyzetest.SACK([2]uint32{delayed + seg, next}))
+				}
+				c.Advance(rtt)
+				conn.Resend(false, delayed, seg)
+				conn.ACK(true)
+				c.Advance(rtt / 2)
+				hb.release()
+				conn.ACK(true)
+			},
+			kinds: []string{tcploss.KindReordering, tcploss.KindSpurious},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				down := dir(t, det.Flows[0], "server")
+				if down.FilledLateBytes != 0 || down.FilledReordered != 1 || down.RetransBytes != seg || down.DuplicateBytesReceived != seg {
 					t.Errorf("download %+v", down)
 				}
 			},

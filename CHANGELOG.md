@@ -16,3 +16,5 @@
   single datagram, including counters for remarked and unclassified packets.
 - When the REST server shuts down, it gives requests already in progress time
   to finish.
+- If a capture shows a retransmission arriving before the original TCP
+  segment, the loss report can now recognize those bytes as reordered.

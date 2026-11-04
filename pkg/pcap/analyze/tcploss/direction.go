@@ -34,6 +34,14 @@ type hole struct {
 	late bool
 }
 
+// A lateFill tracks a filled hole while its original segment can still arrive.
+type lateFill struct {
+	start, end     uint64
+	tsOpen, fillTS uint32
+	gap            bool
+	at             time.Time
+}
+
 // segTS is a segment's TSval, when it carries one.
 type segTS struct {
 	val uint32
@@ -68,6 +76,7 @@ type dirState struct {
 	filledReorder, filledReorderBytes     int64
 	filledLate, filledLateBytes, lateGaps int64
 	rttUnknownFills                       bool
+	lateFills                             []lateFill
 
 	ackedUnseen, ackedUnseenGaps int64
 
@@ -142,6 +151,9 @@ func (ds *dirState) fill(lo, hi uint64, ts time.Time, rtt time.Duration, tsv seg
 				ds.lateGaps++
 			}
 			ds.rttUnknownFills = ds.rttUnknownFills || unknown
+			if h.tsOK && tsv.ok {
+				ds.noteLateFill(lateFill{start: s, end: e, tsOpen: h.tsOpen, fillTS: tsv.val, gap: !h.late, at: ts})
+			}
 
 		default:
 			reorder += n
@@ -161,6 +173,64 @@ func (ds *dirState) fill(lo, hi uint64, ts time.Time, rtt time.Duration, tsv seg
 		i += len(rest)
 	}
 	return reorder, late
+}
+func (ds *dirState) noteLateFill(f lateFill) {
+	if len(ds.lateFills) >= maxHoles {
+		ds.lateFills = append(ds.lateFills[:0], ds.lateFills[1:]...)
+	}
+	ds.lateFills = append(ds.lateFills, f)
+}
+
+// unlate moves matching bytes from inferred loss to reordering.
+func (ds *dirState) unlate(lo, hi uint64, ts time.Time, tsv segTS) (bytes uint64, gaps int64) {
+	n := 0
+	for n < len(ds.lateFills) && ts.Sub(ds.lateFills[n].at) > lateFillHorizon {
+		n++
+	}
+	if n > 0 {
+		ds.lateFills = append(ds.lateFills[:0], ds.lateFills[n:]...)
+	}
+	if !tsv.ok {
+		return 0, 0
+	}
+	original := func(f lateFill) bool {
+		return f.start < hi && lo < f.end && int32(tsv.val-f.tsOpen) <= 0 && int32(tsv.val-f.fillTS) < 0
+	}
+	first := -1
+	for i, f := range ds.lateFills {
+		if original(f) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return 0, 0
+	}
+	kept := make([]lateFill, first, len(ds.lateFills)+1)
+	copy(kept, ds.lateFills[:first])
+	for _, f := range ds.lateFills[first:] {
+		if !original(f) {
+			kept = append(kept, f)
+			continue
+		}
+		s, e := max(f.start, lo), min(f.end, hi)
+		bytes += e - s
+		if f.start < s {
+			l := f
+			l.end = s
+			kept = append(kept, l)
+		}
+		if e < f.end {
+			r := f
+			r.start, r.gap = e, f.gap && f.start >= s
+			kept = append(kept, r)
+		}
+		if f.gap && f.start >= s && f.end <= e {
+			gaps++
+		}
+	}
+	ds.lateFills = kept
+	return bytes, gaps
 }
 
 // retransmitted tells a retransmission filling hole h from the delayed
@@ -375,8 +445,9 @@ func (st *flowState) data(p *analyze.Packet, d int) {
 }
 
 func (ds *dirState) repeat(lo, hi uint64, ts, prev time.Time, rtt time.Duration, tsv segTS) (filled bool) {
+	var belowAck uint64
 	if ds.ackKnown && lo < ds.hiAck {
-		ds.spuriousAtSend += int64(min(hi, ds.hiAck) - lo)
+		belowAck = min(hi, ds.hiAck) - lo
 	}
 	pieces := [2]analyze.Range{{Start: lo, End: hi}}
 	np := 1
@@ -396,13 +467,22 @@ func (ds *dirState) repeat(lo, hi uint64, ts, prev time.Time, rtt time.Duration,
 			np++
 		}
 	}
-	var reorder, late, resent uint64
+	var reorder, late, resent, original uint64
 	for _, pc := range pieces[:np] {
+		o, gaps := ds.unlate(pc.Start, pc.End, ts, tsv)
+		original += o
+		ds.lateGaps -= gaps
 		r, l := ds.fill(pc.Start, pc.End, ts, rtt, tsv)
 		reorder += r
 		late += l
 		resent += pc.Len() - r - l
 	}
+	if original > 0 {
+		ds.filledLateBytes -= int64(original)
+		ds.filledReorder++
+		ds.filledReorderBytes += int64(original)
+	}
+	ds.spuriousAtSend += int64(belowAck - min(belowAck, original))
 	if reorder > 0 {
 		ds.filledReorder++
 		ds.filledReorderBytes += int64(reorder)
@@ -412,7 +492,7 @@ func (ds *dirState) repeat(lo, hi uint64, ts, prev time.Time, rtt time.Duration,
 		ds.filledLateBytes += int64(late)
 	}
 	ds.dupArrivalBytes += int64(resent)
-	if retx := late + resent; retx > 0 {
+	if retx := late + resent - original; retx > 0 {
 		ds.classify(ts, prev, rtt, int64(retx))
 	}
 	return reorder+late > 0

@@ -19,7 +19,8 @@ const (
 
 	keepaliveIdle = time.Second
 
-	maxHoles = 1024
+	maxHoles        = 1024
+	lateFillHorizon = time.Second
 
 	maxResets = 16
 
