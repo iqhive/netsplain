@@ -1,31 +1,16 @@
 package common
 
 import (
-	"bytes"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 )
 
+// captureQoSDisplay runs DisplayQoSResults and returns everything it wrote to
+// stdout, following the pipe-swap pattern from display_enhanced_test.go.
 func captureQoSDisplay(t *testing.T, r TestResult) string {
 	t.Helper()
-	var buf bytes.Buffer
-	stdout := os.Stdout
-	rw, ww, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stdout = ww
-	DisplayQoSResults([]TestResult{r})
-	if err := ww.Close(); err != nil {
-		t.Fatalf("close stdout pipe: %v", err)
-	}
-	os.Stdout = stdout
-	if _, err := buf.ReadFrom(rw); err != nil {
-		t.Fatalf("read stdout pipe: %v", err)
-	}
-	return buf.String()
+	return captureStdoutOf(t, func() { DisplayQoSResults([]TestResult{r}) })
 }
 
 // qoSRowCell scans the rendered table for the row whose metric column equals

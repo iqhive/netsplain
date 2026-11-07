@@ -6,16 +6,33 @@ import (
 	"strings"
 )
 
+// TCPKernelStats is the platform-neutral subset of the kernel's TCP_INFO the
+// TCP Fast Open diagnostics read, on either end of a connection. Fields the
+// running kernel does not report (older kernels return a shorter struct)
+// stay zero. Linux fills it from TCP_INFO, Windows from SIO_TCP_INFO
+// (tcpinfo_sio.go), which reports less: NoSYNData and NoRTOCounts mark the
+// fields it leaves unknown.
 type TCPKernelStats struct {
+	// Source names where the stats came from when it is not Linux's
+	// TCP_INFO ("SIO_TCP_INFO v2" on Windows); empty on Linux.
+	Source string `json:"source,omitempty"`
+	// NoSYNData is set where the platform does not report the TCP Fast
+	// Open outcome (Windows): SYNData, FastOpenClientFail, Options and the
+	// window scales are then unknown, not zero.
+	NoSYNData bool `json:"no_syn_data,omitempty"`
+	// State and CAState are tcpi_state / tcpi_ca_state (Linux numbering:
+	// state 1 = ESTABLISHED, 3 = SYN_RECV; ca_state 4 = Loss).
 	State   uint8 `json:"state"`
 	CAState uint8 `json:"ca_state,omitempty"`
-
+	// Options is tcpi_options; SYNData is its TCPI_OPT_SYN_DATA bit (the
+	// SYN carried data the peer acknowledged / this end accepted).
 	Options uint8 `json:"options"`
 	SYNData bool  `json:"syn_data,omitempty"`
-
+	// SndWScale is the peer's window scale as received, RcvWScale this
+	// end's own (TCP_INFO byte 6).
 	SndWScale uint8 `json:"snd_wscale"`
 	RcvWScale uint8 `json:"rcv_wscale"`
-
+	// FastOpenClientFail is TCP_INFO byte 7 bits 1-2 (active opener only).
 	FastOpenClientFail FastOpenClientFail `json:"fast_open_client_fail,omitempty"`
 
 	RTOUs    uint32 `json:"rto_us,omitempty"`
@@ -40,7 +57,10 @@ type TCPKernelStats struct {
 	TotalRTO           uint16 `json:"total_rto,omitempty"`
 	TotalRTORecoveries uint16 `json:"total_rto_recoveries,omitempty"`
 	TotalRTOTimeMs     uint32 `json:"total_rto_time_ms,omitempty"`
-
+	// NoRTOCounts is set when the kernel predates tcpi_total_rto (Linux
+	// 6.7): TotalRTO, TotalRTORecoveries and TotalRTOTimeMs are then
+	// unknown, not zero, and the stall rules that count RTOs cannot be
+	// applied as they stand.
 	NoRTOCounts bool `json:"no_rto_counts,omitempty"`
 
 	BytesSent     uint64 `json:"bytes_sent,omitempty"`
@@ -62,6 +82,24 @@ type TCPKernelStats struct {
 	ReordSeen  uint32 `json:"reord_seen,omitempty"`
 	DSACKDups  uint32 `json:"dsack_dups,omitempty"`
 	RcvOOOPack uint32 `json:"rcv_ooopack,omitempty"`
+
+	// Windows' own counters (SIO_TCP_INFO), which have no Linux
+	// equivalent of the same meaning: it counts timeout and fast
+	// retransmit episodes rather than retransmitted segments or each RTO.
+	BytesInFlight   uint32 `json:"bytes_in_flight,omitempty"`
+	BytesReordered  uint32 `json:"bytes_reordered,omitempty"`
+	FastRetrans     uint32 `json:"fast_retrans,omitempty"`
+	DupAcksIn       uint32 `json:"dup_acks_in,omitempty"`
+	TimeoutEpisodes uint32 `json:"timeout_episodes,omitempty"`
+	SYNRetrans      uint8  `json:"syn_retrans,omitempty"`
+}
+
+// SegmentCounts reports whether the segment counters (SegsOut, SegsIn,
+// DataSegsOut, DataSegsIn) were reported: Linux's TCP_INFO has them,
+// Windows' SIO_TCP_INFO does not, so a zero there is unknown rather than
+// "nothing arrived".
+func (s *TCPKernelStats) SegmentCounts() bool {
+	return s != nil && s.Source == ""
 }
 
 // RetransRatio is BytesRetrans / BytesSent (0 when nothing was sent).

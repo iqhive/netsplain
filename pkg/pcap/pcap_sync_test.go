@@ -8,10 +8,13 @@ import (
 	"time"
 )
 
+// Sync puts a running rotating capture's packets on disk and names its
+// segments, the open one included, so they can be read before Stop; the
+// files are complete pcaps holding every packet captured so far, in order.
 func TestSyncRotatingCapture(t *testing.T) {
 	dir := t.TempDir()
 	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1 << 10, BudgetBytes: 1 << 20})
-	defer pc.Stop()
+	defer func() { _ = pc.Stop() }()
 
 	var want []uint32
 	check := func(minFiles int) {

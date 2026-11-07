@@ -194,8 +194,11 @@ func withWindows(r TestResult) TestResult {
 	return r
 }
 
+// Window columns appear when a path reports a window. Each cell shows
+// end / peak, zero in flight reads "0 B", and absent windows read "-".
+// A table without window data omits those columns.
 func TestMPQUICWindowColumns(t *testing.T) {
-	_, cols, anyDown := directionColumns(map[TestSize]TestResult{LargeTest: mpquicFixture()})
+	_, cols, _ := directionColumns(map[TestSize]TestResult{LargeTest: mpquicFixture()})
 	if mpquicHasWindow(cols) || len(mpquicPathHeadersFor(false)) != 10 {
 		t.Fatal("the fixture has no windows: no extra columns")
 	}
@@ -205,7 +208,7 @@ func TestMPQUICWindowColumns(t *testing.T) {
 	}
 
 	r := withWindows(mpquicFixture())
-	_, cols, anyDown = directionColumns(map[TestSize]TestResult{LargeTest: r})
+	_, cols, anyDown := directionColumns(map[TestSize]TestResult{LargeTest: r})
 	if !mpquicHasWindow(cols) {
 		t.Fatal("windows not detected")
 	}
@@ -238,7 +241,7 @@ func TestMPQUICWindowColumns(t *testing.T) {
 	}
 
 	r.MPQUIC.ServerFlows[0].CwndBytes, r.MPQUIC.ServerFlows[0].PeakCwndBytes = 28672, 40960
-	_, cols, anyDown = directionColumns(map[TestSize]TestResult{LargeTest: r})
+	_, cols, _ = directionColumns(map[TestSize]TestResult{LargeTest: r})
 	if mpquicServerFlowsHaveWindow(cols) {
 		t.Fatal("an upload server flow's window counted as the sender's")
 	}

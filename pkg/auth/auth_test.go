@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -358,7 +359,11 @@ func TestAuditLoggerSanitizesControlCharacters(t *testing.T) {
 	}
 }
 
+// Audit files must be created with owner-only permissions, even when the path does not exist.
 func TestAuditLogFilePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permission bits on Windows")
+	}
 	logPath := filepath.Join(t.TempDir(), "audit.log")
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("audit log must not exist before the logger creates it (stat err: %v)", err)

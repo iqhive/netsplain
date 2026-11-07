@@ -5,7 +5,6 @@ package pcap
 import (
 	"os"
 	"runtime"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -90,7 +89,7 @@ func TestStatThreadCPU(t *testing.T) {
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	tid := syscall.Gettid()
+	tid := captureThreadID()
 	before, ok := threadCPU(tid)
 	if !ok {
 		if _, err := os.Stat("/proc/self/task"); err != nil {

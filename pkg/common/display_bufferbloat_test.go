@@ -2,7 +2,6 @@ package common
 
 import (
 	"bytes"
-	"os"
 	"testing"
 )
 
@@ -16,15 +15,7 @@ func TestDisplayBufferbloatShowsLoss(t *testing.T) {
 		PacketLoss:                 4.56,
 		LoadedThroughputUplinkMbps: 100,
 	}
-	var buf bytes.Buffer
-	stdout := os.Stdout
-	rw, ww, _ := os.Pipe()
-	os.Stdout = ww
-	DisplayBufferbloatResults([]TestResult{r})
-	_ = ww.Close()
-	os.Stdout = stdout
-	_, _ = buf.ReadFrom(rw)
-	out := buf.String()
+	out := captureStdoutOf(t, func() { DisplayBufferbloatResults([]TestResult{r}) })
 	if !contains(out, "Packet Loss (%)") {
 		t.Fatalf("expected Packet Loss row, got: %s", out)
 	}
@@ -41,15 +32,7 @@ func TestDisplayBufferbloatShowsLossRowWhenZero(t *testing.T) {
 		DownlinkLoadedLossPct: 0,
 		PacketLoss:            0,
 	}
-	var buf bytes.Buffer
-	stdout := os.Stdout
-	rw, ww, _ := os.Pipe()
-	os.Stdout = ww
-	DisplayBufferbloatResults([]TestResult{r})
-	_ = ww.Close()
-	os.Stdout = stdout
-	_, _ = buf.ReadFrom(rw)
-	out := buf.String()
+	out := captureStdoutOf(t, func() { DisplayBufferbloatResults([]TestResult{r}) })
 	if !contains(out, "Packet Loss (%)") {
 		t.Fatalf("expected Packet Loss row, got: %s", out)
 	}

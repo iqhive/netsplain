@@ -1,5 +1,3 @@
-//go:build linux
-
 package pcap
 
 import (
@@ -9,6 +7,8 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
+// ECN codepoints in the two low-order bits of the IPv4 TOS / IPv6 Traffic
+// Class octet (RFC 3168 section 5).
 const (
 	ecnNotECT = 0
 	ecnECT1   = 1
@@ -45,6 +45,7 @@ func (a *ECNAnalyzer) Observe(packet gopacket.Packet) {
 	}
 }
 
+// count tallies one packet by its ECN codepoint.
 func (a *ECNAnalyzer) count(ecn uint8) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

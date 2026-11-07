@@ -1,14 +1,10 @@
-//go:build linux && cgo
+//go:build (cgo && (linux || darwin)) || (windows && (386 || amd64))
 
 package pcap
 
 import (
-	"bytes"
-	"os"
 	"runtime"
-	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
@@ -23,7 +19,7 @@ type pressureSample struct {
 	at      time.Time
 	procCPU time.Duration
 	capCPU  time.Duration
-
+	// recv and drop are libpcap's cumulative counters (mod 2^32).
 	recv, drop uint32
 	cpuOK      bool
 	capCPUOK   bool
@@ -32,7 +28,7 @@ type pressureSample struct {
 
 type pressureMonitor struct {
 	mu      sync.Mutex
-	samples []pressureSample
+	samples []pressureSample // ring, oldest at next once full
 	next    int
 	full    bool
 	quit    chan struct{}
@@ -63,6 +59,7 @@ func startPressureMonitor(sample func() pressureSample) *pressureMonitor {
 	return m
 }
 
+// stop ends the sampling; the samples stay readable. Nil-safe.
 func (m *pressureMonitor) stop() {
 	if m == nil {
 		return
@@ -85,6 +82,9 @@ func (m *pressureMonitor) add(s pressureSample) {
 	m.next = (m.next + 1) % len(m.samples)
 }
 
+// window returns the first sample at or after from and the last at or
+// before to. Taking the samples inside the window rather than around it
+// keeps a neighbouring leg's drops out of this one's count.
 func (m *pressureMonitor) window(from, to time.Time) (a, b pressureSample, ok bool) {
 	if m == nil {
 		return a, b, false
@@ -105,6 +105,9 @@ func (m *pressureMonitor) window(from, to time.Time) (a, b pressureSample, ok bo
 	return a, b, haveA && haveB && b.at.After(a.at)
 }
 
+// CaptureLoad reports what the capture and its process did between from and
+// to (see common.CaptureLoad); ok is false when the window holds fewer than
+// two samples, for example a capture that was not running then.
 func (lc *LiveCapture) CaptureLoad(from, to time.Time) (common.CaptureLoad, bool) {
 	a, b, ok := lc.pressure.window(from, to)
 	if !ok {
@@ -123,50 +126,13 @@ func (lc *LiveCapture) CaptureLoad(from, to time.Time) (common.CaptureLoad, bool
 	return l, true
 }
 
+// pressureSample takes one sample of the running capture.
 func (lc *LiveCapture) pressureSample() pressureSample {
 	s := pressureSample{at: time.Now()}
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err == nil {
-		s.procCPU = time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
-		s.cpuOK = true
-	}
+	s.procCPU, s.cpuOK = processCPU()
 	if tid := lc.loopTID.Load(); tid != 0 {
-		s.capCPU, s.capCPUOK = threadCPU(int(tid))
+		s.capCPU, s.capCPUOK = threadCPU(tid)
 	}
 	s.recv, s.drop, s.statsOK = lc.kernelStats()
 	return s
-}
-
-func threadCPU(tid int) (time.Duration, bool) {
-	dir := "/proc/self/task/" + strconv.Itoa(tid) + "/"
-	if b, err := os.ReadFile(dir + "schedstat"); err == nil {
-		if f := bytes.Fields(b); len(f) > 0 {
-			if ns, err := strconv.ParseInt(string(f[0]), 10, 64); err == nil {
-				return time.Duration(ns), true
-			}
-		}
-	}
-	b, err := os.ReadFile(dir + "stat")
-	if err != nil {
-		return 0, false
-	}
-	return statThreadCPU(b)
-}
-
-func statThreadCPU(b []byte) (time.Duration, bool) {
-	i := bytes.LastIndexByte(b, ')')
-	if i < 0 {
-		return 0, false
-	}
-	f := bytes.Fields(b[i+1:])
-
-	if len(f) < 13 {
-		return 0, false
-	}
-	ut, err1 := strconv.ParseInt(string(f[11]), 10, 64)
-	st, err2 := strconv.ParseInt(string(f[12]), 10, 64)
-	if err1 != nil || err2 != nil {
-		return 0, false
-	}
-	return time.Duration(ut+st) * 10 * time.Millisecond, true
 }

@@ -1,8 +1,6 @@
 package common
 
 import (
-	"bytes"
-	"os"
 	"testing"
 )
 
@@ -34,24 +32,12 @@ func burstPayloadWithState(dscpMatch interface{}, allMatched interface{}, state 
 	return p
 }
 
+// captureEnhancedQoS runs printEnhancedQoSResults and returns everything it
+// wrote to stdout, following the pipe-swap pattern from
+// display_bufferbloat_test.go.
 func captureEnhancedQoS(t *testing.T, r TestResult) string {
 	t.Helper()
-	var buf bytes.Buffer
-	stdout := os.Stdout
-	rw, ww, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stdout = ww
-	printEnhancedQoSResults([]TestResult{r})
-	if err := ww.Close(); err != nil {
-		t.Fatalf("close stdout pipe: %v", err)
-	}
-	os.Stdout = stdout
-	if _, err := buf.ReadFrom(rw); err != nil {
-		t.Fatalf("read stdout pipe: %v", err)
-	}
-	return buf.String()
+	return captureStdoutOf(t, func() { printEnhancedQoSResults([]TestResult{r}) })
 }
 
 func TestFormatDSCPMatchCell(t *testing.T) {

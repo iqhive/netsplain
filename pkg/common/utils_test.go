@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -186,7 +187,11 @@ func TestBytesToMbpsZeroDuration(t *testing.T) {
 	}
 }
 
+// Exported results and newly created parent directories must have owner-only permissions.
 func TestExportResultsToFilePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permission bits on Windows")
+	}
 	dir := t.TempDir()
 	target := filepath.Join(dir, "sub", "results.json")
 

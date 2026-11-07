@@ -9,6 +9,7 @@ import (
 	"time"
 )
 
+// captureStdoutOf runs fn and returns everything it wrote to os.Stdout.
 func captureStdoutOf(t *testing.T, fn func()) string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -17,13 +18,19 @@ func captureStdoutOf(t *testing.T, fn func()) string {
 	if err != nil {
 		t.Fatalf("os.Pipe: %v", err)
 	}
+
+	read := make(chan error, 1)
+	go func() {
+		_, err := buf.ReadFrom(rw)
+		read <- err
+	}()
 	os.Stdout = ww
 	fn()
+	os.Stdout = stdout
 	if err := ww.Close(); err != nil {
 		t.Fatalf("close stdout pipe: %v", err)
 	}
-	os.Stdout = stdout
-	if _, err := buf.ReadFrom(rw); err != nil {
+	if err := <-read; err != nil {
 		t.Fatalf("read stdout pipe: %v", err)
 	}
 	return buf.String()

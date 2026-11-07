@@ -35,6 +35,7 @@ func TestBufferbloatAnalyzer_TCPRetransmitCountsAsLoss(t *testing.T) {
 	}
 }
 
+// Baseline TCP retransmissions must contribute to the loss estimate.
 func TestBufferbloatAnalyzer_BaselineTCPRetransmitCountsAsLoss(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -57,6 +58,8 @@ func TestBufferbloatAnalyzer_BaselineTCPRetransmitCountsAsLoss(t *testing.T) {
 	}
 }
 
+// TCP retransmissions on flows that are not part of the measured test must
+// not count as loss.
 func TestBufferbloatAnalyzer_IgnoresUnrelatedFlows(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -198,6 +201,10 @@ func makePacket(srcIP, dstIP net.IP, proto string, srcPort, dstPort uint16) gopa
 	return gopacket.NewPacket(data, startLayer, gopacket.DecodeOptions{NoCopy: true, Lazy: false})
 }
 
+// Loaded-phase TCP loss uses retransmissions among data segments in the
+// offered direction. Packet-count asymmetry alone is not loss. A one-sided
+// capture reports zero for UDP/QUIC loss because it cannot measure
+// delivery.
 func TestBufferbloatAnalyzer_LoadedLoss(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -250,6 +257,8 @@ func TestBufferbloatAnalyzer_LoadedLoss(t *testing.T) {
 	an2.EndPhase()
 }
 
+// N in-order data segments must give zero loss; one retransmission among N
+// segments must give exactly 100/N percent.
 func TestBufferbloatAnalyzer_InOrderSegmentsAreNotLoss(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -291,6 +300,9 @@ func TestBufferbloatAnalyzer_InOrderSegmentsAreNotLoss(t *testing.T) {
 	}
 }
 
+// A retransmission burst (several already-sent segments resent in order)
+// must be counted in full: the expected sequence must not move backwards
+// when a retransmission is seen.
 func TestBufferbloatAnalyzer_RetransmitBurstCountedInFull(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -313,6 +325,9 @@ func TestBufferbloatAnalyzer_RetransmitBurstCountedInFull(t *testing.T) {
 	}
 }
 
+// Sequence numbers wrap modulo 2^32: a segment whose sequence is "far below"
+// the expected value (more than 2^31 behind) is the continuation past the
+// wrap, not a retransmission, while a segment just below it still is one.
 func TestBufferbloatAnalyzer_SeqWraparound(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -341,6 +356,9 @@ func TestBufferbloatAnalyzer_SeqWraparound(t *testing.T) {
 	}
 }
 
+// Each loaded phase only counts data segments in its offered direction:
+// uplink counts C2S, downlink counts S2C. Segments in the other direction
+// (and empty ACKs) must not enter the ratio.
 func TestBufferbloatAnalyzer_PhaseDirection(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -385,6 +403,9 @@ func TestBufferbloatAnalyzer_PhaseDirection(t *testing.T) {
 	}
 }
 
+// UDP load flows cannot be measured from a one-sided capture: any pattern of
+// UDP traffic on the load port, including a real retransmit-shaped one,
+// must report 0 loss.
 func TestBufferbloatAnalyzer_UDPLoadReportsZero(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")
@@ -437,6 +458,10 @@ func TestPacketCapture_WriteAndStats(t *testing.T) {
 	_, _ = pcapgo.Writer{}, pc
 }
 
+// The automatic client capture keeps headers only. The analyzer must count
+// each segment's wire payload (TCPPayloadLen), not the few bytes captured:
+// otherwise a retransmission's share of the bytes is wrong, and a segment
+// whose captured payload is empty is not counted at all.
 func TestBufferbloatAnalyzer_TruncatedCaptureCountsWireBytes(t *testing.T) {
 	client := net.ParseIP("192.0.2.10")
 	server := net.ParseIP("192.0.2.20")

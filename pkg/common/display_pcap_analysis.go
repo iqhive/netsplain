@@ -91,6 +91,8 @@ func formatPCAPAnalysis(a *PCAPAnalysis, all bool) string {
 	return b.String()
 }
 
+// pcapAnalysisHeader is an analysis's first line: what was analyzed, how
+// many packets and when (local time).
 func pcapAnalysisHeader(a *PCAPAnalysis) string {
 	label := a.Label
 	if label == "" {
@@ -99,7 +101,11 @@ func pcapAnalysisHeader(a *PCAPAnalysis) string {
 	if a.Address != "" {
 		label += " (" + a.Address + ")"
 	}
-	parts := []string{fmt.Sprintf("%d packets", a.Packets)}
+	unit := "packets"
+	if a.Packets == 1 {
+		unit = "packet"
+	}
+	parts := []string{fmt.Sprintf("%d %s", a.Packets, unit)}
 	if !a.FirstPacket.IsZero() && !a.LastPacket.IsZero() {
 		first, last := a.FirstPacket.Local(), a.LastPacket.Local()
 

@@ -1,5 +1,4 @@
-//go:build linux
-
+// Package pcap manages packet capture and packet observations.
 package pcap
 
 import (
@@ -11,6 +10,19 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
+// BufferbloatLossAnalyzer estimates packet loss for the bufferbloat test
+// phases from a one-sided packet capture.
+//
+// Loss model: for TCP flows, loss is the fraction of data segments (segments
+// carrying payload) in the phase's offered direction that were
+// retransmissions, i.e. whose sequence number falls below the next expected
+// sequence number already seen for that flow. The offered direction is
+// client-to-server for the uplink phase, server-to-client for the downlink
+// phase, and either direction of the probe flow for the baseline phase.
+//
+// For UDP and QUIC flows a one-sided capture carries no sequence information
+// the analyzer can interpret, so it cannot measure loss and reports 0 for
+// those phases.
 type BufferbloatLossAnalyzer struct {
 	mu        sync.Mutex
 	clientIP  net.IP
@@ -22,6 +34,10 @@ type BufferbloatLossAnalyzer struct {
 	protoTest string
 	phase     string
 
+	// Per-phase TCP counters cover data-bearing segments in the offered
+	// direction, including retransmissions. Byte counters measure loss share:
+	// TSO/GRO can coalesce original data while retransmissions stay MSS-sized,
+	// so segment counts alone are not comparable.
 	baseData, baseRT   int64
 	dlData, dlRT       int64
 	ulData, ulRT       int64
@@ -29,9 +45,14 @@ type BufferbloatLossAnalyzer struct {
 	dlBytes, dlRTB     int64
 	ulBytes, ulRTB     int64
 
+	// lastSeq maps a TCP flow to the next expected sequence number
+	// (highest observed seq + payload length).
 	lastSeq map[flowKey]uint32
 }
 
+// flowKey identifies one direction of a TCP flow. It is a comparable struct
+// rather than a formatted string: building a string key per segment cost a
+// fmt.Sprintf and two IP formattings in the capture hot path.
 type flowKey struct {
 	src, dst     netip.Addr
 	sport, dport uint16
@@ -177,6 +198,9 @@ func (a *BufferbloatLossAnalyzer) Observe(pkt gopacket.Packet) {
 	}
 }
 
+// flowMatchesPhase reports whether a packet with the given transport protocol
+// and ports belongs to the flow measured in phase: the probe flow (protoTest)
+// during baseline, the load flow (protoLoad) during uplink/downlink.
 func (a *BufferbloatLossAnalyzer) flowMatchesPhase(phase, l4proto string, srcPort, dstPort uint16) bool {
 	onPort := func(port int) bool {
 		return port > 0 && (int(dstPort) == port || int(srcPort) == port)
@@ -200,6 +224,17 @@ func (a *BufferbloatLossAnalyzer) flowMatchesPhase(phase, l4proto string, srcPor
 	return false
 }
 
+// noteTCPSegment records a TCP data segment (sequence number seq, size
+// payload bytes) against its flow and returns
+// how many of its payload bytes were retransmitted: the bytes below the next
+// expected sequence number for the flow (0 for an in-order segment, which
+// starts exactly at the next expected sequence).
+//
+// Comparison is done modulo 2^32 so sequence-number wraparound is handled: a
+// sequence more than 2^31 behind the expected value is treated as a wrap (or
+// a new connection reusing the 4-tuple) rather than a retransmission. The
+// expected sequence never moves backwards, so a burst of retransmissions is
+// counted in full. It must be called with a.mu held.
 func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, size uint32) int64 {
 	src, _ := netip.AddrFromSlice(srcIP)
 	dst, _ := netip.AddrFromSlice(dstIP)
@@ -212,6 +247,8 @@ func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, d
 		return 0
 	}
 
+	// int32 of the modular difference is negative iff seq is behind last by
+	// less than 2^31.
 	var rtBytes int64
 	if int32(seq-last) < 0 {
 		behind := last - seq
@@ -226,6 +263,8 @@ func (a *BufferbloatLossAnalyzer) noteTCPSegment(srcIP, dstIP net.IP, srcPort, d
 	return rtBytes
 }
 
+// lossPct returns the percentage of offered payload bytes that were
+// retransmitted.
 func lossPct(dataBytes, rtBytes int64) float64 {
 	if dataBytes <= 0 {
 		return 0
@@ -233,18 +272,30 @@ func lossPct(dataBytes, rtBytes int64) float64 {
 	return 100.0 * float64(rtBytes) / float64(dataBytes)
 }
 
+// BaselineLossPct reports the baseline-phase loss estimate: the percentage
+// of TCP data segments on the probe flow (either direction) that were
+// retransmissions. It is 0 when the probe protocol is QUIC/UDP, whose loss a
+// one-sided capture cannot measure.
 func (a *BufferbloatLossAnalyzer) BaselineLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return lossPct(a.baseBytes, a.baseRTB)
 }
 
+// DownlinkLossPct reports the downlink-phase loss estimate: the percentage
+// of server-to-client TCP data segments on the load flow that were
+// retransmissions. It is 0 when the load protocol is UDP/QUIC, whose loss a
+// one-sided capture cannot measure.
 func (a *BufferbloatLossAnalyzer) DownlinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return lossPct(a.dlBytes, a.dlRTB)
 }
 
+// UplinkLossPct reports the uplink-phase loss estimate: the percentage of
+// client-to-server TCP data segments on the load flow that were
+// retransmissions. It is 0 when the load protocol is UDP/QUIC, whose loss a
+// one-sided capture cannot measure.
 func (a *BufferbloatLossAnalyzer) UplinkLossPct() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()

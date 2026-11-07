@@ -356,10 +356,13 @@ func TestRingEmptyCaptureLeavesNoFiles(t *testing.T) {
 	}
 }
 
+// Crash safety: while a capture runs, whatever is on disk is a valid pcap
+// up to the last packet written: never half a record, even when the batch
+// is committed mid-flush by large packets.
 func TestRingSegmentOnDiskIsValidMidCapture(t *testing.T) {
 	dir := t.TempDir()
 	pc := startRing(t, dir, RotationConfig{SegmentBytes: 64 << 20, BudgetBytes: 1 << 30})
-	defer pc.Stop()
+	defer func() { _ = pc.Stop() }()
 	for i := 0; i < 400; i++ {
 		capture(t, pc, uint32(i), 9000, testEpoch.Add(time.Duration(i)*time.Millisecond))
 		if i%37 == 0 {
@@ -384,6 +387,7 @@ func TestRingSegmentOnDiskIsValidMidCapture(t *testing.T) {
 	}
 }
 
+// A failed write is cut back to the last whole record.
 func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.pcap")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -391,12 +395,12 @@ func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b recordBatch
-	b.Write([]byte("whole"))
+	_, _ = b.Write([]byte("whole"))
 	if err := b.commit(f); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
-	b.Write([]byte("lost"))
+	_, _ = b.Write([]byte("lost"))
 	if err := b.commit(f); err == nil {
 		t.Fatal("commit to a closed file succeeded")
 	}

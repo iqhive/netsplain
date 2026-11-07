@@ -1,4 +1,4 @@
-//go:build !linux || !cgo
+//go:build !((cgo && (linux || darwin)) || (windows && (386 || amd64)))
 
 package pcap
 

@@ -1,4 +1,4 @@
-//go:build linux && cgo
+//go:build (cgo && (linux || darwin)) || (windows && (386 || amd64))
 
 package pcap
 
@@ -23,6 +23,7 @@ type PacketObserver interface {
 	Observe(packet gopacket.Packet)
 }
 
+// LiveCaptureSupported reports whether this build can capture packets.
 func LiveCaptureSupported() bool { return true }
 
 type LiveCapture struct {
@@ -52,8 +53,13 @@ type LiveCapture struct {
 	lastPacketNs atomic.Int64
 }
 
+// pcapReadTimeout is the libpcap read timeout: the kernel may hold packets
+// back for up to this long before handing them to userspace.
 const pcapReadTimeout = 100 * time.Millisecond
 
+// DeviceName returns the name of the interface the live capture opened, or ""
+// when the capture has not started. It is a build-agnostic accessor so callers
+// do not need to know how the device was selected on each platform.
 func (lc *LiveCapture) DeviceName() string {
 	lc.mutex.RLock()
 	defer lc.mutex.RUnlock()
@@ -81,6 +87,12 @@ func (lc *LiveCapture) AddObserver(obs PacketObserver) {
 	lc.observersMu.Unlock()
 }
 
+// notifyObservers delivers a captured packet to every registered observer
+// and reports whether there was one. The packet is only decoded when
+// someone observes it, and lazily: the automatic capture has no observer
+// and only writes the bytes out. data is a private copy (ReadPacketData),
+// and the observers run on the capture goroutine before the ring takes
+// it, so the packet wraps it without copying.
 func (lc *LiveCapture) notifyObservers(data []byte, ci gopacket.CaptureInfo) bool {
 	lc.observersMu.RLock()
 	observers := lc.observers
@@ -99,6 +111,13 @@ func (lc *LiveCapture) notifyObservers(data []byte, ci gopacket.CaptureInfo) boo
 	return true
 }
 
+// openDevice opens the capture interface: the one that routes to the
+// configured peer when known, otherwise loopback if the filter names a
+// loopback address, otherwise the first non-loopback interface that opens.
+// It returns the handle, the device name and, when none opens, the first
+// candidate's error: the interface that routes to the peer comes first,
+// and the last one tried is often a pseudo-device (dbus, bluetooth) whose
+// error would hide why the real one failed (no permission).
 func (lc *LiveCapture) openDevice() (*pcap.Handle, string, error) {
 	devices, err := pcap.FindAllDevs()
 	if err != nil {
@@ -110,30 +129,35 @@ func (lc *LiveCapture) openDevice() (*pcap.Handle, string, error) {
 		candidates = append(candidates, name)
 	}
 	if filterNeedsLoopback(lc.config.Filter) {
-		candidates = append(candidates, "lo")
+		if lo := loopbackDevice(devices); lo != "" {
+			candidates = append(candidates, lo)
+		}
 	}
 	for _, device := range devices {
-		// Probe individual interfaces for the live link-layer type.
-		if device.Name == "lo" || device.Name == "any" {
+		if isLoopbackDevice(device) || device.Name == "any" {
 			continue
 		}
 		candidates = append(candidates, device.Name)
 	}
 
-	var lastErr error
+	var firstErr error
 	for _, name := range candidates {
 		handle, err := pcap.OpenLive(name, int32(lc.config.snapLen()), true, pcapReadTimeout)
 		if err == nil {
 			return handle, name, nil
 		}
-		lastErr = err
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no capture device found")
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no capture device found")
 	}
-	return nil, "", fmt.Errorf("failed to open any network device: %w", lastErr)
+	return nil, "", fmt.Errorf("failed to open any network device: %w", firstErr)
 }
 
+// deviceForPeer returns the interface owning the kernel-selected source
+// address for peer, including loopback for a local peer, or "" if unknown.
 func deviceForPeer(devices []pcap.Interface, peer string) string {
 	peer = strings.TrimSpace(peer)
 	if peer == "" {
@@ -152,7 +176,7 @@ func deviceForPeer(devices []pcap.Interface, peer string) string {
 		peerIP = ips[0]
 	}
 	if peerIP.IsLoopback() {
-		return "lo"
+		return loopbackDevice(devices)
 	}
 	conn, err := net.Dial("udp", net.JoinHostPort(peerIP.String(), "9"))
 	if err != nil {
@@ -161,13 +185,43 @@ func deviceForPeer(devices []pcap.Interface, peer string) string {
 	local := conn.LocalAddr().(*net.UDPAddr).IP
 	conn.Close()
 	if local.IsLoopback() {
-		return "lo"
+		return loopbackDevice(devices)
 	}
 	for _, device := range devices {
 		for _, addr := range device.Addresses {
 			if addr.IP.Equal(local) {
 				return device.Name
 			}
+		}
+	}
+	return ""
+}
+
+// pcapIfLoopback is PCAP_IF_LOOPBACK in pcap/pcap.h.
+const pcapIfLoopback = 0x1
+
+// isLoopbackDevice reports whether a capture device is the loopback
+// interface: "lo" on Linux, "lo0" on macOS, \Device\NPF_Loopback for
+// Npcap on Windows. libpcap flags it on all three; the address check
+// covers a libpcap that does not.
+func isLoopbackDevice(d pcap.Interface) bool {
+	if d.Flags&pcapIfLoopback != 0 {
+		return true
+	}
+	for _, a := range d.Addresses {
+		if a.IP.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
+// loopbackDevice returns the loopback capture device's name, "" when there
+// is none (Npcap installed without loopback support).
+func loopbackDevice(devices []pcap.Interface) string {
+	for _, d := range devices {
+		if isLoopbackDevice(d) {
+			return d.Name
 		}
 	}
 	return ""
@@ -206,6 +260,8 @@ func (lc *LiveCapture) StartLiveCapture() error {
 	return nil
 }
 
+// closeHandle closes the capture handle once; captureLoop's next read then
+// returns io.EOF and the loop exits.
 func (lc *LiveCapture) closeHandle() {
 	lc.handleOnce.Do(func() {
 		lc.handleMu.Lock()
@@ -217,6 +273,10 @@ func (lc *LiveCapture) closeHandle() {
 	})
 }
 
+// kernelStats returns libpcap's counters for the open handle: packets that
+// passed the filter and packets the kernel dropped because the capture's
+// buffer was full, both since the handle was opened. ok is false once the
+// handle is closed or when libpcap cannot say.
 func (lc *LiveCapture) kernelStats() (received, dropped uint32, ok bool) {
 	lc.handleMu.Lock()
 	defer lc.handleMu.Unlock()
@@ -231,6 +291,9 @@ func (lc *LiveCapture) kernelStats() (received, dropped uint32, ok bool) {
 	return uint32(st.PacketsReceived), uint32(st.PacketsDropped), true
 }
 
+// StopLiveCapture drains pending packets, closes the capture handle and
+// releases the output file. It is safe to call repeatedly. The kernel gets
+// a read timeout to deliver buffered packets before captureLoop exits.
 func (lc *LiveCapture) StopLiveCapture() error {
 	lc.stopOnce.Do(func() {
 		close(lc.stopChan)
@@ -257,6 +320,11 @@ func (lc *LiveCapture) StopLiveCapture() error {
 	return lc.Stop()
 }
 
+// Sync flushes packets through the call time and returns the capture files.
+// Libpcap delivers blocks when full or after a read timeout. Sync waits for
+// a packet stamped after the call, or a read timeout plus margin on quiet
+// links, before flushing the ring. This includes pending data and control
+// records in post-run analysis.
 func (lc *LiveCapture) Sync() ([]string, error) {
 	lc.mutex.RLock()
 	started := lc.started
@@ -267,6 +335,8 @@ func (lc *LiveCapture) Sync() ([]string, error) {
 	return lc.PacketCapture.Sync()
 }
 
+// awaitDelivery returns once captureLoop has recorded a packet stamped at
+// or after since, the loop has exited, or limit has passed.
 func (lc *LiveCapture) awaitDelivery(since time.Time, limit time.Duration) {
 	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
@@ -283,13 +353,20 @@ func (lc *LiveCapture) awaitDelivery(since time.Time, limit time.Duration) {
 	}
 }
 
+// drainTimeout bounds how long StopLiveCapture waits for captureLoop to
+// finish writing after the handle has been closed.
 const drainTimeout = 5 * time.Second
 
 func (lc *LiveCapture) captureLoop() {
 	defer close(lc.loopDone)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	lc.loopTID.Store(int32(syscall.Gettid()))
+	tid := captureThreadID()
+	lc.loopTID.Store(tid)
+	defer func() {
+		lc.loopTID.Store(0)
+		releaseCaptureThread(tid)
+	}()
 	for {
 		data, ci, err := lc.handle.ReadPacketData()
 		if err != nil {
@@ -313,15 +390,24 @@ func (lc *LiveCapture) captureLoop() {
 	}
 }
 
+// captureReadDone reports whether a ReadPacketData error ends the capture:
+// the handle was closed or the source is exhausted.
 func captureReadDone(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EBADF) ||
 		errors.Is(err, pcap.NextErrorNoMorePackets) || strings.Contains(err.Error(), "use of closed file")
 }
 
+// captureReadRetry reports whether a ReadPacketData error is the read
+// timeout or another one worth retrying at once.
 func captureReadRetry(err error) bool {
 	return errors.Is(err, pcap.NextErrorTimeoutExpired) || errors.Is(err, syscall.EAGAIN)
 }
 
+// filterNeedsLoopback reports whether a BPF filter targets the loopback
+// interface: it names "localhost" or has a "host <addr>" clause whose address
+// is a loopback address (127.0.0.0/8 or ::1). Matching is done on parsed
+// addresses, not substrings, so an IPv6 host such as 2001:db8::1 (which
+// contains "::1") is not mistaken for loopback.
 func filterNeedsLoopback(filter string) bool {
 	if filter == "" {
 		return false
@@ -345,6 +431,9 @@ func filterNeedsLoopback(filter string) bool {
 	return false
 }
 
+// GenerateAutoFilter is the pre-TLS-port entry point kept for existing
+// callers; it delegates to GenerateCaptureFilter, which holds the single
+// implementation shared by every platform.
 func GenerateAutoFilter(tcpPort, udpPort, quicPort int, serverAddr string, enabledTests []string) string {
 	return GenerateCaptureFilter(FilterOptions{
 		TCPPort:      tcpPort,

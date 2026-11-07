@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,11 +25,20 @@ func TestMPQUICDefaults(t *testing.T) {
 
 func TestMPQUICValidation(t *testing.T) {
 	ok := newInitConfig(t, map[string]interface{}{"mp-quic": true, "mp-quic-local-addrs": "127.0.0.1, 127.0.0.2"})
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("valid MP-QUIC config rejected: %v", err)
-	}
-	if got := ok.RequestMPQUIC().LocalAddrs; len(got) != 2 || got[1] != "127.0.0.2" {
-		t.Fatalf("local addrs: %v", got)
+	switch multiErr := common.MPQUICMultiAddrSupported(runtime.GOOS, true); {
+	case multiErr != nil:
+
+		if err := ok.Validate(); err == nil || !strings.Contains(err.Error(), multiErr.Error()) {
+			t.Fatalf("two local addresses on %s: got %v, want %v", runtime.GOOS, err, multiErr)
+		}
+
+	default:
+		if err := ok.Validate(); err != nil {
+			t.Fatalf("valid MP-QUIC config rejected: %v", err)
+		}
+		if got := ok.RequestMPQUIC().LocalAddrs; len(got) != 2 || got[1] != "127.0.0.2" {
+			t.Fatalf("local addrs: %v", got)
+		}
 	}
 
 	if err := newInitConfig(t, map[string]interface{}{"mp-quic-scheduler": "bogus"}).Validate(); err != nil {
@@ -87,8 +98,14 @@ func withConfigFileAndArgs(t *testing.T, body string, args []string, fn func()) 
 	fn()
 }
 
+// MP-QUIC can be switched on from netsplain.json alone, under the flag
+// names, and command-line flags override the file.
 func TestMPQUICFromConfigFile(t *testing.T) {
-	const file = `{"mp-quic": true, "mp-quic-local-addrs": "127.0.0.1,127.0.0.2", "mp-quic-scheduler": "min-rtt"}`
+	addrs, wantAddrs := "127.0.0.1,127.0.0.2", []string{"127.0.0.1", "127.0.0.2"}
+	if common.MPQUICMultiAddrSupported(runtime.GOOS, true) != nil {
+		addrs, wantAddrs = "127.0.0.1", []string{"127.0.0.1"}
+	}
+	file := `{"mp-quic": true, "mp-quic-local-addrs": "` + addrs + `", "mp-quic-scheduler": "min-rtt"}`
 
 	withConfigFileAndArgs(t, file, nil, func() {
 		cfg, err := NewConfig()
@@ -99,7 +116,7 @@ func TestMPQUICFromConfigFile(t *testing.T) {
 			t.Fatal(`{"mp-quic": true} in netsplain.json must enable MP-QUIC`)
 		}
 		o := cfg.RequestMPQUIC()
-		if o.Scheduler != common.MPQUICSchedulerMinRTT || len(o.LocalAddrs) != 2 || o.LocalAddrs[0] != "127.0.0.1" || o.LocalAddrs[1] != "127.0.0.2" {
+		if o.Scheduler != common.MPQUICSchedulerMinRTT || !slices.Equal(o.LocalAddrs, wantAddrs) {
 			t.Errorf("file settings not applied: %+v", o)
 		}
 		if o.Port != common.DefaultMPQUICPort || o.MaxPaths != common.DefaultMPQUICMaxPaths {
@@ -107,7 +124,7 @@ func TestMPQUICFromConfigFile(t *testing.T) {
 		}
 
 		req := common.ConfigToTestRequest("127.0.0.1", 0, 0, 0, 0, 0, "", false, false, false, false, false, cfg)
-		if req.MPQUIC.Scheduler != common.MPQUICSchedulerMinRTT || len(req.MPQUIC.LocalAddrs) != 2 {
+		if req.MPQUIC.Scheduler != common.MPQUICSchedulerMinRTT || !slices.Equal(req.MPQUIC.LocalAddrs, wantAddrs) {
 			t.Errorf("request: %+v", req.MPQUIC)
 		}
 	})

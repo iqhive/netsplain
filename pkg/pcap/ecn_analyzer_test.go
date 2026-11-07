@@ -1,5 +1,3 @@
-//go:build linux
-
 package pcap
 
 import (
@@ -9,6 +7,7 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
+// buildIPv4Packet builds a real IPv4/UDP packet with the given TOS octet.
 func buildIPv4Packet(tos uint8) gopacket.Packet {
 	ip := &layers.IPv4{
 		Version:  4,
@@ -26,6 +25,7 @@ func buildIPv4Packet(tos uint8) gopacket.Packet {
 	return gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv4, gopacket.NoCopy)
 }
 
+// buildIPv6Packet builds a real IPv6/UDP packet with the given Traffic Class.
 func buildIPv6Packet(tc uint8) gopacket.Packet {
 	ip := &layers.IPv6{
 		Version:      6,
@@ -43,6 +43,8 @@ func buildIPv6Packet(tc uint8) gopacket.Packet {
 	return gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv6, gopacket.NoCopy)
 }
 
+// TestECNAnalyzerCodepoints checks each RFC 3168 codepoint separately:
+// 01 is ECT(1), 10 is ECT(0), 11 is CE and 00 is Not-ECT.
 func TestECNAnalyzerCodepoints(t *testing.T) {
 	cases := []struct {
 		name string
@@ -79,6 +81,7 @@ func TestECNAnalyzerCodepoints(t *testing.T) {
 	}
 }
 
+// The DSCP bits above the ECN field must not influence the ECN tally.
 func TestECNAnalyzerIgnoresDSCPBits(t *testing.T) {
 	var a ECNAnalyzer
 
