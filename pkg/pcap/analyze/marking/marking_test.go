@@ -104,6 +104,8 @@ func contains(t *testing.T, what, s, sub string) {
 	}
 }
 
+// The negotiation state follows the SYN's and SYN-ACK's ECN flags,
+// classic and AccECN, including a SYN-ACK that mirrors the request.
 func TestNegotiation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -116,6 +118,7 @@ func TestNegotiation(t *testing.T) {
 		{"not requested", noFlags, noFlags, negNotRequested},
 		{"accecn", accECN, analyzetest.Flags(false, true, false), negAccECN},
 		{"accecn answered classic", accECN, ece, negNegotiated},
+		{"accecn answered by an ECN-nonce server", accECN, analyzetest.Flags(true, false, true), negNegotiated},
 		{"accecn reflected", accECN, accECN, negReflected},
 		{"accecn refused", accECN, noFlags, negRefused},
 	} {

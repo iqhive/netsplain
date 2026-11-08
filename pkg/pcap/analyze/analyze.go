@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
@@ -177,6 +178,7 @@ type passStats struct {
 	undecoded                 [decodeResults]int64
 }
 
+// pass reads one Input.
 type pass struct {
 	ctx    context.Context
 	in     Input
@@ -197,6 +199,9 @@ type pass struct {
 	snapLen     int
 	incomplete  bool
 	capNoted    bool
+	// denied is set when a file could not be opened for lack of
+	// permission; one note says how to read them.
+	denied bool
 
 	localNote  string
 	localAddrs []netip.Addr
@@ -255,8 +260,11 @@ func (p *pass) run() error {
 			break
 		}
 	}
+	if p.denied {
+		p.note("%s.", permissionHint)
+	}
 	if len(p.files) == 0 && !p.incomplete {
-		return fmt.Errorf("%s: no file could be read as a capture: %v", p.in.Source, p.notes)
+		return fmt.Errorf("no file could be read as a capture: %s", strings.Join(p.notes, "; "))
 	}
 	return nil
 }

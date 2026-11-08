@@ -28,6 +28,9 @@ func TestSeqArithmetic(t *testing.T) {
 	}
 }
 
+// A flow whose ISN is just below the wrap keeps increasing across 0, and
+// an old retransmission from before the wrap lands below without moving
+// the reference.
 func TestSeqUnwrapAcrossWrap(t *testing.T) {
 	var u analyze.SeqUnwrapper
 	if u.Anchored() {
@@ -51,6 +54,13 @@ func TestSeqUnwrapAcrossWrap(t *testing.T) {
 		if got := u.Unwrap(tc.seq); got != tc.want {
 			t.Errorf("Unwrap(%#x) = %#x, want %#x", tc.seq, got, tc.want)
 		}
+	}
+
+	if got := u.Near(0x400 + 0x70000000); got != base+0x1400+0x70000000 {
+		t.Errorf("Near far ahead = %#x", got)
+	}
+	if got := u.Unwrap(0x500); got != base+0x1500 {
+		t.Errorf("Unwrap after Near = %#x, want %#x", got, base+0x1500)
 	}
 }
 

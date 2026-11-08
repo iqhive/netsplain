@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -201,6 +202,26 @@ func TestResolveDirectory(t *testing.T) {
 	}
 	if _, err := analyze.ResolveInputs(t.TempDir(), time.Time{}, time.Time{}); err == nil {
 		t.Error("an empty directory resolved")
+	}
+}
+
+// An index the user may not read (an automatic capture written by a run
+// under sudo) is reported as such, with the way to read it, and not as
+// something that is not an index.
+func TestResolveUnreadableIndex(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file modes do not deny reads here")
+	}
+	path := filepath.Join(t.TempDir(), "netsplain_client_ipv4_20250101T080000Z-1.index.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	_, err := analyze.ResolveInputs(path, time.Time{}, time.Time{})
+	if err == nil {
+		t.Fatal("an unreadable index resolved")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "could not be read: permission denied") || !strings.Contains(msg, "with sudo") || strings.Count(msg, path) != 1 {
+		t.Errorf("error %q", msg)
 	}
 }
 

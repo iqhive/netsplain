@@ -486,6 +486,9 @@ func TestOptionNotOfferedAtServer(t *testing.T) {
 	}
 }
 
+// An MSS below what the local interface's MTU gives is a clamp on this
+// host. The MTU comes from this host's interfaces, as in a post-run
+// analysis.
 func TestMSSBelowLocalMTU(t *testing.T) {
 	addr, mtu := netip.MustParseAddr("192.0.2.50"), 1500
 	analyzetest.HostInterfaces(t, map[string]int{addr.String(): mtu})
@@ -512,9 +515,12 @@ func TestMSSBelowLocalMTU(t *testing.T) {
 			wantKinds(t, rep, "mss-below-local-mtu")
 			f := finding(t, rep, "mss-below-local-mtu")
 			want := "This host announces MSS " + strconv.Itoa(tc.mss) + " to 203.0.113.50:5201 though its interface MTU " + strconv.Itoa(mtu) +
-				" allows " + strconv.Itoa(mtu-40) + ": an MSS clamp on this host (iptables TCPMSS, a route's advmss) lowers it"
+				" allows " + strconv.Itoa(mtu-40) + ": something on this host lowers it, such as an MSS clamp (iptables TCPMSS), a route's advmss or mtu, or a path MTU the kernel cached for this destination"
 			if f.Summary != want {
 				t.Fatalf("summary %q, want %q", f.Summary, want)
+			}
+			if !strings.HasPrefix(f.FixHint, "run ip route get 203.0.113.50:") {
+				t.Errorf("fix hint %q", f.FixHint)
 			}
 		})
 	}

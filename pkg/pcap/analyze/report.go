@@ -21,6 +21,9 @@ const (
 	windowStartGap = 5 * time.Second
 )
 
+// report builds the capture's PCAPAnalysis from the pass and the
+// analyzers' results (in registry order). single adds the note on what one
+// capture point cannot show.
 func (p *pass) report(env *Env, results []namedResult, single bool) *common.PCAPAnalysis {
 	rep := &common.PCAPAnalysis{
 		Label:       p.in.Label,
@@ -73,7 +76,7 @@ func (p *pass) report(env *Env, results []namedResult, single bool) *common.PCAP
 		})
 		if n := len(findings) - maxFindingsPerAnalyzer; n > 0 {
 			findings = findings[:maxFindingsPerAnalyzer]
-			more := fmt.Sprintf("and %d more findings not listed", n)
+			more := fmt.Sprintf("and %s not listed", plural(int64(n), "more finding", "more findings"))
 			switch {
 			case ar.Summary == "":
 				ar.Summary = more
@@ -119,6 +122,9 @@ func (p *pass) report(env *Env, results []namedResult, single bool) *common.PCAP
 	return rep
 }
 
+// coverageNotes say what the analysis did not see: a window that starts
+// before the capture, records outside the window, records not decoded and
+// flows beyond the table.
 func (p *pass) coverageNotes() []string {
 	var notes []string
 	from := p.opts.From
@@ -159,10 +165,22 @@ func (p *pass) coverageNotes() []string {
 		}
 	}
 	if total > 0 {
-		notes = append(notes, fmt.Sprintf("%d packets were not analyzed: %s.", total, strings.Join(parts, ", ")))
+		were := "were"
+		if total == 1 {
+			were = "was"
+		}
+		notes = append(notes, fmt.Sprintf("%s %s not analyzed: %s.", plural(total, "packet", "packets"), were, strings.Join(parts, ", ")))
 	}
 	if n := p.flows.untracked; n > 0 {
 		notes = append(notes, fmt.Sprintf("The flow table is full (%d flows): %d packets of later flows were not analyzed.", maxFlows, n))
 	}
 	return notes
+}
+
+// plural is "1 packet" or "3 packets".
+func plural(n int64, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }

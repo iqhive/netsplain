@@ -296,6 +296,18 @@ const (
 	negECTSeen = "ect-seen"
 )
 
+// negotiation reads the ECN setup from the SYN's and SYN-ACK's flags.
+//
+// A classic request (RFC 3168) is a SYN with ECE and CWR; the SYN-ACK
+// accepts with ECE alone. A SYN-ACK with both ECE and CWR mirrors the
+// request: RFC 3168 section 6.1.1 says to treat it as a non-ECN setup, as
+// a box reflecting the bits makes it.
+//
+// An AccECN request (RFC 9768) also sets AE. The server answers with one
+// of the AccECN codes (any combination of AE, CWR and ECE but ECE alone and
+// AE with ECE, which are classic ECN answers, the second from a server of
+// the historic ECN nonce, and none, which is no ECN). The code with all
+// three set mirrors the SYN exactly and is taken as reflected.
 func (st *flowState) negotiation() string {
 	if st.flow.Proto != 6 {
 		return ""
@@ -321,6 +333,9 @@ func (st *flowState) negotiation() string {
 		case 0:
 			return negRefused
 		case flagECE:
+			return negNegotiated
+		case flagAE | flagECE:
+
 			return negNegotiated
 		case flagAE | flagCWR | flagECE:
 			return negReflected

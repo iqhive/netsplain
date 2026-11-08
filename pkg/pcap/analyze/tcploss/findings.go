@@ -12,6 +12,7 @@ import (
 	"github.com/iqhive/netsplain/pkg/pcap/analyze"
 )
 
+// Finding kinds.
 const (
 	KindRetransmissions = "tcp-retransmissions"
 	KindRTOStalls       = "tcp-rto-stalls"
@@ -21,6 +22,7 @@ const (
 	KindZeroWindow      = "tcp-zero-window"
 	KindWindowLimited   = "tcp-window-limited"
 	KindCaptureGaps     = "tcp-capture-gaps"
+	KindDroppedHere     = "tcp-dropped-after-capture"
 	KindResetInjected   = "tcp-reset-injected"
 	KindReset           = "tcp-reset"
 )
@@ -103,6 +105,7 @@ type FlowDetail struct {
 	Resets       []ResetDetail     `json:"resets,omitempty"`
 }
 
+// DirectionDetail is one direction of a connection.
 type DirectionDetail struct {
 	From                   string  `json:"from"`
 	Sender                 string  `json:"sender"`
@@ -119,22 +122,29 @@ type DirectionDetail struct {
 	DSACKBytes             int64   `json:"dsack_bytes"`
 	SpuriousAtSendBytes    int64   `json:"spurious_at_send_bytes"`
 	DuplicateBytesReceived int64   `json:"duplicate_bytes_received"`
-	Holes                  int64   `json:"holes"`
-	HoleBytes              int64   `json:"hole_bytes"`
-	HolesDropped           int64   `json:"holes_dropped,omitempty"`
-	FilledReordered        int64   `json:"filled_reordered"`
-	FilledLateBytes        int64   `json:"filled_late_bytes"`
-	CaptureMissedBytes     int64   `json:"capture_missed_bytes"`
-	UnfilledBytes          int64   `json:"unfilled_bytes"`
-	DupACKRuns             int64   `json:"dupack_runs"`
-	MaxDupACKRun           int     `json:"max_dupack_run"`
-	SACKAcks               int64   `json:"sack_acks"`
-	ZeroWindowEvents       int64   `json:"zero_window_events"`
-	ZeroWindowMs           float64 `json:"zero_window_ms"`
-	WindowLimitedMs        float64 `json:"window_limited_ms"`
-	WindowLimitedPct       float64 `json:"window_limited_pct"`
-	TFOSYNDataResentBytes  int64   `json:"tfo_syn_data_resent_bytes"`
-	FIN                    bool    `json:"fin"`
+	// DroppedAfterCaptureBytes are duplicates whose first copy this host
+	// did not keep: its ACKs skipped them and acknowledged the copy
+	// without a D-SACK.
+	DroppedAfterCaptureBytes int64 `json:"dropped_after_capture_bytes,omitempty"`
+	Holes                    int64 `json:"holes"`
+	HoleBytes                int64 `json:"hole_bytes"`
+	HolesDropped             int64 `json:"holes_dropped,omitempty"`
+	FilledReordered          int64 `json:"filled_reordered"`
+	FilledLateBytes          int64 `json:"filled_late_bytes"`
+	CaptureMissedBytes       int64 `json:"capture_missed_bytes"`
+	UnfilledBytes            int64 `json:"unfilled_bytes"`
+	DupACKRuns               int64 `json:"dupack_runs"`
+	MaxDupACKRun             int   `json:"max_dupack_run"`
+	SACKAcks                 int64 `json:"sack_acks"`
+	// SACKBlocksInvalid are SACK blocks outside the data the direction
+	// carried; when they are most of them, D-SACK is not used.
+	SACKBlocksInvalid     int64   `json:"sack_blocks_invalid,omitempty"`
+	ZeroWindowEvents      int64   `json:"zero_window_events"`
+	ZeroWindowMs          float64 `json:"zero_window_ms"`
+	WindowLimitedMs       float64 `json:"window_limited_ms"`
+	WindowLimitedPct      float64 `json:"window_limited_pct"`
+	TFOSYNDataResentBytes int64   `json:"tfo_syn_data_resent_bytes"`
+	FIN                   bool    `json:"fin"`
 }
 
 // ResetDetail is one RST after the handshake.
@@ -160,13 +170,19 @@ type Totals struct {
 	InjectedResets        int   `json:"injected_resets"`
 }
 
+// stats is one direction's (or a group's) figures in Finish.
 type stats struct {
 	dataPkts, dataBytes    int64
+	dataSegs               int64
+	reorderSegs            int64
 	retxBytes, retxSegs    int64
 	fast, rto, probe       int64
 	rtoEvents              int64
 	rtoStall               time.Duration
 	dsack, dupArrival      int64
+	dropped, droppedGaps   int64
+	sackBlocks, sackBad    int64
+	sackForeign            int64
 	reorderPkts            int64
 	lateBytes, lateGaps    int64
 	captureMissed, capGaps int64
@@ -181,6 +197,8 @@ type stats struct {
 func (s *stats) add(o *stats) {
 	s.dataPkts += o.dataPkts
 	s.dataBytes += o.dataBytes
+	s.dataSegs += o.dataSegs
+	s.reorderSegs += o.reorderSegs
 	s.retxBytes += o.retxBytes
 	s.retxSegs += o.retxSegs
 	s.fast += o.fast
@@ -190,6 +208,11 @@ func (s *stats) add(o *stats) {
 	s.rtoStall += o.rtoStall
 	s.dsack += o.dsack
 	s.dupArrival += o.dupArrival
+	s.dropped += o.dropped
+	s.droppedGaps += o.droppedGaps
+	s.sackBlocks += o.sackBlocks
+	s.sackBad += o.sackBad
+	s.sackForeign += o.sackForeign
 	s.reorderPkts += o.reorderPkts
 	s.lateBytes += o.lateBytes
 	s.lateGaps += o.lateGaps
@@ -353,22 +376,34 @@ func (a *Analyzer) Finish(env *analyze.Env) analyze.Result {
 	}
 }
 
+// dirStats are direction d's figures, with locality applied: hole bytes
+// the receiver acknowledged without the capture seeing them were missed by
+// the capture when either end is this host, and are unexplained otherwise.
+// A direction whose SACK blocks mostly lie outside its data has neither
+// D-SACKs nor dropped bytes: they would be read from another sequence
+// space.
 func dirStats(env *analyze.Env, f *analyze.Flow, st *flowState, d int) stats {
 	ds := &st.dir[d]
 	mss := st.segSize(f)
 	s := stats{
-		dataPkts: ds.dataPkts, dataBytes: ds.dataBytes,
+		dataPkts: ds.dataPkts, dataBytes: ds.dataBytes, dataSegs: ceilDiv(ds.dataBytes, int64(mss)),
 		retxBytes: ds.retxBytes, retxSegs: ceilDiv(ds.retxBytes, int64(mss)),
 		fast: ds.fast, rto: ds.rto, probe: ds.probe,
 		rtoEvents: ds.rtoEvents, rtoStall: ds.rtoStall,
-		dsack: ds.dsackBytes, dupArrival: ds.dupArrivalBytes,
-		reorderPkts: ds.filledReorder,
-		lateBytes:   ds.filledLateBytes, lateGaps: ds.lateGaps,
+		dsack: ds.dsackBytes, dupArrival: ds.dupArrivalBytes - ds.droppedAfter,
+		dropped: ds.droppedAfter, droppedGaps: ds.droppedAfterGaps,
+		sackBlocks: ds.sackBlocks, sackBad: ds.sackInvalid,
+		reorderPkts: ds.filledReorder, reorderSegs: ceilDiv(ds.filledReorderBytes, int64(mss)),
+		lateBytes: ds.filledLateBytes, lateGaps: ds.lateGaps,
 		zeroEvents: ds.zeroEvents, zeroTotal: ds.zeroTotal,
 		winLimited: ds.winLimited, active: ds.active,
 		maxRwnd:         ds.maxRwnd,
 		rttUnknownFills: ds.rttUnknownFills,
 		mss:             int64(mss),
+	}
+	if sackForeign(ds) {
+		s.sackForeign = 1
+		s.dsack, s.dropped, s.droppedGaps, s.dupArrival = 0, 0, 0, ds.dupArrivalBytes
 	}
 	if ds.zeroOpen && f.Last.After(ds.zeroSince) {
 		s.zeroTotal += f.Last.Sub(ds.zeroSince)
@@ -377,6 +412,12 @@ func dirStats(env *analyze.Env, f *analyze.Flow, st *flowState, d int) stats {
 		s.captureMissed, s.capGaps = ds.ackedUnseen, ds.ackedUnseenGaps
 	}
 	return s
+}
+
+// sackForeign reports whether most of the receiver's SACK blocks lay
+// outside the direction's data.
+func sackForeign(ds *dirState) bool {
+	return ds.sackBlocks > 0 && ratio(ds.sackInvalid, ds.sackBlocks) > sackForeignShare
 }
 
 // capturedHere reports whether one end of f is this host, so a byte
@@ -391,6 +432,8 @@ func keyFor(env *analyze.Env, f *analyze.Flow, kind string, sender analyze.Local
 	return groupKey{kind: kind, remote: r.Addr(), port: f.Server.Port(), sender: sender, fromClient: fromClient}
 }
 
+// addDirGroups adds one direction to the groups of every kind that
+// applies to its sender.
 func addDirGroups(gs *groups, env *analyze.Env, f *analyze.Flow, st *flowState, fromClient bool, sender analyze.Locality, s *stats) {
 	add := func(kind string, amount float64) {
 		g := gs.get(keyFor(env, f, kind, sender, fromClient), f)
@@ -412,13 +455,16 @@ func addDirGroups(gs *groups, env *analyze.Env, f *analyze.Flow, st *flowState, 
 		add(KindUpstreamLoss, float64(s.lateBytes))
 	}
 	if !local {
-		add(KindReordering, float64(s.reorderPkts))
+		add(KindReordering, float64(s.reorderSegs))
 	}
 	switch {
 	case local:
 		add(KindSpurious, float64(s.dsack))
 	case remote:
 		add(KindSpurious, float64(s.dupArrival))
+		if env.Locality(addrOf(f, !fromClient)) == analyze.LocalityLocal {
+			add(KindDroppedHere, float64(s.dropped))
+		}
 	}
 	add(KindZeroWindow, float64(s.zeroEvents))
 	add(KindCaptureGaps, float64(s.captureMissed))
@@ -517,7 +563,9 @@ func (a *Analyzer) flowDetail(env *analyze.Env, f *analyze.Flow, st *flowState, 
 		}
 		if sender != analyze.LocalityLocal {
 			dd.DuplicateBytesReceived = ds.dupArrivalBytes
+			dd.DroppedAfterCaptureBytes = s.dropped
 		}
+		dd.SACKBlocksInvalid = ds.sackInvalid
 		if !capturedHere(env, f) {
 			dd.UnfilledBytes = ds.ackedUnseen
 		}
@@ -586,6 +634,8 @@ func groupNames(env *analyze.Env, g *group) names {
 	return n
 }
 
+// finding turns a group into its finding; ok is false when the group's
+// figures stay below the kind's threshold.
 func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 	if len(g.affected) == 0 {
 		return common.PCAPFinding{}, false
@@ -599,7 +649,8 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 	case KindRetransmissions:
 		pct := ratio(s.retxBytes, s.dataBytes)
 
-		sev = lossSeverity(ratio(max(0, s.retxBytes-s.dsack), s.dataBytes))
+		dsack := min(s.dsack, s.retxBytes)
+		sev = lossSeverity(ratio(s.retxBytes-dsack, s.dataBytes))
 		amounts := fmt.Sprintf("%s of %s, about %d segments", common.FormatBytes(s.retxBytes), common.FormatBytes(s.dataBytes), s.retxSegs)
 		switch {
 		case n.unknown:
@@ -610,8 +661,12 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 		}
 		fd.Evidence = append(fd.Evidence, fmt.Sprintf("%d fast retransmissions (after duplicate ACKs or SACK), %d after an RTO-like silence of at least 200 ms, %d tail-loss probes or early retransmissions",
 			s.fast, s.rto, s.probe))
-		if s.dsack > 0 {
-			fd.Evidence = append(fd.Evidence, fmt.Sprintf("the receiver reported %s as received twice (D-SACK): those retransmissions were not needed", common.FormatBytes(s.dsack)))
+		if dsack > 0 {
+			fd.Evidence = append(fd.Evidence, fmt.Sprintf("the receiver reported %s as received twice (D-SACK): those retransmissions were not needed", common.FormatBytes(dsack)))
+		}
+		if s.sackForeign > 0 {
+			fd.Evidence = append(fd.Evidence, fmt.Sprintf("%d of %d SACK blocks from %s lay outside the bytes sent: a box on the path changes the sequence numbers without shifting SACK blocks back, so the sender cannot use them, and D-SACK was not used to judge these retransmissions",
+				s.sackBad, s.sackBlocks, n.receiver))
 		}
 		switch {
 		case n.unknown:
@@ -622,7 +677,7 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 		}
 		fd.FixHint = "Compare with the other end's capture to see which segments the path dropped; steady loss at low rates points to a congested or policed link, bursts after RTOs to a shallow queue"
 		fd.Counts = map[string]int64{"retrans_bytes": s.retxBytes, "data_bytes": s.dataBytes, "retrans_mss_segments_est": s.retxSegs,
-			"fast_retrans": s.fast, "rto_retrans": s.rto, "probe_retrans": s.probe, "dsack_bytes": s.dsack}
+			"fast_retrans": s.fast, "rto_retrans": s.rto, "probe_retrans": s.probe, "dsack_bytes": dsack}
 
 	case KindRTOStalls:
 		sev = common.SeverityWarning
@@ -639,9 +694,9 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 			what += fmt.Sprintf(" (%s > %s)", n.sender, n.receiver)
 		}
 		fd.Summary = fmt.Sprintf("%s for %d ms in total: a whole flight of segments, or a retransmission, was lost and TCP waited for its timer.", what, s.rtoStall.Milliseconds())
-		fd.Evidence = append(fd.Evidence, fmt.Sprintf("each retransmission followed at least %d ms (Linux's minimum RTO) and twice the RTT without any data sent", minRTO.Milliseconds()))
-		if s.dsack > 0 {
-			fd.Evidence = append(fd.Evidence, fmt.Sprintf("the receiver reported %s as received twice (D-SACK): some timeouts fired because ACKs were late, not because data was lost", common.FormatBytes(s.dsack)))
+		fd.Evidence = append(fd.Evidence, fmt.Sprintf("each followed a silence of at least the RTT plus %d ms (Linux's shortest retransmission timeout) since the last data sent or ACK received; shorter waits, such as tail-loss probes after about two RTTs, are not counted", minRTO.Milliseconds()))
+		if d := min(s.dsack, s.retxBytes); d > 0 {
+			fd.Evidence = append(fd.Evidence, fmt.Sprintf("the receiver reported %s as received twice (D-SACK): some timeouts fired because ACKs were late, not because data was lost", common.FormatBytes(d)))
 		}
 		fd.Counts = map[string]int64{"rto_events": s.rtoEvents, "rto_retrans": s.rto, "rto_stall_ms": s.rtoStall.Milliseconds()}
 
@@ -658,34 +713,44 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 		fd.Counts = map[string]int64{"lost_bytes": s.lateBytes, "gaps": s.lateGaps, "data_bytes": s.dataBytes}
 
 	case KindReordering:
-		pct := ratio(s.reorderPkts, s.dataPkts)
+
+		pct := ratio(s.reorderSegs, s.dataSegs)
 		switch {
 		case pct >= reorderWarning:
 			sev = common.SeverityWarning
 		case pct >= reorderInfo:
 			sev = common.SeverityInfo
 		}
-		fd.Summary = fmt.Sprintf("%s of %s data packets to %s arrived out of order (%s filled later by the original packet, not a retransmission) on %s: packets are reordered on the path (link aggregation, ECMP or a multipath tunnel); reordering beyond three packets makes TCP retransmit without need.",
-			fmtPct(pct), possessive(n.sender), n.receiver, plural(s.reorderPkts, "gap"), conns)
-		fd.Counts = map[string]int64{"reordered": s.reorderPkts, "data_packets": s.dataPkts}
+		where := "on the path (link aggregation, ECMP or a multipath tunnel) or in this host's receive path (NIC queues, a virtual switch or bridge)"
+		if n.unknown {
+			where = "on the path (link aggregation, ECMP or a multipath tunnel) or in the receive path of the capturing host"
+		}
+		fd.Summary = fmt.Sprintf("%s of %s data segments to %s arrived out of order (about %s, the original after later ones, not a retransmission) on %s: they were reordered before this capture point, %s; reordering beyond three segments makes TCP retransmit without need.",
+			fmtPct(pct), possessive(n.sender), n.receiver, plural(s.reorderSegs, "segment"), conns, where)
+		fd.Evidence = append(fd.Evidence, fmt.Sprintf("counted in MSS-sized segments (%s carried, %d segments), since segmentation offload and GRO put several in one captured packet", common.FormatBytes(s.dataBytes), s.dataSegs))
+		fd.FixHint = fmt.Sprintf("Add a capture at %s (--analyze-pcap-peer) to see whether the segments left it in order; when this capture runs inside a VM or container, one on the host's own interface tells its receive path from the network", n.sender)
+		fd.Counts = map[string]int64{"reordered_segments_est": s.reorderSegs, "reordered_packets": s.reorderPkts, "data_segments_est": s.dataSegs}
 
 	case KindSpurious:
 		switch {
 		case g.key.sender == analyze.LocalityLocal:
-			if s.retxBytes == 0 || ratio(s.dsack, s.retxBytes) < spuriousShare || s.dsack < spuriousSegments*s.mss {
+
+			dsack := min(s.dsack, s.retxBytes)
+			if s.retxBytes == 0 || ratio(dsack, s.retxBytes) < spuriousShare || dsack < spuriousSegments*s.mss {
 				return fd, false
 			}
-			switch pct := ratio(s.dsack, s.dataBytes); {
+
+			switch pct := ratio(dsack, s.dataBytes); {
 			case pct >= dupArrivalWarning:
 				sev = common.SeverityWarning
 			case pct >= dupArrivalInfo:
 				sev = common.SeverityInfo
 			}
 			fd.Summary = fmt.Sprintf("%s of this host's retransmissions to %s were unnecessary: %s already had the data (D-SACK) on %s.",
-				fmtPct(ratio(s.dsack, s.retxBytes)), n.peer, n.peer, conns)
-			fd.Evidence = append(fd.Evidence, fmt.Sprintf("%s reported %s as received twice of %s retransmitted", n.peer, common.FormatBytes(s.dsack), common.FormatBytes(s.retxBytes)))
+				fmtPct(ratio(dsack, s.retxBytes)), n.peer, n.peer, conns)
+			fd.Evidence = append(fd.Evidence, fmt.Sprintf("%s reported %s as received twice of %s retransmitted", n.peer, common.FormatBytes(dsack), common.FormatBytes(s.retxBytes)))
 			fd.FixHint = "After RTOs this means ACKs are delayed or lost on the way back; with reordering, the reordering itself"
-			fd.Counts = map[string]int64{"dsack_bytes": s.dsack, "retrans_bytes": s.retxBytes}
+			fd.Counts = map[string]int64{"dsack_bytes": dsack, "retrans_bytes": s.retxBytes}
 
 		default:
 			pct := ratio(s.dupArrival, s.dataBytes)
@@ -697,8 +762,27 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 			}
 			fd.Summary = fmt.Sprintf("This host received %s (%s) from %s twice on %s: %s resent data that had arrived, because reordering on the path set off fast retransmissions, its timers fire early, or this host's ACKs are lost or late on the way back.",
 				common.FormatBytes(s.dupArrival), fmtPct(pct), n.peer, conns, n.peer)
+			if s.sackBlocks == 0 {
+				fd.Evidence = append(fd.Evidence, "without SACK, this host's ACKs cannot show whether it kept the first copies: if it dropped them after the capture point, those resends were needed")
+			}
 			fd.Counts = map[string]int64{"duplicate_bytes": s.dupArrival, "data_bytes": s.dataBytes}
 		}
+
+	case KindDroppedHere:
+		pct := ratio(s.dropped, s.dataBytes)
+		switch {
+		case pct >= dupArrivalWarning:
+			sev = common.SeverityWarning
+		case pct >= dupArrivalInfo:
+			sev = common.SeverityInfo
+		}
+		fd.Summary = fmt.Sprintf("This host dropped %s (%s) of what %s sent it after the capture saw it arrive, in %s on %s: %s had to resend it, so the loss is inside this host, not on the path.",
+			common.FormatBytes(s.dropped), fmtPct(pct), n.peer, plural(s.droppedGaps, "range"), conns, n.peer)
+		fd.Evidence = append(fd.Evidence,
+			"this host's ACKs and SACK blocks left those bytes out while covering data that arrived after them, and it acknowledged the resent copy without a D-SACK: the copy was new to it",
+			"drops between the capture point and the socket (receive-queue pruning, a full backlog, out-of-order queue drops, a netfilter INPUT rule) show nowhere else in a capture")
+		fd.FixHint = "On Linux, check nstat -az TcpExtTCPRcvQDrop TcpExtTCPBacklogDrop TcpExtTCPOFODrop TcpExtPruneCalled TcpExtRcvPruned, raise net.ipv4.tcp_rmem and net.core.rmem_max, and check the drop counters of INPUT rules"
+		fd.Counts = map[string]int64{"dropped_bytes": s.dropped, "ranges": s.droppedGaps, "data_bytes": s.dataBytes}
 
 	case KindZeroWindow:
 		sev = common.SeverityInfo
@@ -777,7 +861,7 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 	}
 	fd.Severity = sev
 	if n.unknown && g.key.kind != KindResetInjected {
-		fd.Evidence = append(fd.Evidence, "which end captured is unknown (pass --analyze-pcap-local)")
+		fd.Evidence = append(fd.Evidence, analyze.UnknownSideEvidence)
 	}
 	fd.Flows = g.flowIDs()
 	if l := g.label(); l != "" {
@@ -924,13 +1008,8 @@ func ratio(a, b int64) float64 {
 	return float64(a) / float64(b)
 }
 
-func fmtPct(share float64) string {
-	p := 100 * share
-	if p < 10 {
-		return fmt.Sprintf("%.2f%%", p)
-	}
-	return fmt.Sprintf("%.1f%%", p)
-}
+// fmtPct formats a share as a percentage, as every analyzer does.
+func fmtPct(share float64) string { return analyze.FormatPercent(share) }
 
 // plural is "1 gap" or "3 gaps".
 func plural(n int64, one string) string {

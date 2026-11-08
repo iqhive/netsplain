@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,8 @@ func TestReportFindings(t *testing.T) {
 	}
 }
 
+// The report's JSON uses the documented snake_case names and survives a
+// round trip (an export file read back).
 func TestReportJSON(t *testing.T) {
 	rep := analyzetest.Run(t, smallCapture(t), analyze.Options{From: analyzetest.DefaultStart},
 		factory("a", analyze.Result{Detail: []int{1, 2}, Findings: []common.PCAPFinding{{Kind: "k", Severity: common.SeverityWarning, Summary: "s"}}}, 0))
@@ -131,7 +134,8 @@ func TestReportJSON(t *testing.T) {
 	if back.Packets != rep.Packets || string(back.Analyzers[0].Detail) != "[1,2]" || back.Findings[0].Analyzer != "a" || !back.FirstPacket.Equal(rep.FirstPacket) {
 		t.Fatalf("round trip: %+v", back)
 	}
-	if rep.Packets != 23 || rep.Decoded != 23 || rep.Flows != 1 || rep.Bytes == 0 || rep.AnalysisMs <= 0 {
+
+	if rep.Packets != 23 || rep.Decoded != 23 || rep.Flows != 1 || rep.Bytes == 0 || rep.AnalysisMs < 0 || (runtime.GOOS != "windows" && rep.AnalysisMs == 0) {
 		t.Fatalf("counts: %+v", rep)
 	}
 }

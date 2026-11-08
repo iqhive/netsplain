@@ -4,6 +4,7 @@ package udpseq
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -243,12 +244,16 @@ type StreamDetail struct {
 	Lossy     bool        `json:"lossy,omitempty"`
 }
 
+// DelayDetail are capture time minus send stamp quantiles, relative to the
+// stream's smallest (so clock offset cancels). Base is that smallest raw
+// value, which includes the clock offset between the sender and the
+// capture, so it is not comparable with the others.
 type DelayDetail struct {
-	Min float64 `json:"min"`
-	P50 float64 `json:"p50"`
-	P95 float64 `json:"p95"`
-	P99 float64 `json:"p99"`
-	Max float64 `json:"max"`
+	Base float64 `json:"base"`
+	P50  float64 `json:"p50"`
+	P95  float64 `json:"p95"`
+	P99  float64 `json:"p99"`
+	Max  float64 `json:"max"`
 }
 
 // groupKey is what one finding covers.
@@ -382,6 +387,8 @@ func (a *Analyzer) Finish(env *analyze.Env) analyze.Result {
 	return analyze.Result{Summary: summary, Findings: findings, Detail: det}
 }
 
+// streamDetail judges one stream: the range of sequence numbers the sender
+// is known to have sent, and how many of them arrived.
 func streamDetail(env *analyze.Env, f *analyze.Flow, s *stream, gi, gens int, fromClient bool, sender analyze.Locality, excl string) StreamDetail {
 	lo, hi := s.min, s.max
 	if lo > 0 && (gi > 0 || s.first.Sub(env.First) >= startSlack) {
@@ -410,11 +417,11 @@ func streamDetail(env *analyze.Env, f *analyze.Flow, s *stream, gi, gens int, fr
 	if s.delay.N() > 0 {
 		m := s.delay.Min()
 		sd.DelayMs = DelayDetail{
-			Min: round(m),
-			P50: round(s.delay.Quantile(0.5) - m),
-			P95: round(s.delay.Quantile(0.95) - m),
-			P99: round(s.delay.Quantile(0.99) - m),
-			Max: round(s.delay.Max() - m),
+			Base: round(m),
+			P50:  round(s.delay.Quantile(0.5) - m),
+			P95:  round(s.delay.Quantile(0.95) - m),
+			P99:  round(s.delay.Quantile(0.99) - m),
+			Max:  round(s.delay.Max() - m),
 		}
 	}
 	return sd
@@ -516,22 +523,24 @@ func (g *group) finding(env *analyze.Env) (common.PCAPFinding, bool) {
 		case p95 >= queueInfo:
 			sev = common.SeverityInfo
 		}
-		towards := "towards this host"
+		to := "this host"
 		if n.unknown {
-			towards = "towards " + n.receiver
+			to = n.receiver
 		}
-		fd.Summary = fmt.Sprintf("Datagrams from %s took up to %.0f ms (95th percentile %.0f ms) longer than the flow's fastest: a queue on the path %s fills under load (bufferbloat).",
-			n.sender, g.maxDelay, g.p95, towards)
-		fd.Evidence = append(fd.Evidence, fmt.Sprintf("delays are this capture's time minus %s's send stamp; only differences from the stream's fastest datagram are used, so the two clocks' offset cancels", possessive(n.sender)))
-		fd.FixHint = "Enable smart queue management (fq_codel or cake) with a shaper just below the link rate on the bottleneck"
-		fd.Counts = map[string]int64{"p95_ms": int64(g.p95), "max_ms": int64(g.maxDelay)}
+		fd.Summary = fmt.Sprintf("Datagrams from %s took up to %.0f ms (95th percentile %.0f ms) longer than the flow's fastest: a queue between the sender's application and %s (the sender's socket buffer or qdisc, or the path) fills under load.",
+			n.sender, g.maxDelay, g.p95, to)
+		fd.Evidence = append(fd.Evidence,
+			fmt.Sprintf("delays are this capture's time minus %s send stamp; only differences from the stream's fastest datagram are used, so the two clocks' offset cancels", possessive(n.sender)),
+			"the sender stamps a datagram before its own socket buffer and qdisc, so one capture cannot separate the sender's queueing from the path's")
+		fd.FixHint = fmt.Sprintf("Add %s capture (--analyze-pcap-peer) to separate its own send delay from the path's; for a queue on the path, enable smart queue management (fq_codel or cake) with a shaper just below the link rate on the bottleneck", possessive(n.sender))
+		fd.Counts = map[string]int64{"p95_ms": int64(math.Round(g.p95)), "max_ms": int64(math.Round(g.maxDelay))}
 
 	case KindHostSendDelay:
 		if time.Duration(g.p95*float64(time.Millisecond)) >= sendDelayInfo {
 			sev = common.SeverityInfo
 		}
 		fd.Summary = fmt.Sprintf("This host held datagrams for %s up to %.0f ms (95th percentile %.0f ms) between stamping and the capture point (socket send buffer or qdisc).", n.peer, g.maxDelay, g.p95)
-		fd.Counts = map[string]int64{"p95_ms": int64(g.p95), "max_ms": int64(g.maxDelay)}
+		fd.Counts = map[string]int64{"p95_ms": int64(math.Round(g.p95)), "max_ms": int64(math.Round(g.maxDelay))}
 	}
 	if sev == "" {
 		return fd, false

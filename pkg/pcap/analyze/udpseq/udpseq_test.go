@@ -77,7 +77,7 @@ func TestUDPSeq(t *testing.T) {
 			checks: func(t *testing.T, rep *common.PCAPAnalysis, det udpseq.Detail) {
 				s := det.Streams[0]
 				if s.From != "server" || s.Sender != "remote" || s.Expected != 1000 || s.Received != 1000 || s.Missing != 0 ||
-					s.BoundedBy != "end-record" || s.DelayMs.Min != 37 || s.DelayMs.P95 != 0 {
+					s.BoundedBy != "end-record" || s.DelayMs.Base != 37 || s.DelayMs.P95 != 0 {
 					t.Errorf("stream %+v", s)
 				}
 			},
@@ -184,10 +184,12 @@ func TestUDPSeq(t *testing.T) {
 			kinds: []string{udpseq.KindQueueing},
 			checks: func(t *testing.T, rep *common.PCAPAnalysis, det udpseq.Detail) {
 				f := analyzetest.Finding(rep, udpseq.KindQueueing)
-				if f.Severity != common.SeverityWarning || f.Summary != "Datagrams from 203.0.113.50:5201 took up to 149 ms (95th percentile 142 ms) longer than the flow's fastest: a queue on the path towards this host fills under load (bufferbloat)." {
+				if f.Severity != common.SeverityWarning || f.Summary != "Datagrams from 203.0.113.50:5201 took up to 149 ms (95th percentile 142 ms) longer than the flow's fastest: a queue between the sender's application and this host (the sender's socket buffer or qdisc, or the path) fills under load." ||
+					!strings.HasPrefix(f.Evidence[0], "delays are this capture's time minus 203.0.113.50:5201's send stamp;") ||
+					f.Counts["p95_ms"] != 142 || f.Counts["max_ms"] != 149 {
 					t.Errorf("finding %+v", f)
 				}
-				if s := det.Streams[0]; s.DelayMs.Min != 38 || s.DelayMs.Max != 149 {
+				if s := det.Streams[0]; s.DelayMs.Base != 38 || s.DelayMs.Max != 149 {
 					t.Errorf("stream delays %+v", s.DelayMs)
 				}
 			},

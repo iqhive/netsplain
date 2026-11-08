@@ -89,6 +89,57 @@ func (h *holdBack) release() {
 	h.c.Write(s)
 }
 
+// tailLoss sends one flight on a 150 ms path whose last segment's ACK is
+// late, so the sender probes it after 2*RTT + 2 ms, as Linux's tail-loss
+// probe does. With rto the probe gets no answer either and the timer
+// resends the segment once more, an RTO after the probe.
+func tailLoss(c *analyzetest.Capture, rto bool) {
+	const long = 150 * time.Millisecond
+	conn := analyzetest.NewTCP(c, c, client4, server4, analyzetest.Step(10*time.Microsecond))
+	conn.SYN(0)
+	c.Advance(long)
+	conn.SYNACK(false)
+	conn.ACK(true)
+	rels := burst(conn, true, 10)
+	c.Advance(long)
+	conn.AckTo(false, rels[9])
+	c.Advance(long + 2*time.Millisecond)
+	conn.Resend(true, rels[9], seg)
+	if rto {
+		c.Advance(400 * time.Millisecond)
+		conn.Resend(true, rels[9], seg)
+	}
+	c.Advance(long)
+	conn.AckTo(false, conn.Next(true))
+}
+
+// hostDrop is a download in which this host's stack drops a segment the
+// capture saw arrive, twice: its ACKs stop below the segment while they
+// SACK what followed, and the server resends it. With dsack this host
+// reports the resent copy as a duplicate instead, so it had kept the
+// segment after all.
+func hostDrop(c *analyzetest.Capture, dsack bool) {
+	conn := analyzetest.NewTCP(c, c, client4, server4)
+	handshake(c, conn, 0)
+	for range 2 {
+		send(conn, false, 40)
+		rel := conn.Data(false, seg)
+		for range 3 {
+			conn.Data(false, seg)
+			conn.AckTo(true, rel, analyzetest.SACK([2]uint32{rel + seg, conn.Next(false)}))
+		}
+		c.Advance(rtt)
+		conn.Resend(false, rel, seg)
+		switch {
+		case dsack:
+			conn.ACK(true, analyzetest.SACK([2]uint32{rel, rel + seg}))
+
+		default:
+			conn.ACK(true)
+		}
+	}
+}
+
 func dir(t *testing.T, fd tcploss.FlowDetail, from string) tcploss.DirectionDetail {
 	t.Helper()
 	for _, d := range fd.Directions {
@@ -107,7 +158,7 @@ func TestTCPLoss(t *testing.T) {
 		opts   []analyzetest.Option
 		local  []netip.Addr
 		build  func(c *analyzetest.Capture)
-		kinds  []string
+		kinds  []string // exactly these finding kinds, in report order
 		checks func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail)
 	}{
 		{
@@ -180,6 +231,81 @@ func TestTCPLoss(t *testing.T) {
 				}
 				up := dir(t, det.Flows[0], "client")
 				if up.RTORetrans != 1 || up.RTOEvents != 1 || up.FastRetrans != 0 || up.RTOStallMs < 300 || up.RTOStallMs > 301 {
+					t.Errorf("upload %+v", up)
+				}
+			},
+		},
+		{
+			name:  "tail-loss probe on a 150 ms path is not an RTO",
+			build: func(c *analyzetest.Capture) { tailLoss(c, false) },
+			kinds: []string{tcploss.KindRetransmissions},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				if up := dir(t, det.Flows[0], "client"); up.ProbeRetrans != 1 || up.RTORetrans != 0 || up.RTOEvents != 0 {
+					t.Errorf("upload %+v", up)
+				}
+			},
+		},
+		{
+			name: "tail-loss probe on a loaded path is not an RTO",
+			build: func(c *analyzetest.Capture) {
+				conn := analyzetest.NewTCP(c, c, client4, server4, analyzetest.Step(10*time.Microsecond))
+				handshake(c, conn, 0)
+				rels := burst(conn, true, 10)
+				c.Advance(150 * time.Millisecond)
+				conn.AckTo(false, rels[5])
+				c.Advance(300 * time.Millisecond)
+				conn.Resend(true, rels[9], seg)
+				c.Advance(150 * time.Millisecond)
+				conn.AckTo(false, conn.Next(true))
+			},
+			kinds: []string{tcploss.KindRetransmissions},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				if up := dir(t, det.Flows[0], "client"); up.ProbeRetrans != 1 || up.RTORetrans != 0 || up.RTOEvents != 0 {
+					t.Errorf("upload %+v", up)
+				}
+			},
+		},
+		{
+			name:  "RTO after a tail-loss probe on a 150 ms path",
+			build: func(c *analyzetest.Capture) { tailLoss(c, true) },
+			kinds: []string{tcploss.KindRetransmissions, tcploss.KindRTOStalls},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				f := analyzetest.Finding(rep, tcploss.KindRTOStalls)
+				if !strings.HasPrefix(f.Summary, "1 retransmission timeout stalled 1 connection to 203.0.113.50:5201 for 400 ms in total") {
+					t.Errorf("finding %+v", f)
+				}
+				if up := dir(t, det.Flows[0], "client"); up.ProbeRetrans != 1 || up.RTORetrans != 1 || up.RTOEvents != 1 {
+					t.Errorf("upload %+v", up)
+				}
+			},
+		},
+		{
+			name: "SACK blocks in another sequence space are not D-SACKs",
+			build: func(c *analyzetest.Capture) {
+				const off = 0x90000000
+				conn := analyzetest.NewTCP(c, c, client4, server4)
+				handshake(c, conn, 0)
+				for range 2 {
+					rels := burst(conn, true, 50)
+					lost, next := rels[10], conn.Next(true)
+					conn.AckTo(false, lost)
+					for range 3 {
+						conn.AckTo(false, lost, analyzetest.SACK([2]uint32{lost + seg + off, next + off}))
+					}
+					conn.Resend(true, lost, seg)
+					conn.AckTo(false, next)
+				}
+			},
+			kinds: []string{tcploss.KindRetransmissions},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				f := analyzetest.Finding(rep, tcploss.KindRetransmissions)
+				if f.Severity != common.SeverityWarning || f.Counts["dsack_bytes"] != 0 ||
+					!slices.ContainsFunc(f.Evidence, func(e string) bool {
+						return strings.HasPrefix(e, "6 of 6 SACK blocks from 203.0.113.50:5201 lay outside the bytes sent")
+					}) {
+					t.Errorf("finding %+v", f)
+				}
+				if up := dir(t, det.Flows[0], "client"); up.DSACKBytes != 0 || up.SACKBlocksInvalid != 6 || up.FastRetrans != 2 {
 					t.Errorf("upload %+v", up)
 				}
 			},
@@ -282,11 +408,36 @@ func TestTCPLoss(t *testing.T) {
 			kinds: []string{tcploss.KindReordering},
 			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
 				f := analyzetest.Finding(rep, tcploss.KindReordering)
-				if f.Severity != common.SeverityWarning || !strings.HasPrefix(f.Summary, "2.00% of 203.0.113.50:5201's data packets to this host arrived out of order (1 gap filled later by the original packet, not a retransmission)") {
+				if f.Severity != common.SeverityWarning || !strings.HasPrefix(f.Summary, "2.00% of 203.0.113.50:5201's data segments to this host arrived out of order (about 1 segment, the original after later ones, not a retransmission)") {
 					t.Errorf("finding %+v", f)
 				}
 				if down := dir(t, det.Flows[0], "server"); down.FilledReordered != 1 || down.FilledLateBytes != 0 || down.RetransBytes != 0 {
 					t.Errorf("download %+v", down)
+				}
+			},
+		},
+		{
+			name: "reordering under GRO is counted per segment",
+			build: func(c *analyzetest.Capture) {
+				conn := analyzetest.NewTCP(c, c, client4, server4, analyzetest.Timestamps(false))
+				handshake(c, conn, 0)
+				for range 10 {
+					conn.Data(false, 44*1460)
+				}
+				late := conn.Lose(false, 1460)
+				for range 10 {
+					conn.Data(false, 44*1460)
+				}
+				c.Advance(rtt / 4)
+				conn.Resend(false, late, 1460)
+				conn.ACK(true)
+			},
+			kinds: []string{tcploss.KindReordering},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				f := analyzetest.Finding(rep, tcploss.KindReordering)
+				if f.Severity != common.SeverityInfo || f.Counts["data_segments_est"] != 881 ||
+					!strings.HasPrefix(f.Summary, "0.11% of 203.0.113.50:5201's data segments to this host arrived out of order") {
+					t.Errorf("finding %+v", f)
 				}
 			},
 		},
@@ -340,6 +491,32 @@ func TestTCPLoss(t *testing.T) {
 			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
 				down := dir(t, det.Flows[0], "server")
 				if down.FilledLateBytes != 0 || down.FilledReordered != 1 || down.RetransBytes != seg || down.DuplicateBytesReceived != seg {
+					t.Errorf("download %+v", down)
+				}
+			},
+		},
+		{
+			name:  "segment this host dropped after the capture point",
+			build: func(c *analyzetest.Capture) { hostDrop(c, false) },
+			kinds: []string{tcploss.KindDroppedHere},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				f := analyzetest.Finding(rep, tcploss.KindDroppedHere)
+				if f.Severity != common.SeverityWarning ||
+					!strings.HasPrefix(f.Summary, "This host dropped 2.83 KB (2.27%) of what 203.0.113.50:5201 sent it after the capture saw it arrive, in 2 ranges on 1 connection") ||
+					!strings.Contains(f.FixHint, "TcpExtTCPRcvQDrop") {
+					t.Errorf("finding %+v", f)
+				}
+				if down := dir(t, det.Flows[0], "server"); down.DroppedAfterCaptureBytes != 2*seg || down.DuplicateBytesReceived != 2*seg || down.FastRetrans != 2 {
+					t.Errorf("download %+v", down)
+				}
+			},
+		},
+		{
+			name:  "a copy this host D-SACKs was a spurious retransmission",
+			build: func(c *analyzetest.Capture) { hostDrop(c, true) },
+			kinds: []string{tcploss.KindSpurious},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				if down := dir(t, det.Flows[0], "server"); down.DroppedAfterCaptureBytes != 0 || down.DuplicateBytesReceived != 2*seg || down.DSACKBytes != 2*seg {
 					t.Errorf("download %+v", down)
 				}
 			},

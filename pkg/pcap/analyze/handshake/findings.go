@@ -751,6 +751,12 @@ func joinAnd(s []string) string {
 	return strings.Join(s[:len(s)-1], ", ") + " and " + s[len(s)-1]
 }
 
+// mssBelowLocalMTU reports MSS values this host announced below what its
+// interface MTU allows: something on this host lowers them. On Linux the
+// advertised MSS follows the route's MTU, and that includes a path MTU the
+// kernel cached for the destination from an ICMP Fragmentation Needed or
+// Packet Too Big (netsplain's own MTU test can teach it one), so a lower
+// MSS is not necessarily a clamp.
 func mssBelowLocalMTU(env *analyze.Env, attempts []*attempt) []common.PCAPFinding {
 	type key struct {
 		local netip.Addr
@@ -759,11 +765,12 @@ func mssBelowLocalMTU(env *analyze.Env, attempts []*attempt) []common.PCAPFindin
 	type clamp struct {
 		mtu, expected int
 		peers         []string
+		peerAddrs     []netip.Addr
 		flows         []string
 	}
 	clamps := map[key]*clamp{}
 	var order []key
-	note := func(c *attempt, local netip.Addr, peer string, mss int) {
+	note := func(c *attempt, local, peerAddr netip.Addr, peer string, mss int) {
 		mtu := env.LocalMTU(local)
 		if mtu <= 0 || mss <= 0 {
 			return
@@ -785,15 +792,18 @@ func mssBelowLocalMTU(env *analyze.Env, attempts []*attempt) []common.PCAPFindin
 		if !slices.Contains(cl.peers, peer) {
 			cl.peers = append(cl.peers, peer)
 		}
+		if !slices.Contains(cl.peerAddrs, peerAddr) {
+			cl.peerAddrs = append(cl.peerAddrs, peerAddr)
+		}
 		cl.flows = append(cl.flows, c.flow.ID)
 	}
 	for _, c := range attempts {
 		f := c.flow
 		if env.SenderLocality(f, true) == analyze.LocalityLocal {
-			note(c, f.Client.Addr(), f.Server.String(), c.synOpts.MSS)
+			note(c, f.Client.Addr(), f.Server.Addr(), f.Server.String(), c.synOpts.MSS)
 		}
 		if c.synackSeen && env.SenderLocality(f, false) == analyze.LocalityLocal {
-			note(c, f.Server.Addr(), f.Client.Addr().String(), c.synackOpts.MSS)
+			note(c, f.Server.Addr(), f.Client.Addr(), f.Client.Addr().String(), c.synackOpts.MSS)
 		}
 	}
 	var out []common.PCAPFinding
@@ -807,12 +817,15 @@ func mssBelowLocalMTU(env *analyze.Env, attempts []*attempt) []common.PCAPFindin
 		}
 		out = append(out, common.PCAPFinding{
 			Kind: "mss-below-local-mtu", Severity: common.SeverityInfo, Peer: peer,
-			Summary: fmt.Sprintf("This host announces MSS %d to %s though its interface MTU %d allows %d: an MSS clamp on this host (iptables TCPMSS, a route's advmss) lowers it",
+			Summary: fmt.Sprintf("This host announces MSS %d to %s though its interface MTU %d allows %d: something on this host lowers it, such as an MSS clamp (iptables TCPMSS), a route's advmss or mtu, or a path MTU the kernel cached for this destination",
 				k.mss, to, cl.mtu, cl.expected),
-			Evidence: []string{fmt.Sprintf("the interface holding %s has MTU %d", k.local, cl.mtu)},
-			Counts:   map[string]int64{"mss": int64(k.mss), "mtu": int64(cl.mtu), "connections": int64(len(cl.flows))},
-			Flows:    cl.flows,
-			FixHint:  "check iptables -t mangle for TCPMSS rules and ip route for advmss or mtu on the route",
+			Evidence: []string{
+				fmt.Sprintf("the interface holding %s has MTU %d", k.local, cl.mtu),
+				"one capture cannot tell these apart; a route through another interface or a TCP_MAXSEG socket option lowers it too",
+			},
+			Counts:  map[string]int64{"mss": int64(k.mss), "mtu": int64(cl.mtu), "connections": int64(len(cl.flows))},
+			Flows:   cl.flows,
+			FixHint: fmt.Sprintf("run ip route get %s: a cached path MTU shows as \"cache expires ... mtu N\", a route's own as mtu or advmss; then check iptables -t mangle for TCPMSS rules", cl.peerAddrs[0]),
 		})
 	}
 	return out

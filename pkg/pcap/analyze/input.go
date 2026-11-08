@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,6 +70,21 @@ const (
 	segmentSlack = 2 * time.Second
 )
 
+// ResolveInputs turns --analyze-pcap's argument into the captures to
+// analyze:
+//
+//   - a rotating capture's <set>.index.json (or a file that parses as one):
+//     one Input of the set's segments overlapping [from, to], plus any
+//     segment of the set the index does not list yet (a live set's newest
+//     segment can postdate its last index rewrite), in sequence order;
+//   - any other file: one Input (pcap or pcapng, told apart by its magic
+//     when read);
+//   - a directory: one Input per capture set (by start time, skipped when
+//     none of its segments overlaps the window), then one per loose
+//     capture file (*.pcap, *.pcapng, *.cap), by name. Segments of a set
+//     whose index is gone are grouped into one Input.
+//
+// Zero from or to leave that side of the window open.
 func ResolveInputs(path string, from, to time.Time) ([]Input, error) {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -77,7 +93,8 @@ func ResolveInputs(path string, from, to time.Time) ([]Input, error) {
 	if st.IsDir() {
 		return resolveDir(path, from, to)
 	}
-	if idx := readIndex(path); idx != nil {
+	idx, err := readIndex(path)
+	if idx != nil {
 		in, err := indexInput(path, idx, from, to)
 		if err != nil {
 			return nil, err
@@ -85,27 +102,61 @@ func ResolveInputs(path string, from, to time.Time) ([]Input, error) {
 		return []Input{in}, nil
 	}
 	if strings.HasSuffix(path, indexSuffix) {
-		return nil, fmt.Errorf("%s: not a readable capture index", path)
+		if err != nil {
+			return nil, fmt.Errorf("%s: the capture index could not be read: %s", path, readFailure(err))
+		}
+		return nil, fmt.Errorf("%s: not a capture index", path)
 	}
 	return []Input{{Label: "capture", Source: path, Files: []File{{Path: path, Bytes: st.Size()}}}}, nil
 }
 
-func readIndex(path string) *pcap.RingIndex {
+// readIndex reads path as a ring index. It returns nil when the file is
+// not one, with the error when it could not be opened or a file that
+// starts like JSON does not parse. Only a file that starts like JSON is
+// tried, so a capture is not parsed as JSON first.
+func readIndex(path string) (*pcap.RingIndex, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	head := make([]byte, 1)
 	n, _ := f.Read(head)
 	f.Close()
 	if n == 0 || head[0] != '{' {
-		return nil
+		return nil, nil
 	}
 	idx, err := pcap.ReadRingIndex(path)
-	if err != nil || idx.Set == "" {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return idx
+	if idx.Set == "" {
+		return nil, nil
+	}
+	return idx, nil
+}
+
+// readFailure words why a file could not be read without repeating its
+// path, and says how to read it when permission is denied.
+func readFailure(err error) string {
+	msg := readError(err)
+	if errors.Is(err, fs.ErrPermission) {
+		msg += " (" + permissionHint + ")"
+	}
+	return msg
+}
+
+// permissionHint says why netsplain's own captures may be unreadable: it
+// writes its capture segments and index (0600) as the user it ran as,
+// root under sudo.
+const permissionHint = "netsplain writes its captures readable only by the user it ran as: analyze a capture from a run under sudo with sudo too"
+
+// readError is err without the path an *fs.PathError repeats.
+func readError(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return err.Error()
 }
 
 // segmentSeq parses <set>_<seq>.pcap (seq at least six digits); ok is
@@ -231,7 +282,8 @@ func resolveDir(dir string, from, to time.Time) ([]Input, error) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
-		if idx := readIndex(p); idx != nil {
+
+		if idx, _ := readIndex(p); idx != nil {
 			sets = append(sets, set{idx, p})
 			known[idx.Set] = true
 		}
@@ -321,10 +373,14 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // errStop ends the pass early (interrupt, read cap).
 var errStop = errors.New("analysis stopped")
 
+// readFile feeds one capture file's records to the pass. It returns
+// errStop when the pass must not go on to the next file; problems with
+// the file itself become notes.
 func (p *pass) readFile(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		p.note("%s could not be read: %v", path, err)
+		p.note("%s could not be read: %s", path, readError(err))
+		p.denied = p.denied || errors.Is(err, fs.ErrPermission)
 		return nil
 	}
 	defer f.Close()
@@ -373,7 +429,8 @@ func (p *pass) readFile(path string) error {
 			}
 		}()
 	case isPcapMagic(magic):
-
+		// The link type is read from the header here: pcapgo keeps only
+		// its low 8 bits.
 		var lt uint32
 		var rawLink bool
 		if hdr, err := br.Peek(24); err == nil && magic[0] != 0x1f {

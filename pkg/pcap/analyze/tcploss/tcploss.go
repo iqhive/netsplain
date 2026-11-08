@@ -13,19 +13,40 @@ const Name = "tcp-loss"
 var Factory = analyze.Factory{Name: Name, New: func() analyze.Analyzer { return New() }}
 
 const (
+	// minRTO is Linux's minimum retransmission timeout over the smoothed
+	// RTT: a retransmission that follows at least RTT + minRTO of silence
+	// was sent by the timer, not because ACKs asked for it.
 	minRTO = 200 * time.Millisecond
-
+	// stuckAcksMin is how many ACKs must stay at a byte the capture had
+	// already delivered before the receiver is taken not to have kept it:
+	// one may have been sent just before the byte reached its stack.
+	stuckAcksMin = 2
+	// sackForeignShare is the share of a direction's SACK blocks that may
+	// lie outside its data before none of them is trusted for D-SACK.
+	sackForeignShare = 0.5
+	// activeGap separates a busy connection from a pausing application:
+	// gaps between data packets shorter than this count as active time.
 	activeGap = time.Second
-
+	// keepaliveIdle is how long a connection must be quiet before a
+	// one-byte segment just below the highest sequence is read as a
+	// keepalive rather than a retransmission.
 	keepaliveIdle = time.Second
-
-	maxHoles        = 1024
+	// maxHoles bounds the open sequence holes per direction; on overflow
+	// the oldest is forgotten (and counted), so a pathological flow cannot
+	// grow memory without bound.
+	maxHoles = 1024
+	// lateFillHorizon limits how long a delayed original can reclassify a late
+	// fill from loss to reordering. The bound limits retained late-fill state.
 	lateFillHorizon = time.Second
-
+	// maxResets bounds the resets kept per connection; a connection is
+	// reset once or twice, and more only by a loop worth one finding.
 	maxResets = 16
-
+	// tsTrackCap bounds the TSvals remembered per direction for RTT
+	// samples; a TSval is echoed within an RTT, so the oldest are useless.
 	tsTrackCap = 2048
-
+	// tsTick is the TCP timestamp clock's usual period (Linux, the BSDs,
+	// Windows): with a shorter RTT a retransmission can share its TSval
+	// with the segments around it.
 	tsTick = time.Millisecond
 )
 
@@ -144,6 +165,8 @@ func (a *Analyzer) observe(st *flowState, p *analyze.Packet) {
 	}
 }
 
+// syn records a SYN or SYN-ACK: the sender's ISN, its options and any TCP
+// Fast Open data the client's SYN carried.
 func (st *flowState) syn(p *analyze.Packet, d int) {
 	tcp := p.TCP
 	ds := &st.dir[d]
@@ -167,7 +190,7 @@ func (st *flowState) syn(p *analyze.Packet, d int) {
 	ds.isnKnown = true
 	ds.isn = ds.unwrap.Unwrap(tcp.Seq)
 
-	ds.base, ds.hiEnd = true, ds.isn+1
+	ds.base, ds.hiEnd, ds.seqLo = true, ds.isn+1, ds.isn+1
 	if n := p.PayloadLen; n > 0 && !tcp.ACK {
 		st.dataSeen = true
 		ds.synData = int64(n)

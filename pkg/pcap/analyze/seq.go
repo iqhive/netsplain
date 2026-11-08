@@ -34,6 +34,18 @@ func (u *SeqUnwrapper) Unwrap(seq uint32) uint64 {
 	return v
 }
 
+// Near places seq like Unwrap but never moves the reference, for values
+// that may not belong to the sequence space at all (SACK blocks a box
+// shifted, or did not shift back): one far off the line must not drag
+// the data's placement with it. Before the first Unwrap it returns
+// seq's position as the first call would.
+func (u *SeqUnwrapper) Near(seq uint32) uint64 {
+	if !u.anchored {
+		return 1<<32 | uint64(seq)
+	}
+	return uint64(int64(u.hi) + int64(int32(seq-uint32(u.hi))))
+}
+
 // Anchored reports whether Unwrap has been called.
 func (u *SeqUnwrapper) Anchored() bool { return u.anchored }
 
