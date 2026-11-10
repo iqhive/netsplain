@@ -17,6 +17,7 @@ import (
 // contract for operators is the text, not the unexported constant.
 const directionsFooter = "Directions: Up = client to server, Down = server to client, measured sequentially"
 
+// captureStdout runs fn with os.Stdout redirected and returns what it wrote.
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	stdout := os.Stdout
@@ -24,14 +25,21 @@ func captureStdout(t *testing.T, fn func()) string {
 	if err != nil {
 		t.Fatalf("os.Pipe: %v", err)
 	}
+	// Drained while fn writes: a Windows pipe buffers only a few KB, so
+	// reading afterwards would leave fn blocked on a full pipe forever.
+	var buf bytes.Buffer
+	read := make(chan error, 1)
+	go func() {
+		_, err := buf.ReadFrom(rw)
+		read <- err
+	}()
 	os.Stdout = ww
 	fn()
+	os.Stdout = stdout
 	if err := ww.Close(); err != nil {
 		t.Fatalf("close stdout pipe: %v", err)
 	}
-	os.Stdout = stdout
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(rw); err != nil {
+	if err := <-read; err != nil {
 		t.Fatalf("read stdout pipe: %v", err)
 	}
 	return buf.String()

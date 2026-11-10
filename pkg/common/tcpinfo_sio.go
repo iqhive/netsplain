@@ -23,7 +23,11 @@ import (
 const (
 	sioTCPInfoV0Size = 88
 	sioTCPInfoV1Size = 136
-	sioTCPInfoV2Size = 144
+	// sioTCPInfoV2MinSize covers v2's first field past v1; newer SDKs
+	// append more, so the ioctl gets sioTCPInfoBufSize and the decoder
+	// takes what came back.
+	sioTCPInfoV2MinSize = 140
+	sioTCPInfoBufSize   = 256
 
 	sioOffState            = 0
 	sioOffMss              = 4
@@ -47,7 +51,9 @@ const (
 	sioOffOutOfOrderPktsIn = 136
 )
 
-// sioTCPInfoSize returns the buffer size for a TCP_INFO version.
+// sioTCPInfoSize is the least TCP_INFO_v<version> the decoder needs: the
+// whole structure for v0 and v1 (88 and 136 bytes, as Windows returns
+// them), v2 up to OutOfOrderPktsIn. 0 for an unknown version.
 func sioTCPInfoSize(version int) int {
 	switch version {
 	case 0:
@@ -55,7 +61,7 @@ func sioTCPInfoSize(version int) int {
 	case 1:
 		return sioTCPInfoV1Size
 	case 2:
-		return sioTCPInfoV2Size
+		return sioTCPInfoV2MinSize
 	}
 	return 0
 }
@@ -97,7 +103,7 @@ func tcpKernelStatsFromSIOTCPInfo(b []byte, version int) (*TCPKernelStats, error
 		return nil, fmt.Errorf("unknown TCP_INFO version %d", version)
 	}
 	if len(b) < size {
-		return nil, fmt.Errorf("TCP_INFO_v%d is %d bytes, got %d", version, size, len(b))
+		return nil, fmt.Errorf("TCP_INFO_v%d needs %d bytes, got %d", version, size, len(b))
 	}
 	u32 := func(off int) uint32 { return binary.LittleEndian.Uint32(b[off:]) }
 	u64 := func(off int) uint64 { return binary.LittleEndian.Uint64(b[off:]) }

@@ -10,6 +10,10 @@ import (
 // it, with a distinct value in every field the decoder reads.
 func sioTCPInfoBytes(version int) []byte {
 	b := make([]byte, sioTCPInfoSize(version))
+	if version == 2 {
+		// Newer SDKs append fields to v2; the decoder ignores them.
+		b = make([]byte, 152)
+	}
 	put32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(b[off:], v) }
 	put64 := func(off int, v uint64) { binary.LittleEndian.PutUint64(b[off:], v) }
 	put32(sioOffState, 4) // TCPSTATE_ESTABLISHED
@@ -75,7 +79,7 @@ func TestTCPKernelStatsFromSIOTCPInfo(t *testing.T) {
 		}
 	}
 
-	if _, err := tcpKernelStatsFromSIOTCPInfo(sioTCPInfoBytes(0), 1); err == nil || !strings.Contains(err.Error(), "TCP_INFO_v1 is 136 bytes, got 88") {
+	if _, err := tcpKernelStatsFromSIOTCPInfo(sioTCPInfoBytes(0), 1); err == nil || !strings.Contains(err.Error(), "TCP_INFO_v1 needs 136 bytes, got 88") {
 		t.Errorf("short v1 buffer: %v", err)
 	}
 	if _, err := tcpKernelStatsFromSIOTCPInfo(sioTCPInfoBytes(2), 3); err == nil {

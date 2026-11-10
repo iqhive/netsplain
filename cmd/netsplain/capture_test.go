@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,5 +98,22 @@ func TestPinRunCapture(t *testing.T) {
 	}
 	if got := runPinReason(nil, 1); got != "1 investigation results" {
 		t.Errorf("--investigate pass reason %q", got)
+	}
+}
+
+// A capture that cannot start says what the platform needs.
+func TestCaptureFailureReason(t *testing.T) {
+	for _, tc := range []struct {
+		goos, err, want string
+	}{
+		{"linux", "eth0: You don't have permission to capture on that device (socket: Operation not permitted)", "root or CAP_NET_RAW"},
+		{"darwin", "(cannot open BPF device) /dev/bpf0: Permission denied", "/dev/bpf*"},
+		{"windows", "couldn't load wpcap.dll", "Npcap (https://npcap.com)"},
+		{"windows", "Error opening adapter: Access is denied.  (5)", "administrator rights"},
+		{"linux", "no capture device found", "--log-level debug"},
+	} {
+		if got := captureFailureReason(tc.goos, errors.New(tc.err)); !strings.Contains(got, tc.want) {
+			t.Errorf("%s %q: %q, want it to contain %q", tc.goos, tc.err, got, tc.want)
+		}
 	}
 }

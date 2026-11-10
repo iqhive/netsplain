@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
@@ -112,10 +115,50 @@ func runPinReason(problems []common.DetectedProblem, investigations int) string 
 	return strings.Join(parts, "; ")
 }
 
-func logCaptureFailure(auto bool, err error) {
-	if auto {
-		iqlog.Debugf("Automatic PCAP capture skipped: %v", err)
+// autoCaptureNotice says once per run that the automatic capture could
+// not start (a dual-stack client tries once per address).
+var autoCaptureNotice sync.Once
+
+// logCaptureFailure reports a capture that could not start: an error when
+// the user asked for one with --pcap. The automatic capture is expected to
+// be unavailable without privileges, so its failure is one info line,
+// which says what goes missing (analysis, "" for nothing more), with the
+// details at debug: without it a run would skip its capture analysis
+// without a word.
+func logCaptureFailure(auto bool, err error, missing string) {
+	if !auto {
+		iqlog.Errorf("Failed to start PCAP capture: %v", err)
 		return
 	}
-	iqlog.Errorf("Failed to start PCAP capture: %v", err)
+	iqlog.Debugf("Automatic PCAP capture skipped: %v", err)
+	autoCaptureNotice.Do(func() { iqlog.Infof("%s", autoCaptureFailure(err, missing)) })
+}
+
+// autoCaptureFailure words the automatic capture's failure.
+func autoCaptureFailure(err error, missing string) string {
+	line := "No packet capture: " + captureFailureReason(runtime.GOOS, err)
+	if missing != "" {
+		line += ", so " + missing + " is skipped"
+	}
+	return line
+}
+
+// captureFailureReason says why a live capture could not start on goos, in
+// that platform's terms: what it needs when the error is a refused
+// permission (or, on Windows, Npcap missing), otherwise where to look.
+func captureFailureReason(goos string, err error) string {
+	msg := strings.ToLower(err.Error())
+	denied := errors.Is(err, os.ErrPermission) || strings.Contains(msg, "permission") ||
+		strings.Contains(msg, "not permitted") || strings.Contains(msg, "access is denied")
+	switch {
+	case goos == "windows" && strings.Contains(msg, "wpcap.dll"):
+		return "it needs Npcap (https://npcap.com)"
+	case denied && goos == "windows":
+		return "it needs administrator rights (Npcap was installed for administrators only)"
+	case denied && goos == "darwin":
+		return "it needs root, or read access to /dev/bpf* (as Wireshark's ChmodBPF grants)"
+	case denied:
+		return "it needs root or CAP_NET_RAW"
+	}
+	return "it could not be started (--log-level debug shows why)"
 }

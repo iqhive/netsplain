@@ -103,9 +103,15 @@ func TestAnalyzersTogether(t *testing.T) {
 
 func flowID(port uint16) string { return "tcp " + clientPort(port).String() + ">" + server.String() }
 
-var percent = regexp.MustCompile(`[0-9.]+%`)
+var percent = regexp.MustCompile(`<?[0-9.]+%`)
 
+// wellFormedPercent reports whether s is in analyze.FormatPercent's
+// format: two decimals below 10%, one from 10%, "<0.01%" for a share two
+// decimals round to zero.
 func wellFormedPercent(s string) bool {
+	if s == "<0.01%" {
+		return true
+	}
 	v, err := strconv.ParseFloat(strings.TrimSuffix(s, "%"), 64)
 	return err == nil && analyze.FormatPercent(v/100) == s
 }

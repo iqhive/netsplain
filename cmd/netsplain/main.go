@@ -192,7 +192,7 @@ func runServer(cfg *config.Config) {
 	case serverCapture != "":
 		switch err := s.StartPCAPCapture(serverCapture, nil); {
 		case err != nil:
-			logCaptureFailure(false, err)
+			logCaptureFailure(false, err, "")
 			serverCapture = ""
 
 		case cfg.Verbose():
@@ -203,7 +203,7 @@ func runServer(cfg *config.Config) {
 		rot := autoRotation(cfg, "netsplain_server_", pcap.DefaultServerRotation())
 		switch err := s.StartPCAPRing(rot, nil); {
 		case err != nil:
-			logCaptureFailure(true, err)
+			logCaptureFailure(true, err, "")
 
 		default:
 			serverCaptureAuto = true
@@ -627,7 +627,7 @@ func runClient(cfg *config.Config) {
 				}
 				switch err := c.StartPCAPCapture(addrCapture, enabledTests); {
 				case err != nil:
-					logCaptureFailure(false, err)
+					logCaptureFailure(false, err, "")
 					addrCapture = ""
 
 				case cfg.Verbose():
@@ -638,7 +638,11 @@ func runClient(cfg *config.Config) {
 				rot := autoRotation(cfg, "netsplain_client_"+strings.ToLower(a.label)+"_", pcap.DefaultClientRotation())
 				switch err := c.StartPCAPRing(rot, enabledTests); {
 				case err != nil:
-					logCaptureFailure(true, err)
+					missing := ""
+					if cfg.PCAPAnalyze() {
+						missing = "the PCAP analysis"
+					}
+					logCaptureFailure(true, err, missing)
 
 				default:
 					addrCaptureAuto = true
@@ -1424,6 +1428,12 @@ func testDuration(start, end time.Time, investigations time.Duration) time.Durat
 	return max(end.Sub(start)-investigations, 0)
 }
 
+// investigateAddress runs the investigations for one address after its
+// tests and returns the detected problems and the investigation results.
+// A banner names the address and why it is being investigated, printed only
+// when a mode actually runs; each mode's status lines follow it. Closing
+// interrupted (Ctrl-C) cancels the investigation's context, which also
+// stops the existing tests the wrapped modes drive through the client.
 func investigateAddress(c *client.Client, mode common.InvestigateMode, addr string, results []common.TestResult, interrupted <-chan struct{}) ([]common.DetectedProblem, []common.TestResult) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1436,7 +1446,7 @@ func investigateAddress(c *client.Client, mode common.InvestigateMode, addr stri
 	}()
 
 	c.SetContext(ctx)
-	defer c.SetContext(nil)
+	defer c.SetContext(context.Background())
 
 	reason := investigationReason(mode, c.DetectProblems(addr, results))
 	var mu sync.Mutex

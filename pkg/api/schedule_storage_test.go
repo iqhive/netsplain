@@ -59,6 +59,9 @@ func TestScheduleConcurrentSavesRemainValidJSON(t *testing.T) {
 	var invalid []byte
 	for {
 		body, err := os.ReadFile(path)
+		if fileInUse(err) {
+			continue
+		}
 		if err != nil {
 			wg.Wait()
 			t.Fatal(err)
@@ -73,6 +76,8 @@ func TestScheduleConcurrentSavesRemainValidJSON(t *testing.T) {
 			goto done
 		default:
 		}
+
+		time.Sleep(time.Millisecond)
 	}
 done:
 	close(errors)

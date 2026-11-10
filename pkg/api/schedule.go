@@ -472,6 +472,9 @@ func (a *API) evaluateAnomaly(job *scheduledJob, cfg scheduledJobConfig, history
 	}()
 }
 
+// persistJobsLocked writes every current job's config to jobsFilePath as
+// JSON. Despite the name it takes scheduleMu itself; call it without
+// already holding that lock.
 func (a *API) persistJobsLocked() error {
 	a.scheduleMu.Lock()
 	defer a.scheduleMu.Unlock()
@@ -505,7 +508,7 @@ func (a *API) persistJobsLocked() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return replaceFile(f.Name(), path)
 }
 
 // loadPersistedJobs reads jobsFilePath (if it exists) and starts every job

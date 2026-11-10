@@ -177,6 +177,8 @@ type fakeSyncer struct {
 
 func (f fakeSyncer) SyncPCAPCapture() ([]string, error) { return f.files, f.err }
 
+// The post-run analysis reads the pass's synced files, labels flows with
+// the pass's tests and names the address; no capture means no analysis.
 func TestAnalyzeAddressCapture(t *testing.T) {
 	useFakeAnalyzer(t)
 	path := fixtureCapture(t, t.TempDir(), "netsplain_client_ipv4_20250101T070000Z-1_000001.pcap")
@@ -188,8 +190,9 @@ func TestAnalyzeAddressCapture(t *testing.T) {
 	if a.Label != "IPv4 client capture" || a.Address != "203.0.113.50" || a.Source != path || a.Packets != 5 || a.Incomplete {
 		t.Fatalf("analysis %+v", a)
 	}
-	if got := captureSource([]string{"/tmp/x/set-1_000001.pcap", "/tmp/x/set-1_000002.pcap"}); got != "/tmp/x/set-1_*.pcap" {
-		t.Fatalf("captureSource = %q", got)
+	segs := []string{filepath.FromSlash("/tmp/x/set-1_000001.pcap"), filepath.FromSlash("/tmp/x/set-1_000002.pcap")}
+	if got, want := captureSource(segs), filepath.FromSlash("/tmp/x/set-1_*.pcap"); got != want {
+		t.Fatalf("captureSource = %q, want %q", got, want)
 	}
 	if a := analyzeAddressCapture(context.Background(), fakeSyncer{}, "IPv4", "203.0.113.50", time.Now(), nil, nil, serverPorts{}); a != nil {
 		t.Fatalf("analysis without a capture: %+v", a)

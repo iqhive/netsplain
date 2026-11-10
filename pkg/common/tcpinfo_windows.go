@@ -31,12 +31,14 @@ func readTCPKernelStats(tc *net.TCPConn) (*TCPKernelStats, bool) {
 }
 
 func sioTCPInfoFromSocket(s windows.Handle) *TCPKernelStats {
-	var buf [sioTCPInfoV2Size]byte
+	// The buffer is larger than any known version: Windows rejects one
+	// smaller than the structure it fills (WSAEFAULT) and returns the
+	// structure's size.
+	var buf [sioTCPInfoBufSize]byte
 	for version := 2; version >= 0; version-- {
 		in := uint32(version)
 		var n uint32
-		size := uint32(sioTCPInfoSize(version))
-		err := windows.WSAIoctl(s, sioTCPInfo, (*byte)(unsafe.Pointer(&in)), uint32(unsafe.Sizeof(in)), &buf[0], size, &n, nil, 0)
+		err := windows.WSAIoctl(s, sioTCPInfo, (*byte)(unsafe.Pointer(&in)), uint32(unsafe.Sizeof(in)), &buf[0], uint32(len(buf)), &n, nil, 0)
 		if err != nil {
 			continue
 		}

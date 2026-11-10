@@ -170,8 +170,11 @@ func ctlFlags(p *analyze.Packet) uint8 {
 	return f
 }
 
+// repeatEv is a transmission that repeated bytes already seen, at t (the
+// capture's clock).
 type repeatEv struct {
 	start, end, bytes uint64
+	t                 int64
 }
 
 // dirState is one direction's data in one capture, on the direction's
@@ -214,29 +217,35 @@ func posNear(raw uint32, ref uint64) uint64 {
 	return uint64(int64(ref) + int64(int32(raw-uint32(ref))))
 }
 
-func (d *dirState) repeatsIn(lo, hi uint64) uint64 {
+// repeatsIn is how many repeated bytes fall in [lo, hi), split into those
+// repeated up to time until (the capture's clock) and those after it; a
+// repeat event straddling a bound counts in proportion. Repeats beyond
+// the kept events have no time and count before until.
+func (d *dirState) repeatsIn(lo, hi uint64, until int64) (before, after uint64) {
 	if hi <= lo {
-		return 0
+		return 0, 0
 	}
-	var n uint64
 	for _, e := range d.repeats {
 		s, en := max(e.start, lo), min(e.end, hi)
 		if en <= s {
 			continue
 		}
-		ov := en - s
+		n := e.bytes
+		if ov := en - s; ov != e.end-e.start {
+			n = e.bytes * ov / (e.end - e.start)
+		}
 		switch {
-		case ov == e.end-e.start:
-			n += e.bytes
+		case e.t <= until:
+			before += n
 
 		default:
-			n += e.bytes * ov / (e.end - e.start)
+			after += n
 		}
 	}
 	if d.repeatOver > 0 && d.hi > d.lo {
-		n += d.repeatOver * (hi - lo) / (d.hi - d.lo)
+		before += d.repeatOver * (hi - lo) / (d.hi - d.lo)
 	}
-	return n
+	return before, after
 }
 
 // progress samples the highest byte sent over time: each point is a
@@ -295,14 +304,6 @@ func (h *hist) add(k uint8, n int64) {
 		h.k = append(h.k, k)
 		h.n = append(h.n, n)
 	}
-}
-
-func (h *hist) total() int64 {
-	var t int64
-	for _, n := range h.n {
-		t += n
-	}
-	return t
 }
 
 // mode is the most frequent value (the lowest on a tie).
@@ -388,6 +389,8 @@ func newSYNRec(p *analyze.Packet) synRec {
 	return r
 }
 
+// data accounts a data segment (SYN data is compared with the SYN, not
+// here, so a TFO SYN whose data the path removed is not counted twice).
 func (fs *flowState) data(p *analyze.Packet) {
 	d := fs.dir(p.FromClient)
 	start := d.unwrap(p.TCP.Seq)
@@ -403,7 +406,7 @@ func (fs *flowState) data(p *analyze.Packet) {
 		d.repeat += rep
 		switch {
 		case len(d.repeats) < maxRepeatEvents:
-			d.repeats = append(d.repeats, repeatEv{start, end, rep})
+			d.repeats = append(d.repeats, repeatEv{start, end, rep, t})
 
 		default:
 			d.repeatOver += rep

@@ -852,8 +852,8 @@ func (r *report) tcpLossFindings() {
 			continue
 		}
 		ev := []string{
-			fmt.Sprintf("counted over the bytes both captures saw while both ran: %s sent %s (%s of it retransmissions), %s received %s",
-				r.captureName(g.senderSide), fmtBytes(g.tcp.sent), fmtBytes(g.tcp.senderRetrans), recvCap, fmtBytes(g.tcp.arrived)),
+			fmt.Sprintf("counted over the bytes both captures saw while both ran, a retransmission sent as %s stopped only if it arrived: %s sent %s (%s of it retransmissions), %s received %s",
+				recvCap, r.captureName(g.senderSide), fmtBytes(g.tcp.sent), fmtBytes(g.tcp.senderRetrans), recvCap, fmtBytes(g.tcp.arrived)),
 		}
 		if g.tcp.spurious > 0 {
 			sp := "all"

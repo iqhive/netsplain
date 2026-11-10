@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -12,19 +13,31 @@ import (
 
 func TestPrintBanner(t *testing.T) {
 	oldStdout := os.Stdout
-	_, w, _ := os.Pipe()
+	r, w, _ := os.Pipe()
+
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, r)
+		close(drained)
+	}()
 	os.Stdout = w
 
 	printBanner()
 
-	w.Close()
 	os.Stdout = oldStdout
+	w.Close()
+	<-drained
 
 }
 
+// runClient must use dashed-case config keys matching the cfggo tags so the
+// payload-size accessors see the assigned values. cfggo.Set accepts unknown
+// keys without applying them to these accessors.
 func TestConfigPayloadSizeKeysAreDashed(t *testing.T) {
 	cfg := &config.Config{}
-	cfg.Init(cfg)
+	if err := cfg.Init(cfg); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := cfg.Set("small-payload-size", 1460); err != nil {
 		t.Fatalf("Set(small-payload-size) failed: %v", err)

@@ -88,8 +88,15 @@ func TestListenerControllerPerConnection(t *testing.T) {
 	}
 }
 
+// The client socket is family-specific: the fork's dual-stack DialAddr
+// socket fails (sendmsg EINVAL) towards IPv4 once multipath is negotiated.
+// Two paths from an IPv4 socket echo, including through a dual-stack
+// wildcard listener, whose view of IPv4 tuples is unmapped in the report.
 func TestTwoPathsFamilySpecificSocketAndDualStackListener(t *testing.T) {
 	needLoopbackAlias(t)
+	if err := common.MPQUICMultiAddrSupported(runtime.GOOS, true); err != nil {
+		t.Skip(err)
+	}
 	for _, tc := range []struct{ network, addr string }{
 		{"udp4", "127.0.0.1:0"},
 		{"udp", "[::]:0"},
@@ -249,8 +256,14 @@ func TestTwoPathsToNonPrimaryServerAddress(t *testing.T) {
 	}
 }
 
+// Closing the listener mid-transfer tells the client at once (the fork's
+// Transport.Close alone sends nothing), frees the port immediately and
+// leaves no goroutine behind.
 func TestListenerCloseMidTransfer(t *testing.T) {
 	needLoopbackAlias(t)
+	if err := common.MPQUICMultiAddrSupported(runtime.GOOS, true); err != nil {
+		t.Skip(err)
+	}
 	base := runtime.NumGoroutine()
 	l, err := Listen(ListenConfig{Network: "udp4", Addr: "127.0.0.1:0", Certificate: selfSigned(t)})
 	if err != nil {

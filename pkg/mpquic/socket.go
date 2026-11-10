@@ -261,6 +261,14 @@ func (s *socket) countTx(local netip.Addr, remote netip.AddrPort, packets, bytes
 	f.last.Store(now)
 }
 
+// uncountTx takes back a countTx whose send failed.
+func (s *socket) uncountTx(local netip.Addr, remote netip.AddrPort, packets, bytes int) {
+	if f := s.counters(local, remote); f != nil {
+		f.txPackets.Add(^uint64(packets - 1))
+		f.txBytes.Add(^uint64(bytes - 1))
+	}
+}
+
 func (s *socket) countRx(local netip.Addr, remote netip.AddrPort, bytes int) {
 	f := s.counters(local, remote)
 	if f == nil {
@@ -275,6 +283,9 @@ func (s *socket) countRx(local netip.Addr, remote netip.AddrPort, bytes int) {
 	f.last.Store(now)
 }
 
+// WriteMsgUDP adds the primary source to packets that carry none (or, on a
+// pinning listener, the address the tuple last reached), counts the packet
+// against its tuple and sends it.
 func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
 	src, seg := oobSource(oob)
 	remote := addr.AddrPort()
@@ -284,12 +295,15 @@ func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error)
 		case s.primary.IsValid():
 			add = s.primary
 		case s.pin:
-
+			// An unlabelled reply must use this tuple's local address so a firewall,
+			// NAT or the peer's path validation does not reject an unexpected source.
 			if v, ok := s.lastLocal.Load(unmapAP(remote)); ok {
 				add = v.(netip.Addr)
 			}
 		}
 		if add.IsValid() {
+			// A fresh buffer: oob may alias the fork's per-connection
+			// slice, whose spare capacity the fork itself appends into.
 			out := make([]byte, len(oob), len(oob)+64)
 			copy(out, oob)
 			oob = appendSource(out, add)
@@ -299,6 +313,14 @@ func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error)
 	if !src.IsValid() {
 		src = s.bound
 	}
+	// Count before sending and roll back on failure so a fast peer's reply
+	// cannot overtake local accounting. UDP writes are atomic; GSO writes
+	// carry several seg-byte packets.
+	packets := 1
+	if seg > 0 && len(b) > seg {
+		packets = (len(b) + seg - 1) / seg
+	}
+	s.countTx(src, remote, packets, len(b))
 	var n, oobn int
 	var err error
 	switch {
@@ -308,17 +330,14 @@ func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error)
 	default:
 		n, oobn, err = s.UDPConn.WriteMsgUDP(b, oob, addr)
 	}
-	switch {
-	case err == nil:
-
-		packets := 1
-		if seg > 0 && n > seg {
-			packets = (n + seg - 1) / seg
-		}
-		s.countTx(src, remote, packets, n)
-
-	case s.primary.IsValid() && !src.IsUnspecified():
-
+	if err != nil {
+		s.uncountTx(src, remote, packets, len(b))
+	}
+	if err != nil && s.primary.IsValid() && !src.IsUnspecified() {
+		// The fork closes the connection on any send error, and the error
+		// names only the wildcard socket: say which source failed. The
+		// system call error stays reachable (the fork's GSO and message
+		// size checks use errors.As / errors.Is).
 		err = &LocalAddrError{Addr: src, Op: "send", Err: err}
 	}
 	return n, oobn, err

@@ -82,6 +82,9 @@ func runAnalyzePCAP(cfg *config.Config) int {
 	return 0
 }
 
+// analyzeCaptures resolves --analyze-pcap (and --analyze-pcap-peer) and
+// analyzes every capture it names. It fails only when nothing could be
+// analyzed.
 func analyzeCaptures(ctx context.Context, cfg *config.Config) ([]common.PCAPAnalysis, error) {
 	opts, err := analysisOptions(cfg)
 	if err != nil {
@@ -117,14 +120,20 @@ func analyzeCaptures(ctx context.Context, cfg *config.Config) ([]common.PCAPAnal
 	for _, in := range inputs {
 		a, err := analyze.Analyze(ctx, in, opts)
 		if err != nil {
-			iqlog.Errorf("PCAP analysis of %s: %v", in.Source, err)
-			failures = append(failures, err.Error())
+			msg := err.Error()
+			if !strings.Contains(msg, in.Source) {
+				msg = in.Source + ": " + msg
+			}
+			failures = append(failures, msg)
 			continue
 		}
 		out = append(out, *a)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("nothing could be analyzed: %s", strings.Join(failures, "; "))
+	}
+	for _, f := range failures {
+		iqlog.Errorf("PCAP analysis of %s", f)
 	}
 	return out, nil
 }

@@ -12,6 +12,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// On a real loopback connection SIO_TCP_INFO answers with exactly the
+// size of the version asked for, and the decoded fields agree across the
+// two ends: what one sent is what the other received. A wrong offset in
+// tcpinfo_sio.go shows up here as a byte count that does not match.
 func TestReadTCPKernelStatsWindowsLoopback(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -59,17 +63,18 @@ func TestReadTCPKernelStatsWindowsLoopback(t *testing.T) {
 	_ = raw.Control(func(fd uintptr) {
 		for version := 0; version <= 2; version++ {
 			in := uint32(version)
-			var buf [sioTCPInfoV2Size]byte
+			var buf [sioTCPInfoBufSize]byte
 			var n uint32
-			size := uint32(sioTCPInfoSize(version))
-			err := windows.WSAIoctl(windows.Handle(fd), sioTCPInfo, (*byte)(unsafe.Pointer(&in)), 4, &buf[0], size, &n, nil, 0)
-			t.Logf("TCP_INFO_v%d: %d bytes returned for a %d-byte buffer, err %v", version, n, size, err)
+			err := windows.WSAIoctl(windows.Handle(fd), sioTCPInfo, (*byte)(unsafe.Pointer(&in)), 4, &buf[0], uint32(len(buf)), &n, nil, 0)
+			t.Logf("TCP_INFO_v%d: %d bytes returned, err %v", version, n, err)
 			if err != nil {
 				continue
 			}
 			answered++
-			if n != size {
-				t.Errorf("TCP_INFO_v%d returned %d bytes, the decoder expects %d", version, n, size)
+			// v0 and v1 are fixed; v2 only has to reach the fields the
+			// decoder reads (newer SDKs append to it).
+			if need := sioTCPInfoSize(version); (version < 2 && int(n) != need) || int(n) < need {
+				t.Errorf("TCP_INFO_v%d returned %d bytes, the decoder expects %d", version, n, need)
 			}
 		}
 	})
@@ -101,11 +106,13 @@ func TestReadTCPKernelStatsWindowsLoopback(t *testing.T) {
 			t.Errorf("%s: receive window 0", name)
 		}
 	}
-	if sent.BytesSent < payload || sent.BytesSent > payload+64<<10 {
-		t.Errorf("sender BytesSent %d, want about %d", sent.BytesSent, payload)
+	// The receiver counts exactly the payload. Sender BytesOut can include
+	// transport overhead, so it must cover at least the written payload.
+	if sent.BytesSent < payload || sent.BytesSent > 2*payload {
+		t.Errorf("sender BytesSent %d, want at least %d", sent.BytesSent, payload)
 	}
-	if recv.BytesReceived < payload || recv.BytesReceived > payload+64<<10 {
-		t.Errorf("receiver BytesReceived %d, want about %d", recv.BytesReceived, payload)
+	if recv.BytesReceived != payload {
+		t.Errorf("receiver BytesReceived %d, want %d", recv.BytesReceived, payload)
 	}
 	if sent.BytesReceived > 64<<10 || recv.BytesSent > 64<<10 {
 		t.Errorf("reverse direction counted %d / %d bytes, want almost none", sent.BytesReceived, recv.BytesSent)

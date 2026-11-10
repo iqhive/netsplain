@@ -483,6 +483,43 @@ func TestPathDiff(t *testing.T) {
 			},
 		},
 		{
+			name:   "retransmissions after the server capture stopped",
+			absent: []string{"path-tcp-loss", "sender-capture-incomplete"},
+			build: func(tp *tap) {
+				conn := tp.tcp(client4, server4)
+				conn.Handshake()
+				var tail []uint32
+				for i := range 200 {
+					rel := conn.Data(true, 1448)
+					switch {
+					case i >= 190:
+						tail = append(tail, rel)
+					case i%2 == 1:
+						conn.ACK(false)
+					}
+				}
+				tp.local.Advance(20 * time.Millisecond)
+				tp.peerWin = [2]time.Time{{}, tp.local.Now().Add(tp.offset)}
+				tp.local.Advance(300 * time.Millisecond)
+				for _, rel := range tail {
+					conn.Resend(true, rel, 1448)
+				}
+				conn.ACK(false)
+				conn.FIN(true)
+				conn.FIN(false)
+				conn.ACK(true)
+			},
+			check: func(t *testing.T, rep *common.PCAPAnalysis, d *detailJSON) {
+				up := d.Matched[0].Directions[0]
+				if up.LostBytes == nil || up.SentBytes == nil {
+					t.Fatalf("no upload accounting")
+				}
+				if *up.LostBytes != 0 || *up.SentBytes != 200*1448 {
+					t.Errorf("upload accounting sent %d lost %d", *up.SentBytes, *up.LostBytes)
+				}
+			},
+		},
+		{
 			name: "no flow in both captures",
 			build: func(tp *tap) {
 				transfer(analyzetest.NewTCP(tp.local, tp.local, client4, server4), 4, 1448)

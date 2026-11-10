@@ -2,6 +2,7 @@ package pathdiff
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -9,16 +10,28 @@ import (
 )
 
 const (
+	// endMargin is cut from the end of the time both captures ran before
+	// anything sent in it counts as lost: it may still have been on its
+	// way when the receiving capture stopped.
 	endMargin = time.Second
-
+	// tailMarginMin is the least time before the receiving capture stopped
+	// that a retransmission must have been sent to count in full (see
+	// coverage.tailMargin): timing noise on a short path.
+	tailMarginMin = 20 * time.Millisecond
+	// senderMissedShare is how much more than the sender capture holds
+	// may arrive (or how much of its own byte range it may lack) before
+	// the sender capture is taken to have dropped packets.
 	senderMissedShare = 0.01
-
+	// dominantShare is the share of a direction's data bytes one DSCP
+	// value must carry for the data to be compared by histogram.
 	dominantShare = 0.99
-
+	// sackSlack is how far outside the data sender's byte range a SACK
+	// block may lie and still be in its sequence space.
 	sackSlack = 1 << 16
-
+	// sackRewrittenShare is the share of SACK blocks that must lie in the
+	// data sender's sequence space for the box to rewrite them.
 	sackRewrittenShare = 0.9
-
+	// defaultMSS sizes TCP data in segments when no SYN gave an MSS.
 	defaultMSS = 1448
 )
 
@@ -111,7 +124,17 @@ func (m *match) mss() int {
 	return v
 }
 
+// account counts local direction d's bytes over the byte range both
+// captures cover, and only what the sender sent while the receiving
+// capture ran: sent (repeats included), arrived, and what was lost
+// between the captures.
 func (m *match) account(d int, s, r, rrev *dirState, cov *coverage) *tcpAcct {
+	toSender := func(t int64) int64 {
+		if m.senderLocal(d) {
+			return t
+		}
+		return t + cov.off
+	}
 	if cov.w1 <= cov.w0 {
 		return nil
 	}
@@ -120,10 +143,7 @@ func (m *match) account(d int, s, r, rrev *dirState, cov *coverage) *tcpAcct {
 	lo := max(int64(s.lo), int64(r.lo)-delta)
 	hi := min(int64(s.hi), int64(r.hi)-delta)
 
-	w0 := cov.w0
-	if !m.senderLocal(d) {
-		w0 += cov.off
-	}
+	w0 := toSender(cov.w0)
 	if w0 > s.firstT {
 		lo = max(lo, int64(s.upperAt(w0)))
 	}
@@ -132,9 +152,16 @@ func (m *match) account(d int, s, r, rrev *dirState, cov *coverage) *tcpAcct {
 	}
 	ul, uh := uint64(lo), uint64(hi)
 	rl, rh := uint64(lo+delta), uint64(hi+delta)
+
+	recvEnd := cov.l1
+	if m.senderLocal(d) {
+		recvEnd = cov.p1 - cov.off
+	}
+	early, late := s.repeatsIn(ul, uh, toSender(recvEnd-cov.tailMargin()))
+	recvRepeats, _ := r.repeatsIn(rl, rh, math.MaxInt64)
 	a := &tcpAcct{
-		senderRetrans: s.repeatsIn(ul, uh),
-		spurious:      r.repeatsIn(rl, rh),
+		senderRetrans: early + min(late, recvRepeats-min(recvRepeats, early)),
+		spurious:      recvRepeats,
 		lossy:         s.cov.Lossy() || r.cov.Lossy() || s.repeatsBounded || r.repeatsBounded,
 	}
 	a.sent = s.cov.Covered(ul, uh) + a.senderRetrans
@@ -160,6 +187,19 @@ func (m *match) account(d int, s, r, rrev *dirState, cov *coverage) *tcpAcct {
 		a.lost = a.sent - a.arrived
 	}
 	return a
+}
+
+// tailMargin is how long before the receiving capture stopped a
+// retransmission must have been sent to have reached it: twice the
+// path's minimum RTT (one crossing plus as much again for queueing), at
+// least tailMarginMin, at most endMargin, and endMargin when the RTT is
+// unknown. A longer margin would hide real loss in the last moments of
+// two captures that end together.
+func (c *coverage) tailMargin() int64 {
+	if !c.haveRTT {
+		return int64(endMargin)
+	}
+	return min(int64(endMargin), max(2*c.minRTT, int64(tailMarginMin)))
 }
 
 // compareMarks compares a direction's data marking by histogram: data
