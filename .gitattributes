@@ -1,0 +1,7 @@
+# Test fixtures are compared byte for byte (golden display output):
+# git must not convert their line endings on checkout, as it does on
+# Windows with core.autocrlf.
+**/testdata/** -text
+# The generated README hero is compared byte for byte with a fresh
+# render (make hero-check).
+docs/hero.svg -text

@@ -1,0 +1,77 @@
+project_name: netsplain
+
+before:
+  hooks:
+    - go mod tidy
+    - go generate ./...
+
+builds:
+  # Live packet capture (pkg/pcap/pcap_live.go) links libpcap with cgo on
+  # Linux and macOS and loads Npcap's wpcap.dll at run time on Windows. This
+  # runner is linux/amd64 with libpcap-dev and no C cross-compilers, so:
+  # linux/amd64 with cgo; Windows pure Go (capture through Npcap); the other
+  # Linux architectures pure Go, without live capture (offline
+  # --analyze-pcap still works). macOS is built on a macOS runner with cgo
+  # (.goreleaser.darwin.yaml).
+  - id: netsplain-linux-amd64
+    main: ./cmd/netsplain
+    binary: netsplain
+    goos:
+      - linux
+    goarch:
+      - amd64
+    ldflags:
+      - -s -w
+    env:
+      - CGO_ENABLED=1
+  - id: netsplain
+    main: ./cmd/netsplain
+    binary: netsplain
+    goos:
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - 386
+      - arm
+      - arm64
+    goarm:
+      - 6
+      - 7
+    ignore:
+      - goos: linux
+        goarch: amd64
+      - goos: windows
+        goarch: arm
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w
+    env:
+      - CGO_ENABLED=0
+
+archives:
+  - format: tar.gz
+    format_overrides:
+      - goos: windows
+        format: zip
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+
+checksum:
+  name_template: 'checksums.txt'
+
+snapshot:
+  name_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'

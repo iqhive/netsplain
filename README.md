@@ -176,6 +176,10 @@ Roadmap details have moved to [FEATURES.md](FEATURES.md). Refer there for propos
 
 ## Installation
 
+### Binary packaging
+
+No binary releases have been published. Packaging configuration is provided for future releases; build from source below.
+
 ### Build from Source
 ```bash
 git clone https://github.com/iqhive/netsplain.git

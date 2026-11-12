@@ -1,0 +1,42 @@
+# macOS release binaries, built on a macOS runner (CI job release-darwin)
+# with cgo so live capture links the system libpcap; the Linux and
+# Windows binaries come from .goreleaser.yaml on a Linux runner. Both
+# archs build here: Go passes clang -arch for GOARCH, and the SDK's
+# libpcap is universal.
+project_name: netsplain
+
+builds:
+  - id: netsplain-darwin
+    main: ./cmd/netsplain
+    binary: netsplain
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+    env:
+      - CGO_ENABLED=1
+
+archives:
+  - format: tar.gz
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
+
+checksum:
+  name_template: 'checksums-darwin.txt'
+
+snapshot:
+  name_template: "{{ incpatch .Version }}-next"
+
+# The Linux job creates the release and writes its notes; this one adds
+# the macOS archives and their checksums to it.
+changelog:
+  disable: true
+
+release:
+  mode: append

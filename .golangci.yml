@@ -1,0 +1,13 @@
+# golangci-lint v2 configuration.
+# Standard error-handling exclusions and staticcheck without style suggestions.
+version: "2"
+linters:
+  exclusions:
+    presets:
+      - std-error-handling
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - -ST*
+        - -QF*
