@@ -1592,6 +1592,15 @@ func (c *Client) DiscoverMTUWithHintAndProgress(mtuHint int, progressCallback co
 	return maxMTU, nil
 }
 
+// udpIPHeaderLen is the IP and UDP header bytes a datagram to target adds
+// to its payload: 28 over IPv4, 48 over IPv6.
+func udpIPHeaderLen(target string) int {
+	if ip := net.ParseIP(target); ip != nil && ip.To4() == nil {
+		return 48
+	}
+	return 28
+}
+
 // minProbeMTU is the smallest MTU the discovery probes (the IPv4 minimum
 // reassembly size); maxProbeMTU is the largest representable IP datagram.
 const (
@@ -1612,8 +1621,17 @@ func (c *Client) discoverMTUSingleAddressWithHint(addr string, mtuHint int) (int
 		interfaceMTU = 1500
 	}
 
-	if mtuHint <= 0 {
-		mtuHint = interfaceMTU
+	searchMTU := interfaceMTU
+	hostCap := 0
+	if d := hostMaxUDPDatagram(); d > 0 {
+		hostCap = d + udpIPHeaderLen(routeTarget)
+		if hostCap < searchMTU {
+			searchMTU = hostCap
+		}
+	}
+
+	if mtuHint <= 0 || mtuHint > searchMTU {
+		mtuHint = searchMTU
 	}
 
 	timeout := mtuProbeTimeout
@@ -1632,6 +1650,10 @@ func (c *Client) discoverMTUSingleAddressWithHint(addr string, mtuHint int) (int
 		return false, lastErr
 	}
 
+	// Check reachability with the smallest size before searching the range. No
+	// response indicates an unreachable UDP port. Its RTT also determines the
+	// remaining probe timeouts, keeping black-holed probes bounded to a few
+	// RTTs.
 	var baselineRTT time.Duration
 	baselineRTT, err = c.probeUDPReachability(addr)
 	if err != nil {
@@ -1639,9 +1661,12 @@ func (c *Client) discoverMTUSingleAddressWithHint(addr string, mtuHint int) (int
 	}
 	timeout = adaptiveProbeTimeout(baselineRTT)
 
-	optimalMTU, err := searchPathMTU(probe, minProbeMTU, mtuHint, interfaceMTU)
+	optimalMTU, err := searchPathMTU(probe, minProbeMTU, mtuHint, searchMTU)
 	if err != nil {
 		return 0, err
+	}
+	if optimalMTU == hostCap && hostCap < interfaceMTU {
+		iqlog.Warnf("MTU discovery to %s stopped at %d bytes: this host sends no UDP datagram over %d bytes (sysctl net.inet.udp.maxdgram), so the path MTU is at least %d, up to the interface MTU %d; raise net.inet.udp.maxdgram to measure further", addr, optimalMTU, hostCap-udpIPHeaderLen(routeTarget), optimalMTU, interfaceMTU)
 	}
 
 	iqlog.Debugf("Binary search found optimal MTU: %d (hint was %d)", optimalMTU, mtuHint)
@@ -1769,6 +1794,17 @@ func searchPathMTU(probe mtuProbe, minMTU, startMTU, maxMTU int) (int, error) {
 	return best, nil
 }
 
+// interfaceMTULimit is the upper bound an interface's MTU sets for
+// discovery. Windows reports its loopback MTU as 0xFFFFFFFF ("no limit"),
+// which net.Interface carries as -1; discovery searched 576 to -1 and
+// found nothing. A non-positive MTU is the IP maximum.
+func interfaceMTULimit(mtu int) int {
+	if mtu <= 0 || mtu > maxProbeMTU {
+		return maxProbeMTU
+	}
+	return mtu
+}
+
 func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
 	ip := net.ParseIP(targetAddr)
 	if ip == nil {
@@ -1781,7 +1817,7 @@ func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
 		iface, _, _, err := r.Route(ip)
 		if err == nil && iface != nil {
 			iqlog.Debugf("Found route to %s via interface %s (MTU: %d)", targetAddr, iface.Name, iface.MTU)
-			return iface.MTU, nil
+			return interfaceMTULimit(iface.MTU), nil
 		}
 		if err != nil {
 			iqlog.Warnf("Routing table lookup failed for %s: %v", targetAddr, err)
@@ -1810,7 +1846,7 @@ func (c *Client) getRouteAwareMTU(targetAddr string) (int, error) {
 			if ipnet, ok := addr.(*net.IPNet); ok {
 				if ipnet.Contains(ip) {
 					iqlog.Debugf("Found %s in subnet %s on interface %s (MTU: %d)", targetAddr, ipnet.String(), iface.Name, iface.MTU)
-					return iface.MTU, nil
+					return interfaceMTULimit(iface.MTU), nil
 				}
 			}
 		}

@@ -25,6 +25,7 @@ NetSplain operates in both server and client modes, enabling comprehensive netwo
 - **TCP Fast Open diagnostics**: every TCP and TLS test dials with TCP Fast Open, reports per stream whether SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often
 - **Congestion control reporting**: each throughput leg names the congestion control algorithm of its sender (the client's on upload, the server's on download), read from the socket where the OS allows it, in the console tables and the JSON
 - **Optional MP-QUIC**: a multipath QUIC throughput test over several local addresses (`--mp-quic`), with a per-path breakdown of rates and of declared versus real loss
+- **PCAP analysis**: the run's own headers-only capture is analyzed after each server address for TCP loss and recovery, handshake trouble, ECN/DSCP marking and UDP datagrams that never arrived; `--analyze-pcap` does the same for any existing capture, and compares two ends' captures of the same flows
 
 ## Features
 
@@ -129,7 +130,7 @@ netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1
   CLI and interactive runs first require a reply to a small UDP probe. If the server's UDP measurement port does not respond after three attempts, the UDP throughput group is skipped for that address instead of sending traffic for every test size. Other tests continue.
 - `--quic` - Run QUIC tests (default: false)
 - `--mp-quic` - Enable MP-QUIC (default: false). It is an enable flag, not a test selector: the client adds the MP-QUIC test to whatever else runs (with no other test flag, to the default set), and the server opens its MP-QUIC listener. See [MP-QUIC](#mp-quic-multipath-quic).
-- `--mtu-discovery` - Run MTU discovery (default: false). Probes are sent with Don't-Fragment set (Linux, macOS, FreeBSD, Windows); on other platforms discovery reports an error rather than a fabricated MTU.
+- `--mtu-discovery` - Run MTU discovery (default: false). Probes are sent with Don't-Fragment set (Linux, macOS, FreeBSD, Windows); on other platforms discovery reports an error rather than a fabricated MTU. macOS and FreeBSD send no UDP datagram larger than `net.inet.udp.maxdgram` (9216 bytes by default), so discovery stops there (9244 over IPv4) and warns that the path MTU is at least that; raise the sysctl to measure jumbo paths beyond it. On Windows, Go's clock advances in timer ticks (0.5-15.6 ms), so latency, jitter and time-to-first-byte below a tick read as 0 or one tick.
 - `--mtu-hint` - MTU hint for testing in bytes (0 = auto-detect from TCP MSS, default: 0)
 - `--qos` - Run QoS/DSCP validation tests (default: false)
 - `--parallel` - Parallel connections (default: 1)
@@ -378,7 +379,7 @@ The keys are the flag names. The file is optional and read from the working dire
 
 TCP Fast Open (TFO) lets a client put its first request in the SYN. It is not TLS-only: NetSplain's plain TCP test and its TLS TCP test both dial with TFO by default (the JSON request, or the TLS ClientHello, rides in the SYN), next to the dedicated `--tcp-fastopen`/`--tls-fastopen` tests. That makes every TCP run a TFO measurement too, which matters because middleboxes that mishandle TFO break real traffic in ways ordinary tests never see.
 
-**Per-stream status.** Each TCP/TLS result carries the kernel's view of every stream (`tcp_streams[]` in the JSON: `syn_data`, `fast_open_client_fail`, `ready_ms`, `early_response`, the client's TCP_INFO at the end of the upload and, from a server that reports socket diagnostics, the server's view of the same connection: its TCP_INFO, its TFO verdict and its host counters). The tables gain a `Fast Open` row only when a stream tried TFO:
+**Per-stream status.** Each TCP/TLS result carries the kernel's view of every stream (`tcp_streams[]` in the JSON: `syn_data`, `fast_open_client_fail`, `ready_ms`, `early_response`, the client's TCP_INFO at the end of the upload and, from a server that reports socket diagnostics, the server's view of the same connection: its TCP_INFO, its TFO verdict and its host counters). On Windows the kernel view comes from `SIO_TCP_INFO` (no elevation needed): RTT, cwnd, windows, bytes sent/received/retransmitted and Windows' own retransmit and timeout episode counts. Windows does not report the TFO outcome, so `syn_data` is absent there (`no_syn_data` marks it). The tables gain a `Fast Open` row only when a stream tried TFO:
 
 ```
 │ Fast Open                │                used 1/1 │                       - │
@@ -500,12 +501,44 @@ MP-QUIC: round-robin scheduler, multipath negotiated, max 4 paths; local address
 Errors identify missing listeners, protocol mismatches, unreachable UDP endpoints and local send failures. When a probe advertises a different listener port, the diagnostic includes that port.
 
 Caveats:
-- **Throughput ceiling**: the fork uses GSO only while a single path can send (otherwise one `sendmsg` per packet), which limits a host to roughly 0.8-1 Gbps whatever the number of paths. Above that, MP-QUIC figures measure CPU, not links.
-- RTT skew can affect scheduling and loss recovery. Compare declared loss with matched endpoint counters.
-- **Platforms**: Windows sends from one local address only; FreeBSD from one IPv4 address (several IPv6 addresses work). Several addresses on those are a configuration error. Only Linux has been run; macOS, Windows and FreeBSD are compiled only.
+- **CPU limits**: GSO is used only while one path can send. Multiple active paths require more per-packet work and can become CPU-bound.
+- **RTT skew**: every path has its own packet-number space, loss recovery and uncoupled congestion window. Compare declared and observed loss when diagnosing paths with different RTTs.
+- **Platforms**: Windows sends from one local address only; FreeBSD from one IPv4 address (several IPv6 addresses work). Several addresses on those are a configuration error. The test suite runs on Linux, macOS and Windows in CI; FreeBSD support is limited to the socket capabilities described above.
+- **NAT**: path tags connect client source addresses to server-observed tuples. Shared path IDs provide a fallback when tags are unavailable. A flow that cannot be matched has unknown remote counters (`peer_matched: false`); its remote figures and real loss display as `-`.
 - **Statistics**: per-path rates count UDP payload bytes, QUIC headers, retransmissions and ACKs included, so they add up to slightly more than the goodput. Per-path RTT mixes in the return path. The second path starts carrying traffic 2-3 RTTs after the handshake.
 - **Interactive UI** (`--cli-ui`): `MP-QUIC Test` is a row of the test selection (ticked from the start with `--mp-quic`); a hint under the list names the settings it will use. Locally it runs the Large size with the `--mp-quic-*` settings and live progress per leg; the results show the throughput table followed by one line per leg and path (rate, share, declared and real loss, SRTT, window) and the notes. In remote API mode it calls `POST /api/test/mp_quic` with the port, scheduler and path limit, but not `--mp-quic-local-addrs`, which names this machine's addresses: the API host runs one path from its own source address.
 - Not covered: trend CSV stores (scheduled jobs are TCP or UDP only) and sizes other than Large. The automatic PCAP filter includes `--mp-quic-port` on both ends. Both QUIC libraries honour the `QUIC_GO_*` environment variables and may each print a UDP buffer warning; the binary grows by about 1.4 MB.
+
+## PCAP analysis
+
+Every capture netsplain writes (the client's automatic ring, a `--pcap` file, a server's ring) can be turned into per-flow findings that say what happened, where relative to the capture point, and what to check. The analysis reads packets only; it sends nothing, needs no libpcap and runs on every OS. Captures are headers only by default, and payload sizes come from each record's original length, so nothing is lost by that.
+
+Analyzers, each with findings of its own kinds:
+- `tcp-loss`: retransmissions (fast, after a timeout, probes), spurious retransmissions, loss before this host apart from reordering on the path, capture gaps, zero-window and window-limited time, resets (also resets a box injected);
+- `handshake`: SYN and SYN-ACK retransmissions, unanswered and refused connections, options not answered or not offered, clamped MSS, TCP Fast Open cookies and SYN data;
+- `marking`: ECN negotiation, bleaching, CE marks and their echo, ECT(1) re-marking, QUIC turning ECN off, DSCP values alternating within a connection;
+- `udp-seq`: netsplain UDP test datagrams that never reached the capture point (tail included), reordering, duplicates and queueing delay;
+- `path-diff` (two captures only): MSS clamping, stripped options and SYN data, DSCP/ECN rewrites, hop counts, NAT, sequence rewriting, and loss between the two capture points.
+
+One capture point places a problem before or after this host, never on a hop; the findings say so, and the other end's capture narrows it down.
+
+**After a run** (`--pcap-analyze`, on by default): after each address's tests and investigations, the pass's own capture (automatic or `--pcap`, at most 256 MB) is analyzed while it is still open. Warning and critical findings are printed under `PCAP ANALYSIS` after the summary and keep the capture's segments pinned; every finding and each analyzer's per-flow detail is in `pcap_analysis[]` of `--json` and `--export-results`. Ctrl-C skips it. Findings never change the exit status.
+
+**Offline**:
+- `--analyze-pcap PATH` - Analyze a `.pcap`/`.pcapng` file, a rotating capture's `<set>.index.json` (all its segments) or a directory, print every finding and exit (`--json` prints only `{"pcap_analysis": [...]}`, `--export-results` writes it)
+- `--analyze-pcap-peer PATH` - The other end's capture of the same flows (one file or index on each side), to show what changed between the two capture points
+- `--analyze-pcap-from`, `--analyze-pcap-to` - Only packets in this window (RFC 3339)
+- `--analyze-pcap-local ADDRS` - The addresses of the host that captured (default: this host's interface addresses, else inferred from TTLs); without either, findings name both endpoints
+
+```bash
+# Analyze the client's automatic capture of earlier runs (path as printed at the end of a run)
+netsplain --analyze-pcap /tmp/netsplain_client_ipv4_20250101T070000Z-1.index.json
+
+# Compare the client's capture with the server's capture of the same test, as JSON
+netsplain --analyze-pcap client.pcap --analyze-pcap-peer server.pcap --analyze-pcap-local 192.0.2.50 --json
+```
+
+Not analyzed: ICMP (not in the automatic capture filter) and QUIC's own loss and sequence, which QUIC encrypts. See [FEATURES.md](FEATURES.md#pcap-analytics-post-processors) for each analyzer's evidence and limits.
 
 ## Examples
 

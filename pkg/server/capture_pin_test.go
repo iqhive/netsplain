@@ -36,12 +36,14 @@ func TestCaptureInterest(t *testing.T) {
 	}
 }
 
+// An investigation trial pins the server capture's segments covering it,
+// and the index names the trial and its client.
 func TestTrialConnectionPinsCaptureSegment(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 
 	dir := t.TempDir()
 	capture, err := pcap.NewLiveCapture(pcap.CaptureConfig{

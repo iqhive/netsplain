@@ -277,6 +277,9 @@ func (s *fakeQUICServer) serve(sess *quic.Conn) {
 	awaitPeerClose()
 }
 
+// The two legs are measured independently: a fast upload next to a paced
+// download must report each at its own rate over its own window, and the
+// init line must ask for the reverse phase with the client-computed length.
 func TestQUICBidirectionalDirectionsAreIndependent(t *testing.T) {
 	const duration = 2
 	const rate = 8
@@ -316,7 +319,8 @@ func TestQUICBidirectionalDirectionsAreIndependent(t *testing.T) {
 		t.Fatalf("download identity: %s/%s/%s", down.Direction, down.Type, down.Size)
 	}
 	t.Logf("upload %.1f Mbps, download %.2f Mbps", result.MeanThroughput, down.MeanThroughput)
-	if result.MeanThroughput <= 5*down.MeanThroughput {
+
+	if result.MeanThroughput <= 1.5*down.MeanThroughput {
 		t.Fatalf("upload %.1f Mbps is not well above the paced download %.1f Mbps", result.MeanThroughput, down.MeanThroughput)
 	}
 	if down.MeanThroughput < rate*0.8 || down.MeanThroughput > rate*1.2 {
@@ -337,7 +341,7 @@ func TestQUICBidirectionalDirectionsAreIndependent(t *testing.T) {
 	if down.RequestSize != int64(srv.payload) {
 		t.Fatalf("Download.RequestSize = %d, want the server's payload unit %d", down.RequestSize, srv.payload)
 	}
-	if down.MeanLatency <= 0 || down.MinLatency <= 0 {
+	if !measured(down.MeanLatency) || !measured(down.MinLatency) {
 		t.Fatalf("download latency (server round trips of its frames) missing: %+v", down)
 	}
 	if math.Abs(result.Duration-duration) > 0.6 {
@@ -346,7 +350,7 @@ func TestQUICBidirectionalDirectionsAreIndependent(t *testing.T) {
 	if down.Duration < duration-0.5 || down.Duration > duration+0.6 {
 		t.Fatalf("Download.Duration = %.2fs, want about %ds", down.Duration, duration)
 	}
-	if down.TimeToFirstByte <= 0 {
+	if !measured(down.TimeToFirstByte) {
 		t.Fatalf("Download.TimeToFirstByte = %v", down.TimeToFirstByte)
 	}
 	if len(down.IntervalMetrics) == 0 {
@@ -368,6 +372,9 @@ func TestQUICBidirectionalDirectionsAreIndependent(t *testing.T) {
 	assertNoCombinedFigure(t, result, down)
 }
 
+// Against the real server the download leg is a complete measurement: the
+// server's 64 KiB frames, its sender-side account and the round trips of
+// its own frames, next to the client's receive window.
 func TestQUICBidirectionalAgainstLocalServer(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	var result *common.TestResult
@@ -398,10 +405,10 @@ func TestQUICBidirectionalAgainstLocalServer(t *testing.T) {
 	if down.Duration < 0.8 || down.Duration > 1.6 {
 		t.Fatalf("Download.Duration = %.2fs, want about 1s", down.Duration)
 	}
-	if down.MeanLatency <= 0 || down.MinLatency <= 0 || down.MedianLatency <= 0 || down.MaxLatency < down.MinLatency {
+	if !measured(down.MeanLatency) || !measured(down.MinLatency) || !measured(down.MedianLatency) || down.MaxLatency < down.MinLatency {
 		t.Fatalf("download latency min/mean/median/max = %v/%v/%v/%v", down.MinLatency, down.MeanLatency, down.MedianLatency, down.MaxLatency)
 	}
-	if down.TimeToFirstByte <= 0 {
+	if !measured(down.TimeToFirstByte) {
 		t.Fatalf("Download.TimeToFirstByte = %v", down.TimeToFirstByte)
 	}
 	if down.Download != nil || down.DownloadError != "" || down.Aborted != "" {

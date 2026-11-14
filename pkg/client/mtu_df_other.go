@@ -9,3 +9,7 @@ import "net"
 func setDontFragment(conn *net.UDPConn, network string) error {
 	return errDontFragmentUnsupported
 }
+
+// hostMaxUDPDatagram is 0: this platform sends UDP datagrams up to the
+// IP maximum, so only the path limits MTU discovery.
+func hostMaxUDPDatagram() int { return 0 }

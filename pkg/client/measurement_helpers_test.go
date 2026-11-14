@@ -220,6 +220,8 @@ func startEchoServer(t *testing.T, delayFor int, delay time.Duration) net.Addr {
 	return ln.Addr()
 }
 
+// Latency probes must have a read deadline and must not attribute a late
+// echo to the next probe.
 func TestProbeChannelTimeoutAndStaleEcho(t *testing.T) {
 	addr := startEchoServer(t, 2, probeTimeout+500*time.Millisecond)
 	conn, err := net.Dial("tcp", addr.String())
@@ -233,7 +235,7 @@ func TestProbeChannelTimeoutAndStaleEcho(t *testing.T) {
 	}
 
 	rtt, ok, err := pc.probe()
-	if err != nil || !ok || rtt <= 0 || rtt > 1000 {
+	if err != nil || !ok || !measured(rtt) || rtt > 1000 {
 		t.Fatalf("probe 1: rtt=%v ok=%v err=%v", rtt, ok, err)
 	}
 

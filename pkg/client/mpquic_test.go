@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,8 +58,15 @@ func needLoopbackAlias(t *testing.T) {
 	_ = c.Close()
 }
 
+// Two loopback source addresses, round-robin, both legs: two paths that
+// each carry traffic in both legs, matched with the server's counters,
+// shares adding up, progress labelled mp_quic, and the fork's congestion
+// control once it is reported.
 func TestMPQUICTwoPathsEndToEnd(t *testing.T) {
 	needLoopbackAlias(t)
+	if err := common.MPQUICMultiAddrSupported(runtime.GOOS, true); err != nil {
+		t.Skip(err)
+	}
 	s, c := startMPQUICServer(t, true)
 
 	var mu sync.Mutex
@@ -159,17 +167,7 @@ func TestMPQUICTwoPathsEndToEnd(t *testing.T) {
 		if leg.dir == common.DirectionDownload {
 			wantSide = common.CCSideServer
 		}
-		if linkedVersion(common.MPQUICGoModule) == "" {
-			cc := leg.r.CongestionControl
-			if cc == nil || cc.Side != wantSide || cc.Source != common.CCSourceUnknown || cc.Detail != "mp-quic-go not in build info" {
-				t.Errorf("%s: missing build info: %+v", leg.name, cc)
-			}
-		} else {
-			if cc := leg.r.CongestionControl; cc == nil || cc.Algorithm != "newreno" || cc.Source != common.CCSourceLibrary || cc.Side != wantSide ||
-				cc.Detail != "mp-quic-go v0.3.1, one uncoupled controller per path" {
-				t.Errorf("%s: congestion control %+v, want newreno/library/%s with the mp-quic-go detail", leg.name, cc, wantSide)
-			}
-		}
+		checkQUICLibraryCC(t, leg.name+": congestion control", leg.r.CongestionControl, common.MPQUICGoModule, wantSide, "one uncoupled controller per path")
 
 		for _, p := range info.Paths {
 			if p.RealLost != 0 || p.PacketsReceived > p.PacketsSent {
@@ -194,8 +192,14 @@ func downOf(r *common.TestResult) *common.TestResult {
 	return &common.TestResult{}
 }
 
+// A one-way run has only the upload's boundary: the client's
+// acknowledgement of the server's result frame, sent after the server cut
+// its counters, is not loss.
 func TestMPQUICOneWayBoundary(t *testing.T) {
 	needLoopbackAlias(t)
+	if err := common.MPQUICMultiAddrSupported(runtime.GOOS, true); err != nil {
+		t.Skip(err)
+	}
 	s, c := startMPQUICServer(t, true)
 	req := mpquicRequest(c, s.GetMPQUICPort(), 1, true, common.MPQUICOptions{LocalAddrs: []string{"127.0.0.1", "127.0.0.2"}})
 	for run := 0; run < 2; run++ {
@@ -273,6 +277,7 @@ func TestMPQUICInvalidOptions(t *testing.T) {
 	}
 }
 
+// One usable local address still runs, single-path, and says why.
 func TestMPQUICSingleLocalAddressNote(t *testing.T) {
 	s, c := startMPQUICServer(t, true)
 	req := mpquicRequest(c, s.GetMPQUICPort(), 1, true, common.MPQUICOptions{LocalAddrs: []string{"127.0.0.1", "::1"}})
@@ -284,8 +289,13 @@ func TestMPQUICSingleLocalAddressNote(t *testing.T) {
 	if info == nil || len(info.Paths) != 1 {
 		t.Fatalf("MPQUIC = %+v, want one path", info)
 	}
-	if !strings.Contains(info.Note, "one local address: single path") {
-		t.Errorf("Note = %q", info.Note)
+
+	wantNote := "one local address: single path"
+	if common.MPQUICMultiAddrSupported(runtime.GOOS, true) != nil {
+		wantNote = "one local address only"
+	}
+	if !strings.Contains(info.Note, wantNote) {
+		t.Errorf("Note = %q, want it to contain %q", info.Note, wantNote)
 	}
 	if p := info.Paths[0]; !p.PeerMatched || p.BytesSent == 0 || p.SharePct != 100 {
 		t.Errorf("path = %+v", p)

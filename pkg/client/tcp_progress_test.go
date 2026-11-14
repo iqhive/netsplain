@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"net"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -439,6 +440,23 @@ func TestTCPProgressStalledCallbackKeepsTime(t *testing.T) {
 	}
 }
 
+// End to end on the plain path with two streams: each leg goes
+// connecting -> running -> finishing, the totals are the whole run's (not
+// stream 0's), the download's rate is both streams' paced rate, and nothing
+// is reported after the call returns.
+// checkUploadFinishingBytes compares the upload leg's "finishing" bytes,
+// which count what the writes returned, with the result's, which count at
+// least what the server received. They are equal, except on Windows: a
+// write the send window's deadline cancels returns 0 there although part
+// of it left, so the result may exceed the progress by one write per
+// stream (at most two 64 KiB writes in these tests).
+func checkUploadFinishingBytes(t *testing.T, progress, result int64, format string) {
+	t.Helper()
+	if gap := result - progress; gap != 0 && (runtime.GOOS != "windows" || gap < 0 || gap > 2*64*1024) {
+		t.Fatalf(format, progress, result)
+	}
+}
+
 func TestTCPProgressParallelAggregate(t *testing.T) {
 	const rate = 8
 	srv := startFakeTCPServer(t, fakeDownloadPaced, rate)
@@ -462,9 +480,7 @@ func TestTCPProgressParallelAggregate(t *testing.T) {
 	upEnd := checkLeg(t, "upload", up, common.TCPTest)
 	downEnd := checkLeg(t, "download", down, common.TCPTest)
 
-	if upEnd.BytesSent != result.BytesSent {
-		t.Fatalf("upload finishing BytesSent = %d, run sent %d over both streams", upEnd.BytesSent, result.BytesSent)
-	}
+	checkUploadFinishingBytes(t, upEnd.BytesSent, result.BytesSent, "upload finishing BytesSent = %d, run sent %d over both streams")
 	if downEnd.BytesReceived != result.Download.BytesReceived || downEnd.BytesReceived != atomic.LoadInt64(&srv.bytesSent) {
 		t.Fatalf("download finishing BytesReceived = %d, run received %d, fake sent %d",
 			downEnd.BytesReceived, result.Download.BytesReceived, atomic.LoadInt64(&srv.bytesSent))
@@ -513,6 +529,8 @@ func TestTCPProgressOneWayRun(t *testing.T) {
 	}
 }
 
+// An auto-mode plateau ends the upload early; its leg must still close with
+// a finishing report before the download leg starts.
 func TestTCPProgressPlateauFinishesUpload(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	req := common.ConfigToTestRequest("127.0.0.1", c.serverTCPPort, 0, 0, 0, 53, "", false, false, false, false, true, nil).
@@ -534,9 +552,7 @@ func TestTCPProgressPlateauFinishesUpload(t *testing.T) {
 	up, down := splitLegs(t, rec.all())
 	upEnd := checkLeg(t, "upload", up, common.TCPTest)
 	checkLeg(t, "download", down, common.TCPTest)
-	if upEnd.BytesSent != result.BytesSent {
-		t.Fatalf("upload finishing BytesSent = %d, run sent %d", upEnd.BytesSent, result.BytesSent)
-	}
+	checkUploadFinishingBytes(t, upEnd.BytesSent, result.BytesSent, "upload finishing BytesSent = %d, run sent %d")
 }
 
 // A run that cannot connect reports one "failed" after "connecting", no
@@ -563,6 +579,9 @@ func TestTCPProgressConnectFailure(t *testing.T) {
 	}
 }
 
+// The directly driven Fast Open path must report both legs for every stream
+// under its result label. Direct invocation avoids dependence on host Fast
+// Open sysctls.
 func TestTCPFastOpenProgress(t *testing.T) {
 	const rate = 8
 	srv := startFakeTCPServer(t, fakeDownloadPaced, rate)
@@ -586,9 +605,7 @@ func TestTCPFastOpenProgress(t *testing.T) {
 	up, down := splitLegs(t, rec.all())
 	upEnd := checkLeg(t, "upload", up, common.TCPFastOpenTest)
 	downEnd := checkLeg(t, "download", down, common.TCPFastOpenTest)
-	if upEnd.BytesSent != result.BytesSent {
-		t.Fatalf("upload finishing BytesSent = %d, run sent %d over both streams", upEnd.BytesSent, result.BytesSent)
-	}
+	checkUploadFinishingBytes(t, upEnd.BytesSent, result.BytesSent, "upload finishing BytesSent = %d, run sent %d over both streams")
 	if downEnd.BytesReceived != result.Download.BytesReceived {
 		t.Fatalf("download finishing BytesReceived = %d, run received %d", downEnd.BytesReceived, result.Download.BytesReceived)
 	}
@@ -667,6 +684,8 @@ func TestTCPFastOpenProgressStreamFailure(t *testing.T) {
 	}
 }
 
+// The TLS Fast Open path reports under its own label against the real TLS
+// listener.
 func TestTLSFastOpenProgress(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", true)
 	req := common.ConfigToTestRequest("127.0.0.1", c.serverTCPPort, c.serverTLSPort, 0, 0, 53, "", false, true, false, false, true, nil).
@@ -684,9 +703,7 @@ func TestTLSFastOpenProgress(t *testing.T) {
 	}
 	up, down := splitLegs(t, rec.all())
 	upEnd := checkLeg(t, "upload", up, common.TLSFastOpenTest)
-	if upEnd.BytesSent != result.BytesSent {
-		t.Fatalf("upload finishing BytesSent = %d, run sent %d", upEnd.BytesSent, result.BytesSent)
-	}
+	checkUploadFinishingBytes(t, upEnd.BytesSent, result.BytesSent, "upload finishing BytesSent = %d, run sent %d")
 	if result.Download == nil {
 		t.Fatalf("no download leg: DownloadError=%q", result.DownloadError)
 	}

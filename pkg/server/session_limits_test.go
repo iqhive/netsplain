@@ -94,6 +94,8 @@ func TestNegativeDurationIsClamped(t *testing.T) {
 	}
 }
 
+// crypto/tls makes write timeouts permanent. A download handler must end
+// its session at the first timeout when its peer stops reading.
 func TestTLSDownloadWriteTimeoutEndsSession(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, true, "", "")
 	if err := s.Start(); err != nil {
@@ -101,12 +103,17 @@ func TestTLSDownloadWriteTimeoutEndsSession(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Stop() })
 
-	conn, err := tls.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(s.GetTLSPort())), &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test server
+	raw, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(s.GetTLSPort())))
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	if err := raw.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+		t.Fatal(err)
+	}
+	conn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test server
 	defer conn.Close()
-	if _, err := conn.Write([]byte(`{"type":"tcp","size":"large","parallel":1,"duration":60,"buffer-size":0,"mode":"download"}` + "\n")); err != nil {
+	if _, err := conn.Write([]byte(`{"type":"tcp","size":"large","parallel":1,"duration":60,"buffer-size":64,"mode":"download"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	r := bufio.NewReader(conn)
@@ -115,21 +122,29 @@ func TestTLSDownloadWriteTimeoutEndsSession(t *testing.T) {
 		t.Fatalf("ack: %v", err)
 	}
 
-	time.Sleep(6 * time.Second)
+	pause := 6 * time.Second
+	if runtime.GOOS == "windows" {
+		pause = 9 * time.Second
+	}
+	time.Sleep(pause)
 	start := time.Now()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	buf := make([]byte, 64*1024)
+	var drained int64
 	for {
-		if _, err := conn.Read(buf); err != nil {
+		n, err := conn.Read(buf)
+		drained += int64(n)
+		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				t.Fatal("TLS download handler kept the session open after a write timeout")
+				t.Fatalf("TLS download handler kept the session open after a write timeout (%d bytes drained)", drained)
 			}
 			break
 		}
-		if time.Since(start) > 10*time.Second {
-			t.Fatal("server kept streaming after its write timed out")
+		if el := time.Since(start); el > 10*time.Second {
+			t.Fatalf("server kept streaming after its write timed out: %d bytes drained in %v (%.1f MB/s)", drained, el, float64(drained)/el.Seconds()/1e6)
 		}
 	}
+	t.Logf("server closed the session %v after the pause, %d bytes drained", time.Since(start), drained)
 }
 
 // A frame header claiming more than common.MaxFrameBytes is a protocol

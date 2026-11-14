@@ -37,3 +37,7 @@ func setDontFragment(conn *net.UDPConn, network string) error {
 	}
 	return nil
 }
+
+// hostMaxUDPDatagram is 0: this platform sends UDP datagrams up to the
+// IP maximum, so only the path limits MTU discovery.
+func hostMaxUDPDatagram() int { return 0 }

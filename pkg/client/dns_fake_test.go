@@ -76,6 +76,8 @@ func (f *fakeDNSServer) seen() []dnsmessage.Type {
 	return append([]dnsmessage.Type(nil), f.types...)
 }
 
+// DNS tests must use the configured server address, port and record type
+// rather than the operating system resolver.
 func TestDNSTestQueriesConfiguredServer(t *testing.T) {
 	f := startFakeDNS(t)
 	port := f.conn.LocalAddr().(*net.UDPAddr).Port
@@ -108,7 +110,7 @@ func TestDNSTestQueriesConfiguredServer(t *testing.T) {
 			t.Fatalf("query type %v sent, want AAAA (record type ignored)", typ)
 		}
 	}
-	if result.MeanLatency <= 0 {
+	if !measured(result.MeanLatency) {
 		t.Fatalf("latency not measured: %+v", result)
 	}
 }

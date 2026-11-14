@@ -124,6 +124,10 @@ func (c *Client) runFastOpenProbe(ctx context.Context, addr string) *common.Fast
 	return p
 }
 
+// fastOpenProbeConn opens one Fast Open connection to addr, sends the probe
+// request, reads the one-line reply and asks the kernel whether the SYN
+// carried data. A connection that could not be completed returns an error
+// (also recorded in the returned FastOpenProbeConn).
 func fastOpenProbeConn(ctx context.Context, addr string) (common.FastOpenProbeConn, *common.ProbeReply, error) {
 	var pc common.FastOpenProbeConn
 	fail := func(err error) (common.FastOpenProbeConn, *common.ProbeReply, error) {
@@ -159,7 +163,7 @@ func fastOpenProbeConn(ctx context.Context, addr string) (common.FastOpenProbeCo
 
 	line, err := bufio.NewReader(io.LimitReader(conn, fastOpenProbeReplyLimit)).ReadBytes('\n')
 	pc.ReplyMs = float64(time.Since(start)) / float64(time.Millisecond)
-	if ks, ok := common.ReadTCPKernelStats(conn); ok {
+	if ks, ok := common.ReadTCPKernelStats(conn); ok && !ks.NoSYNData {
 		syn := ks.SYNData
 		pc.SYNData = &syn
 		pc.FastOpenClientFail = ks.FastOpenClientFail

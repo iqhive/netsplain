@@ -22,9 +22,26 @@ const tcpDownloadWriteTimeout = 10 * time.Second
 // server's own socket, so a report can tell them from the client's.
 const tcpRetransmitMethodServer = "tcp_info (server)"
 
+// tcpRetransmitMethodServerBytes labels a server whose statistics count
+// retransmitted bytes (Windows' SIO_TCP_INFO): the segment total is
+// derived from them at the send MSS.
+const tcpRetransmitMethodServerBytes = "sio_tcp_info (server, segments from bytes)"
+
+// tcpDownloadPhase is the server->client leg of a bidirectional TCP test. It
+// runs on the client's connection right after the upload result was sent,
+// streams length-framed random payload for durationSec, then writes an end
+// frame and a result frame describing what was sent, and half-closes. The
+// client measures the leg from what it receives; the result frame only
+// supplies the sender-side figures (bytes sent, frame size, socket state)
+// and, from diag, the server's view of the connection at the end of the leg.
 func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testType common.TestType, durationSec int, diag *connDiag) {
 	_ = conn.SetReadDeadline(time.Time{})
 
+	// Keep reading the client for the whole phase. On the EOF path this
+	// returns at once; on the timer path it consumes the tail the client is
+	// still sending, because closing a socket with unread bytes sends a RST
+	// that would destroy the download the client is in the middle of
+	// receiving.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -117,11 +134,22 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 		TCPSendBufferKB:          kb,
 		TCPSendBufferIsOSDefault: p.BufferSize <= 0,
 	}
-	if runtime.GOOS == "linux" {
+	switch {
+	case runtime.GOOS == "linux":
 		retrans := common.TCPTotalRetrans(conn)
 		result.TCPTotalRetransmissions = retrans
 		result.TCPRetransmissions = retrans
 		result.TCPRetransmitMethod = tcpRetransmitMethodServer
+
+	default:
+		if ks, ok := common.ReadTCPKernelStats(conn); ok {
+			retrans := ks.EstimatedRetransSegments()
+			result.TCPTotalRetransmissions = retrans
+			result.TCPRetransmissions = retrans
+			result.TCPFastRetransmissions = ks.FastRetrans
+			result.TCPTimeoutRetransmissions = ks.TimeoutEpisodes
+			result.TCPRetransmitMethod = tcpRetransmitMethodServerBytes
+		}
 	}
 	if stalled {
 		result.Aborted = "write-stalled"

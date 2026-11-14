@@ -153,14 +153,21 @@ func captureQoSDisplay(t *testing.T, result common.TestResult) string {
 	if err != nil {
 		t.Fatalf("create stdout pipe: %v", err)
 	}
+	// Drained while the display writes: a Windows pipe buffers only a few
+	// KB, so reading afterwards would block the display forever.
+	var output bytes.Buffer
+	copied := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&output, reader)
+		copied <- err
+	}()
 	os.Stdout = writer
 	common.DisplayQoSResults([]common.TestResult{result})
+	os.Stdout = original
 	if err := writer.Close(); err != nil {
 		t.Fatalf("close stdout pipe: %v", err)
 	}
-	os.Stdout = original
-	var output bytes.Buffer
-	if _, err := io.Copy(&output, reader); err != nil {
+	if err := <-copied; err != nil {
 		t.Fatalf("read captured QoS display: %v", err)
 	}
 	if err := reader.Close(); err != nil {

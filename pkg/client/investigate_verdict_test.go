@@ -451,6 +451,9 @@ func TestAckTTLLocationBeyondHop1(t *testing.T) {
 	}
 }
 
+// Server-assisted evidence: segments missing at the server with the
+// server host dropping none means path loss; dropped by the host means
+// its own firewall.
 func TestServerEvidenceSummary(t *testing.T) {
 	stalledView := func(hostDropped int64) trialRun {
 		tr := mkTrials(common.TFOArmEarly, 1, 1, nil)[0]
@@ -484,6 +487,12 @@ func TestServerEvidenceSummary(t *testing.T) {
 	v6.Server.ClientAddr = "[2001:db8::5]:40000"
 	if s = summarizeServerEvidence([]trialRun{v6}, syntheticHops(), nil); s.location != nil {
 		t.Fatalf("IPv6 flow located by IPv4 counters: %+v", s.location)
+	}
+
+	win := stalledView(0)
+	win.Server.TCP = &common.TCPKernelStats{Source: "SIO_TCP_INFO v2", NoSYNData: true, NoRTOCounts: true}
+	if s = summarizeServerEvidence([]trialRun{win}, syntheticHops(), nil); s.stalledCompared != 0 || s.pathLossConfirmed || s.missingSegs != 0 {
+		t.Fatalf("Windows server counters read as loss: %+v", s)
 	}
 
 	bad := stalledView(0)

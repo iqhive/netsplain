@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"bitbucket.org/iqhive/iqlog/v3"
@@ -603,13 +602,17 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		UseFastOpen bool            `json:"use-fast-open,omitempty"`
 		MTUHint     int             `json:"mtu-hint,omitempty"`
 		Mode        string          `json:"mode,omitempty"`
-
+		// DownloadDuration is the length of the download leg a bidir client
+		// asks for; 0 means the same as the upload. It is separate from
+		// Duration because auto mode shortens the two legs independently.
 		DownloadDuration int `json:"download-duration,omitempty"`
-
+		// WantInfo on a probe asks for common.ServerInfo in the reply.
 		WantInfo bool `json:"want-info,omitempty"`
-
+		// Trial identifies an investigation connection deliberately aborted
+		// with RST. Marked resets are routine debug events; unmarked resets
+		// remain errors.
 		Trial bool `json:"trial,omitempty"`
-
+		// UploadEOF asks for a bounded drain of the final sender write.
 		UploadEOF bool `json:"upload-eof,omitempty"`
 	}
 
@@ -626,7 +629,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		case errors.Is(err, io.EOF):
 
 			iqlog.Debugf("Connection from %s closed before sending test parameters", clientAddr)
-		case paramsReader.n == 0 && errors.Is(err, syscall.ECONNRESET):
+		case paramsReader.n == 0 && isPeerAbort(err):
 
 			iqlog.Debugf("Connection from %s reset before sending test parameters", clientAddr)
 		case paramsReader.trialPrefix() && isPeerAbort(err):

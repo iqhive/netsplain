@@ -55,6 +55,10 @@ func readQUICDownload(t *testing.T, q *quicTestStream) quicDownloadTally {
 	}
 }
 
+// A bidir init turns the stream around after the upload result: the server
+// sends 64 KiB frames for download-duration, an end frame, and, once the
+// client's result frame has closed the ack stream, a second result frame
+// with the sender-side figures and the round trips its acks measured.
 func TestQUICBidirSecondResultFrame(t *testing.T) {
 	s := startTestServer(t)
 	_, stream := dialQUICStream(t, s)
@@ -102,7 +106,7 @@ func TestQUICBidirSecondResultFrame(t *testing.T) {
 	if down.Duration < 0.9 || down.Duration > 1.5 {
 		t.Errorf("Duration = %.2fs, want about the 1 s download-duration", down.Duration)
 	}
-	if down.MeanLatency <= 0 || down.MinLatency <= 0 || down.MaxLatency < down.MinLatency {
+	if !measured(down.MeanLatency) || !measured(down.MinLatency) || down.MaxLatency < down.MinLatency {
 		t.Errorf("latency min/mean/max = %v/%v/%v, want positive figures from %d acks",
 			down.MinLatency, down.MeanLatency, down.MaxLatency, tally.frames)
 	}

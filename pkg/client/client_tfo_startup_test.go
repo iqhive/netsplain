@@ -72,8 +72,12 @@ func TestStartupTFO_DisabledByConfig(t *testing.T) {
 		_, _ = cl.RunTestsWithRequest(tr)
 	})
 
-	if !strings.Contains(out, "Startup: TCP Fast Open disabled by configuration") {
-		t.Fatalf("expected disabled-by-config message, got: %q", out)
+	want := "Startup: TCP Fast Open disabled by configuration"
+	if !isTCPFastOpenSupported() {
+		want = "Startup: TCP Fast Open unsupported on this platform"
+	}
+	if !strings.Contains(out, want) {
+		t.Fatalf("expected %q, got: %q", want, out)
 	}
 }
 
@@ -151,6 +155,9 @@ func TestStartupTFO_SupportedMessageWhenLocalServer(t *testing.T) {
 	}
 }
 
+// Against a real netsplain server (Fast Open enabled on its listener) the
+// startup message must agree with the detection verdict, whichever way the
+// kernel decides.
 func TestStartupTFO_MessageMatchesDetectionAgainstRealServer(t *testing.T) {
 	srv := server.NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := srv.Start(); err != nil {
@@ -166,6 +173,12 @@ func TestStartupTFO_MessageMatchesDetectionAgainstRealServer(t *testing.T) {
 	available := cl.detectAndCacheTFO(ctx, tr)
 
 	out := captureStdout(func() { _, _ = cl.RunTestsWithRequest(tr) })
+	if !isTCPFastOpenSupported() {
+		if available || !strings.Contains(out, "Startup: TCP Fast Open unsupported on this platform") {
+			t.Fatalf("unsupported platform: detection %v, startup printed %q", available, out)
+		}
+		return
+	}
 	if available && !strings.Contains(out, "Startup: TCP Fast Open available") {
 		t.Fatalf("detection says available but startup printed: %q", out)
 	}

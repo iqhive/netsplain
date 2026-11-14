@@ -13,6 +13,9 @@ import (
 // all middleboxes on the path.
 const earlyResponseRTTs = 1.5
 
+// captureTCPStreamDiag records one stream's upload: dial facts, client
+// TCP_INFO sampled before download, the server's connection view and
+// classifyStreamStall's verdict. uploadMbps is the stream's upload rate.
 func captureTCPStreamDiag(conn net.Conn, stream int, dial tcpDialInfo, uploadMbps float64, server *common.ServerConnInfo) common.TCPStreamDiag {
 	d := common.TCPStreamDiag{
 		Stream:            stream,
@@ -40,11 +43,13 @@ func captureTCPStreamDiag(conn net.Conn, stream int, dial tcpDialInfo, uploadMbp
 	if conn != nil {
 		if ks, ok := common.ReadTCPKernelStats(conn); ok {
 			d.Kernel = ks
-			syn := ks.SYNData
-			d.SYNData = &syn
-			d.FastOpenClientFail = ks.FastOpenClientFail
-			if syn && ks.MinRTTUs > 0 && d.ReadyMs > 0 {
-				d.EarlyResponse = d.ReadyMs < earlyResponseRTTs*float64(ks.MinRTTUs)/1000
+			if !ks.NoSYNData {
+				syn := ks.SYNData
+				d.SYNData = &syn
+				d.FastOpenClientFail = ks.FastOpenClientFail
+				if syn && ks.MinRTTUs > 0 && d.ReadyMs > 0 {
+					d.EarlyResponse = d.ReadyMs < earlyResponseRTTs*float64(ks.MinRTTUs)/1000
+				}
 			}
 		}
 

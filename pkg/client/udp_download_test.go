@@ -219,6 +219,8 @@ func (s *fakeUDPServer) stream(client *net.UDPAddr, size, bandwidth, durationSec
 	}
 }
 
+// A default UDP run measures the download leg on the same socket right after
+// the upload, and never combines the two figures.
 func TestUDPBidirectionalAgainstLocalServer(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	req := &common.TestRequest{
@@ -273,7 +275,7 @@ func TestUDPBidirectionalAgainstLocalServer(t *testing.T) {
 	if down.Duration < 0.5 || down.Duration > 2.5 {
 		t.Errorf("Download.Duration = %.2fs, want about the 1s requested", down.Duration)
 	}
-	if down.TimeToFirstByte <= 0 {
+	if !measured(down.TimeToFirstByte) {
 		t.Errorf("Download.TimeToFirstByte = %v, want > 0 (measured from the first Go)", down.TimeToFirstByte)
 	}
 	if len(down.IntervalMetrics) == 0 {

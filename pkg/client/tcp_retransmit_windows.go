@@ -3,39 +3,28 @@
 package client
 
 import (
+	"math"
 	"net"
-	"syscall"
+
+	"github.com/iqhive/netsplain/pkg/common"
 )
 
-var (
-	iphlpapi                      = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetPerTcpConnectionEStats = iphlpapi.NewProc("GetPerTcpConnectionEStats")
-)
-
+// getTCPRetransmitStats reads the connection's SIO_TCP_INFO (no elevation
+// needed, unlike GetPerTcpConnectionEStats, whose counters only collect
+// once an administrator enables them per connection). Windows counts
+// retransmitted bytes, fast retransmit episodes and timeout episodes; the
+// total is the bytes at the send MSS, rounded up, and the timeout count is
+// episodes, not each backed-off RTO. nil when the statistics cannot be
+// read, so the caller falls back instead of reporting zeros.
 func getTCPRetransmitStats(conn net.Conn) *TCPRetransmitStats {
-	if err := procGetPerTcpConnectionEStats.Find(); err != nil {
-		return nil
-	}
-
-	tcpConn, ok := conn.(*net.TCPConn)
+	ks, ok := common.ReadTCPKernelStats(conn)
 	if !ok {
 		return nil
 	}
-
-	rawConn, err := tcpConn.SyscallConn()
-	if err != nil {
-		return nil
+	return &TCPRetransmitStats{
+		TotalRetransmissions:   ks.EstimatedRetransSegments(),
+		FastRetransmissions:    ks.FastRetrans,
+		TimeoutRetransmissions: ks.TimeoutEpisodes,
+		RTOTimeouts:            uint16(min(ks.TimeoutEpisodes, math.MaxUint16)),
 	}
-
-	var stats *TCPRetransmitStats
-	err = rawConn.Control(func(fd uintptr) {
-		_ = fd
-		stats = nil
-	})
-
-	if err != nil {
-		return nil
-	}
-
-	return stats
 }

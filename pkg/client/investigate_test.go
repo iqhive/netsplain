@@ -84,6 +84,9 @@ func TestInvestigationRegistryGating(t *testing.T) {
 	}
 }
 
+// TestInvestigationAutoTrigger: under auto only a path problem
+// (Investigate set) starts its mode; a host-configuration problem is
+// reported but investigates nothing.
 func TestInvestigationAutoTrigger(t *testing.T) {
 	runs := withFakeModes(t, map[string][]common.DetectedProblem{
 		common.InvestigationModeTFOPath: {
@@ -104,7 +107,7 @@ func TestInvestigationAutoTrigger(t *testing.T) {
 		t.Fatalf("trigger %+v forced %v", inv.Trigger, inv.Forced)
 	}
 
-	runs = withFakeModes(t, map[string][]common.DetectedProblem{
+	withFakeModes(t, map[string][]common.DetectedProblem{
 		common.InvestigationModeTFOPath: {{Kind: common.FastOpenProblemClientDisabled}},
 	})
 	if _, r := c.RunInvestigations(context.Background(), InvestigationOptions{Mode: common.InvestigateAuto, Address: "192.0.2.10"}); len(r) != 0 {

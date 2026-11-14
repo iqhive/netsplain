@@ -9,6 +9,9 @@ import (
 	"github.com/iqhive/netsplain/pkg/server"
 )
 
+// TestQoSBurstAllDSCPEndToEnd verifies that running the burst test with all 64
+// DSCP values (512 packets total) against a local server completes without
+// hanging, echoes all 512 packets, and matches all DSCP values.
 func TestQoSBurstAllDSCPEndToEnd(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("skipping QoS burst DSCP verification on non-Linux")
@@ -18,7 +21,7 @@ func TestQoSBurstAllDSCPEndToEnd(t *testing.T) {
 	if err := testServer.Start(); err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}
-	defer testServer.Stop()
+	defer func() { _ = testServer.Stop() }()
 
 	c := NewClient("127.0.0.1", testServer.GetTCPPort(), testServer.GetTLSPort(), testServer.GetUDPPort(), testServer.GetQUICPort(), 0, "", false, false, false, false, false, nil)
 

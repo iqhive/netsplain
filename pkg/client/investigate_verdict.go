@@ -798,7 +798,7 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop, metrics *
 				s.synIntact++
 			}
 		}
-		if t.Outcome == common.TrialStalled && sv.TCP != nil && t.ClientDataSegsOut > 0 {
+		if t.Outcome == common.TrialStalled && sv.TCP.SegmentCounts() && t.ClientDataSegsOut > 0 {
 			s.stalledCompared++
 			if miss := int64(t.ClientDataSegsOut - t.ServerDataSegsIn); miss > 0 {
 				s.missingSegs += miss

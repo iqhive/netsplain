@@ -102,6 +102,8 @@ func TestFastOpenTestsReportCongestion(t *testing.T) {
 	}
 }
 
+// QUIC: the upload leg is this client's quic-go controller, the download
+// leg the server's, as its result frame named it (library, not inferred).
 func TestQUICBidirReportsCongestion(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	var r *common.TestResult
@@ -112,13 +114,17 @@ func TestQUICBidirReportsCongestion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunQUICTest: %v", err)
 	}
-	wantLinkedQUICCongestion(t, "upload", r.CongestionControl, common.CCSideClient)
+	checkQUICLibraryCC(t, "QUIC upload congestion", r.CongestionControl, common.QUICGoModule, common.CCSideClient, "")
 	if r.Download == nil {
-		t.Fatalf("no QUIC download leg: %q", r.DownloadError)
+		t.Fatalf("no QUIC download leg (DownloadError %q)", r.DownloadError)
 	}
-	wantLinkedQUICCongestion(t, "download", r.Download.CongestionControl, common.CCSideServer)
+
+	checkQUICLibraryCC(t, "QUIC download congestion", r.Download.CongestionControl, common.QUICGoModule, common.CCSideServer, "")
 }
 
+// Bufferbloat load: the TCP uplink load reports this client's socket, the
+// downlink load the server's (from its download-mode ack); QUIC load is
+// the library's and UDP load (paced by netsplain) has none.
 func TestBufferbloatLoadCongestion(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	base := common.BufferbloatTestParams{Duration: 1, BaselineProbeHz: 5, LoadBandwidth: 10, LoadPacketSize: 800, ProtoTest: "udp"}
@@ -144,7 +150,7 @@ func TestBufferbloatLoadCongestion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunBufferbloatTest: %v", err)
 		}
-		wantLinkedQUICCongestion(t, "uplink load", r.BBCongestionUplink, common.CCSideClient)
+		checkQUICLibraryCC(t, "QUIC uplink load congestion", r.BBCongestionUplink, common.QUICGoModule, common.CCSideClient, "")
 		if r.BBCongestionDownlink != nil {
 			t.Fatalf("no downlink phase ran, yet %+v", r.BBCongestionDownlink)
 		}

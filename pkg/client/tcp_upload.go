@@ -196,6 +196,9 @@ func uploadTCPStream(ctx context.Context, conn net.Conn, sendChunk []byte, mss i
 	return out, nil
 }
 
+// applyClientWindow stamps the client's send window on a stream result.
+// Throughput uses server-delivered bytes over its receive window when
+// available, excluding bytes still queued in the local send buffer.
 func applyClientWindow(result *common.TestResult, out tcpUploadOutcome, requestSize int64) {
 	serverBytes, serverDuration := result.BytesReceived, result.Duration
 
@@ -203,6 +206,9 @@ func applyClientWindow(result *common.TestResult, out tcpUploadOutcome, requestS
 	result.EndTime = out.sendEnd
 	result.Duration = out.sendEnd.Sub(out.sendStart).Seconds()
 	result.BytesSent = out.bytesSent
+	if serverBytes > out.bytesSent {
+		result.BytesSent = serverBytes
+	}
 	result.RequestSize = requestSize
 
 	var throughput float64

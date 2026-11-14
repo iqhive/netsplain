@@ -53,7 +53,7 @@ func TestQoSBurstEchoProtocol(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Skipf("could not start server: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 
 	udpPort := s.GetUDPPort()
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpPort})
@@ -383,12 +383,16 @@ func setTestSocketTOS(conn *net.UDPConn, dscp int) error {
 	return nil
 }
 
+// TestQoSBurstDSCPMatch verifies end to end that burst packets carry their
+// wire DSCP through loopback and that the server reports per-DSCP match
+// statistics: the kernel must report the same DSCP the header embedded, so
+// every dscp_match entry must have Matched == Sent and Remarked == 0.
 func TestQoSBurstDSCPMatch(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Skipf("could not start server: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 
 	udpPort := s.GetUDPPort()
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpPort})
@@ -397,8 +401,8 @@ func TestQoSBurstDSCPMatch(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if runtime.GOOS != "linux" {
-		t.Skipf("per-packet TOS reception is only verified on Linux, not %s", runtime.GOOS)
+	if ipRecvTOSOption == 0 {
+		t.Skipf("per-packet TOS reception is not implemented on %s", runtime.GOOS)
 	}
 	if err := s.enableRecvTOS(s.udpConn, s.udpNetworkName()); err != nil {
 		t.Skipf("per-packet TOS reception not supported here: %v", err)

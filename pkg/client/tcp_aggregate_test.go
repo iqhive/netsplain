@@ -152,3 +152,21 @@ func TestApplyFastOpenAggregateStreams(t *testing.T) {
 		t.Fatalf("legacy aggregate: %+v", legacy)
 	}
 }
+
+// A stream's sent bytes are never below what the server received: on
+// Windows a write the send window's deadline cancels reports 0 bytes
+// even when part of the write reached the receiver.
+func TestApplyClientWindowSentCoversDelivered(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	out := tcpUploadOutcome{bytesSent: 999000, sendStart: t0, sendEnd: t0.Add(time.Second)}
+	r := common.TestResult{BytesReceived: 1000000, Duration: 1}
+	applyClientWindow(&r, out, 1024)
+	if r.BytesSent != 1000000 {
+		t.Fatalf("BytesSent = %d, want the server-delivered 1000000", r.BytesSent)
+	}
+	r = common.TestResult{BytesReceived: 1000, Duration: 1}
+	applyClientWindow(&r, tcpUploadOutcome{bytesSent: 5000, sendStart: t0, sendEnd: t0.Add(time.Second)}, 1024)
+	if r.BytesSent != 5000 {
+		t.Fatalf("BytesSent = %d, want the client's own 5000 (more sent than delivered)", r.BytesSent)
+	}
+}

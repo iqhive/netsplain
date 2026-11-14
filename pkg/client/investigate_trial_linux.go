@@ -487,12 +487,14 @@ func recordFinal(tr *trialRun, fin *common.TCPKernelStats) {
 	}
 }
 
+// attachServerView records optional server connection diagnostics and
+// the client's data-segment count at receipt for one-way loss comparison.
 func attachServerView(tr *trialRun, res *common.TestResult, t *trialConn) {
 	if res == nil || res.ServerConn == nil {
 		return
 	}
 	tr.Server = res.ServerConn
-	if res.ServerConn.TCP != nil {
+	if res.ServerConn.TCP.SegmentCounts() {
 		tr.ServerDataSegsIn = int(res.ServerConn.TCP.DataSegsIn)
 		if s := t.stats(); s != nil {
 			tr.ClientDataSegsOut = int(s.DataSegsOut)

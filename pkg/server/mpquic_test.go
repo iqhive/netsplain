@@ -181,6 +181,8 @@ func TestMPQUICStopClosesSessionMidTest(t *testing.T) {
 	}
 }
 
+// The session adapter is comparable by pointer (the tracked set keys on it)
+// and annotates a leg with the server's view.
 func TestMPQUICSessionAnnotate(t *testing.T) {
 	s := startMPQUICTestServer(t, &common.MPQUICOptions{Scheduler: common.MPQUICSchedulerMinRTT, MaxPaths: 3})
 	accepted := make(chan *mpquic.ServerConn, 1)
@@ -231,13 +233,18 @@ func TestMPQUICSessionAnnotate(t *testing.T) {
 	if r.CongestionControl != nil {
 		t.Errorf("upload annotation carries congestion control %+v", r.CongestionControl)
 	}
-
+	// On the download leg the server is the sender: the fork's controller.
 	var down common.TestResult
 	sess.AnnotateResult(common.DirectionDownload, &down)
 	if down.MPQUIC == nil || !down.MPQUIC.Negotiated {
 		t.Fatalf("download annotation %+v", down.MPQUIC)
 	}
-	checkLibraryCC(t, "MP-QUIC download", down.CongestionControl, common.MPQUICGoModule, common.CCSideServer)
+	checkLibraryCC(t, "download congestion control", down.CongestionControl, common.MPQUICGoModule, common.CCSideServer)
+	if ver := moduleVersion(common.MPQUICGoModule); ver != "" {
+		if want := "mp-quic-go " + ver + ", one uncoupled controller per path"; down.CongestionControl.Detail != want {
+			t.Errorf("download congestion detail %q, want %q", down.CongestionControl.Detail, want)
+		}
+	}
 	if sess.RemoteAddr() == nil || sess.Context() == nil {
 		t.Error("adapter accessors")
 	}

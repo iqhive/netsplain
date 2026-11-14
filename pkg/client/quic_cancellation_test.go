@@ -28,7 +28,7 @@ func TestQUICCancellationInterruptsReadyWait(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer session.CloseWithError(0, "done")
+		defer func() { _ = session.CloseWithError(0, "done") }()
 		stream, err := session.AcceptStream(ctx)
 		if err != nil {
 			return

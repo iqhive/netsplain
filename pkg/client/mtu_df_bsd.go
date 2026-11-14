@@ -36,3 +36,15 @@ func setDontFragment(conn *net.UDPConn, network string) error {
 	}
 	return nil
 }
+
+// hostMaxUDPDatagram is the largest UDP payload this host sends
+// (net.inet.udp.maxdgram, 9216 by default); a larger send fails with
+// EMSGSIZE, the same error as a datagram over the path MTU with
+// Don't-Fragment set. 0 when it cannot be read.
+func hostMaxUDPDatagram() int {
+	v, err := unix.SysctlUint32("net.inet.udp.maxdgram")
+	if err != nil {
+		return 0
+	}
+	return int(v)
+}

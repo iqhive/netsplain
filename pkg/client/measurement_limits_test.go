@@ -65,6 +65,8 @@ func startFlakyMTUServer(t *testing.T) int {
 	return srv.LocalAddr().(*net.UDPAddr).Port
 }
 
+// Retry MTU probe timeouts so a single lost datagram does not lower the
+// discovered MTU.
 func TestMTUDiscoveryRetriesLostProbes(t *testing.T) {
 	port := startFlakyMTUServer(t)
 	c := NewClient("127.0.0.1", 0, 0, port, 0, 53, "", false, false, false, false, true, nil)
@@ -78,10 +80,7 @@ func TestMTUDiscoveryRetriesLostProbes(t *testing.T) {
 	if rerr != nil {
 		t.Skip(rerr)
 	}
-	want := ifaceMTU
-	if want > maxProbeMTU {
-		want = maxProbeMTU
-	}
+	want := loopbackMTUWant(ifaceMTU)
 	if mtu != want {
 		t.Fatalf("discovered %d, want %d: a dropped probe lowered the result", mtu, want)
 	}
@@ -115,6 +114,9 @@ func TestParallelIsBounded(t *testing.T) {
 	}
 }
 
+// Both QUIC legs must carry latency statistics derived from raw per-message
+// samples: the upload from client frames and the download from server
+// frames.
 func TestQUICBidirectionalLatencyBothDirections(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	const duration = 1
@@ -126,7 +128,7 @@ func TestQUICBidirectionalLatencyBothDirections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunQUICTest: %v", err)
 	}
-	if result.MeanLatency <= 0 || result.MedianLatency <= 0 || result.MinLatency <= 0 {
+	if !measured(result.MeanLatency) || !measured(result.MedianLatency) || !measured(result.MinLatency) {
 		t.Fatalf("latency statistics missing: %+v", result)
 	}
 	if result.BytesSent == 0 || result.MeanThroughput <= 0 {
@@ -139,7 +141,7 @@ func TestQUICBidirectionalLatencyBothDirections(t *testing.T) {
 	if down.BytesReceived <= 0 || down.MeanThroughput <= 0 {
 		t.Fatalf("download leg not measured: %+v", down)
 	}
-	if down.MeanLatency <= 0 || down.MedianLatency <= 0 || down.MinLatency <= 0 {
+	if !measured(down.MeanLatency) || !measured(down.MedianLatency) || !measured(down.MinLatency) {
 		t.Fatalf("download latency statistics missing: %+v", down)
 	}
 	if down.Duration < duration-0.2 || down.Duration > duration+0.6 {

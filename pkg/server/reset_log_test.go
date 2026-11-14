@@ -34,12 +34,16 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
+// A connection reset before its first byte (the SYN TTL walk of a
+// client's TCP Fast Open investigation reaching the server, a port scan)
+// is routine and must not be logged as an error; one that breaks off in
+// the middle of its request still is.
 func TestResetBeforeRequestIsNotAnError(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
 	old := iqlog.GetWriter()
 	iqlog.SetWriter(logs)
@@ -76,12 +80,14 @@ func TestResetBeforeRequestIsNotAnError(t *testing.T) {
 	}
 }
 
+// A marked investigation connection's deliberate RST is logged at debug
+// level. The same reset without a trial marker remains an error.
 func TestTrialResetMidUploadIsNotAnError(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
 	old := iqlog.GetWriter()
 	iqlog.SetWriter(logs)
@@ -127,12 +133,17 @@ func TestTrialResetMidUploadIsNotAnError(t *testing.T) {
 	}
 }
 
+// The tfo_split arm puts only the first 40 request bytes in the SYN; when
+// the rest stalls the client aborts with a RST, so the server sees a reset
+// partway through the request. The leading trial marker makes that routine
+// too, while a partial ordinary request reset the same way stays an error
+// (TestResetBeforeRequestIsNotAnError).
 func TestTrialResetMidRequestIsNotAnError(t *testing.T) {
 	s := NewServer("127.0.0.1", 0, 0, 0, 0, false, false, "", "")
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	defer s.Stop()
+	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
 	old := iqlog.GetWriter()
 	iqlog.SetWriter(logs)

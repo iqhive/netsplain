@@ -29,16 +29,41 @@ func linkedVersion(module string) string {
 	return ""
 }
 
-func TestQUICUploadCongestionFromLibrary(t *testing.T) {
-	ver := linkedVersion(common.QUICGoModule)
+// checkQUICLibraryCC asserts a QUIC library's congestion control for side:
+// NewReno from the library, its detail the module's short name and linked
+// version followed by extra when set. A test binary built by Go before
+// 1.27 carries no dependency list (released binaries always do), and the
+// code then reports the controller as unknown, "not in build info": that
+// is what such a binary must show.
+func checkQUICLibraryCC(t *testing.T, what string, cc *common.CongestionControl, module string, side common.CongestionSide, extra string) {
+	t.Helper()
+	ver := linkedVersion(module)
 	if ver == "" {
-		wantLinkedQUICCongestion(t, "upload without test build info", quicUploadCongestion(common.QUICGoModule), common.CCSideClient)
+		if cc == nil || cc.Source != common.CCSourceUnknown || !strings.Contains(cc.Detail, "not in build info") {
+			t.Errorf("%s: %s not in this test binary's build info, want unknown: %+v", what, module, cc)
+		}
 		return
 	}
+	name := "quic-go"
+	if module == common.MPQUICGoModule {
+		name = "mp-quic-go"
+	}
+	detail := name + " " + ver
+	if extra != "" {
+		detail += ", " + extra
+	}
+	if cc == nil || cc.Algorithm != "newreno" || cc.Source != common.CCSourceLibrary || cc.Side != side || cc.Detail != detail {
+		t.Errorf("%s = %+v, want newreno, library, %s, detail %q", what, cc, side, detail)
+	}
+}
+
+// pkg/client links quic-go, so the upload value comes from the library
+// table, never from the server's (receiver's) frame.
+func TestQUICUploadCongestionFromLibrary(t *testing.T) {
 	cc := quicUploadCongestion(common.QUICGoModule)
-	if cc.Algorithm != "newreno" || cc.Source != common.CCSourceLibrary || cc.Side != common.CCSideClient ||
-		cc.Detail != "quic-go "+ver || cc.Cell() != "newreno (client)" {
-		t.Fatalf("upload congestion %+v (cell %q)", cc, cc.Cell())
+	checkQUICLibraryCC(t, "upload congestion", cc, common.QUICGoModule, common.CCSideClient, "")
+	if linkedVersion(common.QUICGoModule) != "" && cc.Cell() != "newreno (client)" {
+		t.Errorf("upload congestion cell %q", cc.Cell())
 	}
 }
 
@@ -210,22 +235,5 @@ func wantLocalTCPCongestion(t *testing.T, what string, cc *common.CongestionCont
 		if cc.Algorithm != host.Default || cc.Source != host.Source {
 			t.Fatalf("%s = %+v, want the host's %+v", what, cc, host)
 		}
-	}
-}
-
-func wantLinkedQUICCongestion(t *testing.T, what string, cc *common.CongestionControl, side common.CongestionSide) {
-	t.Helper()
-	ver := linkedVersion(common.QUICGoModule)
-	if cc == nil || cc.Side != side {
-		t.Fatalf("%s: %+v", what, cc)
-	}
-	if ver == "" {
-		if cc.Source != common.CCSourceUnknown || cc.Algorithm != "" || cc.Detail != "quic-go not in build info" {
-			t.Fatalf("%s: %+v", what, cc)
-		}
-		return
-	}
-	if cc.Source != common.CCSourceLibrary || cc.Algorithm != "newreno" || cc.Detail != "quic-go "+ver {
-		t.Fatalf("%s: %+v", what, cc)
 	}
 }

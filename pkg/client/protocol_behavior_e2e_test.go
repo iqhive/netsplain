@@ -323,6 +323,8 @@ func assertFastOpenDownload(t *testing.T, result *common.TestResult) {
 	}
 }
 
+// Bufferbloat against a local server must finish promptly, report loaded
+// latency figures, and use the uplink window for the uplink rate.
 func TestBufferbloatShortRun(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	var result *common.TestResult
@@ -333,7 +335,7 @@ func TestBufferbloatShortRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunBufferbloatTest: %v", err)
 	}
-	if result.BaselineLatencyMs <= 0 || result.LoadedUplinkLatencyMs <= 0 {
+	if !measured(result.BaselineLatencyMs) || !measured(result.LoadedUplinkLatencyMs) {
 		t.Fatalf("latency not measured: %+v", result)
 	}
 	if result.BytesSent == 0 || result.LoadedThroughputUplinkMbps <= 0 {
@@ -348,6 +350,20 @@ func TestBufferbloatShortRun(t *testing.T) {
 	}
 }
 
+// loopbackMTUWant is what MTU discovery over IPv4 loopback finds: the
+// interface MTU, within the largest IP datagram, and on macOS/FreeBSD
+// within the host's largest UDP datagram (net.inet.udp.maxdgram, 9216 by
+// default, under the loopback's 16384), where discovery stops.
+func loopbackMTUWant(ifaceMTU int) int {
+	want := min(ifaceMTU, maxProbeMTU)
+	if d := hostMaxUDPDatagram(); d > 0 {
+		want = min(want, d+udpIPHeaderLen("127.0.0.1"))
+	}
+	return want
+}
+
+// MTU discovery against the loopback server with Don't-Fragment set: the
+// path MTU equals the loopback interface MTU and no larger size succeeds.
 func TestDiscoverMTUOnLoopback(t *testing.T) {
 	_, c := startLocalServer(t, "127.0.0.1", false)
 	ifaceMTU, err := c.getRouteAwareMTU("127.0.0.1")
@@ -359,10 +375,7 @@ func TestDiscoverMTUOnLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverMTU: %v", err)
 	}
-	want := ifaceMTU
-	if want > maxProbeMTU {
-		want = maxProbeMTU
-	}
+	want := loopbackMTUWant(ifaceMTU)
 	if mtu != want {
 		t.Fatalf("path MTU %d, want the loopback MTU %d", mtu, want)
 	}
