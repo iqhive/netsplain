@@ -3,66 +3,11 @@
 package pcap
 
 import (
-	"fmt"
-	"net"
-	"strings"
 	"testing"
 )
 
 func generateAutoFilterStandalone(tcpPort, udpPort, quicPort int, serverAddr string, enabledTests []string) string {
-	filterMap := make(map[string]bool)
-
-	for _, test := range enabledTests {
-		switch test {
-		case "tcp", "tcp_fastopen", "tls_fastopen":
-			if tcpPort > 0 {
-				filterMap[fmt.Sprintf("tcp port %d", tcpPort)] = true
-			}
-		case "udp":
-			if udpPort > 0 {
-				filterMap[fmt.Sprintf("udp port %d", udpPort)] = true
-			}
-		case "quic":
-			if quicPort > 0 {
-				filterMap[fmt.Sprintf("udp port %d", quicPort)] = true
-			}
-		}
-	}
-
-	var filters []string
-	for filter := range filterMap {
-		filters = append(filters, filter)
-	}
-
-	if len(filters) > 1 {
-		var tcpFilters, udpFilters []string
-		for _, filter := range filters {
-			switch {
-			case strings.HasPrefix(filter, "tcp"):
-				tcpFilters = append(tcpFilters, filter)
-
-			default:
-				udpFilters = append(udpFilters, filter)
-			}
-		}
-		filters = append(tcpFilters, udpFilters...)
-	}
-
-	if serverAddr != "" {
-		if ip := net.ParseIP(serverAddr); ip != nil {
-			hostFilter := fmt.Sprintf("host %s", serverAddr)
-			if len(filters) > 0 {
-				return fmt.Sprintf("(%s) and (%s)", strings.Join(filters, " or "), hostFilter)
-			}
-			return hostFilter
-		}
-	}
-
-	if len(filters) == 0 {
-		return "tcp or udp"
-	}
-
-	return strings.Join(filters, " or ")
+	return GenerateAutoFilter(tcpPort, udpPort, quicPort, serverAddr, enabledTests)
 }
 
 func TestStandaloneGenerateAutoFilterTCPOnly(t *testing.T) {

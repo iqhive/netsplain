@@ -5,3 +5,6 @@ cmd/netsplain/netsplain
 /netsplain
 bench-results/
 coverage.out
+
+# goreleaser output
+/dist/

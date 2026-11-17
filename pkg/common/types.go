@@ -434,24 +434,35 @@ type PlateauCallback func(info PlateauInfo)
 
 // TestSummary collects the results of a measurement run.
 type TestSummary struct {
-	ServerAddress  string `json:"server_address"`
-	ServerTCPPort  int    `json:"server_tcp_port"`
-	ServerTLSPort  int    `json:"server_tls_port"`
-	ServerUDPPort  int    `json:"server_udp_port"`
-	ServerQUICPort int    `json:"server_quic_port"`
-
+	// NetsplainVersion is the client build that produced the summary;
+	// ServerVersions the build each probed server address reported in its
+	// probe reply, keyed by address (only addresses that were probed, with
+	// "unknown" when no version is reported).
+	NetsplainVersion string            `json:"netsplain_version,omitempty"`
+	ServerVersions   map[string]string `json:"server_versions,omitempty"`
+	ServerAddress    string            `json:"server_address"`
+	ServerTCPPort    int               `json:"server_tcp_port"`
+	ServerTLSPort    int               `json:"server_tls_port"`
+	ServerUDPPort    int               `json:"server_udp_port"`
+	ServerQUICPort   int               `json:"server_quic_port"`
+	// ServerMPQUICPort is the MP-QUIC UDP port, set when --mp-quic ran.
 	ServerMPQUICPort int          `json:"server_mp_quic_port,omitempty"`
 	ServerDNSPort    int          `json:"server_dns_port"`
 	ClientAddress    string       `json:"client_address"`
 	StartTime        time.Time    `json:"start_time"`
 	EndTime          time.Time    `json:"end_time"`
 	Results          []TestResult `json:"results"`
-
+	// Errors lists the selected tests that failed (they produce no result);
+	// without it a run whose UDP and QUIC tests failed looked complete.
 	Errors []string `json:"errors,omitempty"`
-
+	// Problems lists what the problem detectors found in the results above
+	// (no extra traffic), per address; Investigations holds one result per
+	// investigation that ran (or was skipped), see InvestigationReport.
+	// Neither counts towards "Total tests" or the exit status.
 	Problems       []DetectedProblem `json:"problems,omitempty"`
 	Investigations []TestResult      `json:"investigations,omitempty"`
-
+	// PCAPAnalysis holds the post-run analysis of each address pass's own
+	// capture (pkg/pcap/analyze); not a test.
 	PCAPAnalysis []PCAPAnalysis `json:"pcap_analysis,omitempty"`
 }
 

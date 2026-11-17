@@ -158,12 +158,12 @@ func TestQUICCongestionFromInjectedDeps(t *testing.T) {
 	defer func() { quicBuildDeps = saved }()
 	quicBuildDeps = func() map[string]*debug.Module {
 		return map[string]*debug.Module{
-			QUICGoModule:   {Path: QUICGoModule, Version: "v0.62.0"},
+			QUICGoModule:   {Path: QUICGoModule, Version: "v0.63.0"},
 			MPQUICGoModule: {Path: MPQUICGoModule, Version: "v9.9.9"},
 		}
 	}
 	q := QUICCongestion(QUICGoModule, CCSideServer)
-	if q.Algorithm != "newreno" || q.Source != CCSourceLibrary || q.Detail != "quic-go v0.62.0" || q.Cell() != "newreno (server)" {
+	if q.Algorithm != "newreno" || q.Source != CCSourceLibrary || q.Detail != "quic-go v0.63.0" || q.Cell() != "newreno (server)" {
 		t.Fatalf("reviewed quic-go: %+v", q)
 	}
 	mp := QUICCongestion(MPQUICGoModule, CCSideClient)

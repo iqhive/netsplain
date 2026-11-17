@@ -179,6 +179,8 @@ func bidirQUICWithCC(up, down *CongestionControl) TestResult {
 	}
 }
 
+// The QUIC table places congestion control after jitter and names its
+// library controller. Missing download reports use a labelled inference.
 func TestQUICTableShowsCongestionRow(t *testing.T) {
 	lib := func(side CongestionSide) *CongestionControl {
 		return &CongestionControl{Algorithm: "newreno", Side: side, Source: CCSourceLibrary, Detail: "quic-go v0.62.0"}
@@ -197,9 +199,9 @@ func TestQUICTableShowsCongestionRow(t *testing.T) {
 	}
 
 	srv := lib(CCSideServer)
-	srv.Detail = "quic-go v0.52.0"
+	srv.Detail = "quic-go v0.63.0"
 	out = captureStdoutOf(t, func() { DisplayQUICResults([]TestResult{bidirQUICWithCC(lib(CCSideClient), srv)}) })
-	if !strings.Contains(out, "QUIC: client newreno, fixed by quic-go v0.62.0; server newreno, fixed by quic-go v0.52.0") {
+	if !strings.Contains(out, "QUIC: client newreno, fixed by quic-go v0.62.0; server newreno, fixed by quic-go v0.63.0") {
 		t.Errorf("per-side library note missing:\n%s", out)
 	}
 

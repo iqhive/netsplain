@@ -29,27 +29,44 @@ func LiveCaptureSupported() bool { return true }
 type LiveCapture struct {
 	*PacketCapture
 	handle *pcap.Handle
-
+	// linkType is the opened device's, for decoding packets for observers.
 	linkType layers.LinkType
 	stopChan chan bool
-
+	// stopOnce guards StopLiveCapture so that calling it more than once
+	// cannot panic with "close of closed channel"; handleOnce guards the
+	// handle close, which both the stop path and the capture loop (when the
+	// file is full and nobody observes) may perform.
 	stopOnce   sync.Once
 	handleOnce sync.Once
-
+	// handleMu and handleClosed keep kernelStats off a closed handle:
+	// pcap_stats on a closed libpcap handle is a use after free.
 	handleMu     sync.Mutex
 	handleClosed bool
-
+	// loopDone is closed when captureLoop has exited; started records that
+	// the loop was launched.
 	loopDone chan struct{}
-	started  bool
-
+	// loopReady is closed once captureLoop has recorded its thread
+	// (loopTID), before it reads a packet.
+	loopReady chan struct{}
+	started   bool
+	// observersMu guards observers: AddObserver is called while captureLoop
+	// is already iterating the slice (the bufferbloat test attaches its loss
+	// analyzer to a running capture), which raced without it.
 	observersMu sync.RWMutex
 	observers   []PacketObserver
-
+	// deviceName is the capture interface actually opened by
+	// StartLiveCapture; it is reported by DeviceName so a capture that
+	// observed nothing can be diagnosed without guessing.
 	deviceName string
-
+	// loopTID is the OS thread captureLoop is locked to (0 before it
+	// runs), whose CPU time is the capture's own cost; pressure samples it
+	// with the process's CPU time and the kernel statistics (pressure.go;
+	// the thread is named per platform, see captureThreadID).
 	loopTID  atomic.Int32
 	pressure *pressureMonitor
-
+	// lastPacketNs is the capture timestamp (UnixNano) of the newest packet
+	// captureLoop has handed to the ring buffer, so Sync can tell when the
+	// kernel has delivered everything that arrived before it was called.
 	lastPacketNs atomic.Int64
 }
 
@@ -76,6 +93,7 @@ func NewLiveCapture(config CaptureConfig) (*LiveCapture, error) {
 		PacketCapture: pc,
 		stopChan:      make(chan bool),
 		loopDone:      make(chan struct{}),
+		loopReady:     make(chan struct{}),
 	}
 
 	return lc, nil
@@ -255,6 +273,8 @@ func (lc *LiveCapture) StartLiveCapture() error {
 	lc.linkType = handle.LinkType()
 
 	go lc.captureLoop()
+
+	<-lc.loopReady
 	lc.pressure = startPressureMonitor(lc.pressureSample)
 
 	return nil
@@ -357,12 +377,16 @@ func (lc *LiveCapture) awaitDelivery(since time.Time, limit time.Duration) {
 // finish writing after the handle has been closed.
 const drainTimeout = 5 * time.Second
 
+// captureLoop reads, observes and records each packet on one goroutine
+// locked to its OS thread. The pressure monitor can then attribute the
+// thread's CPU time to capture processing.
 func (lc *LiveCapture) captureLoop() {
 	defer close(lc.loopDone)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	tid := captureThreadID()
 	lc.loopTID.Store(tid)
+	close(lc.loopReady)
 	defer func() {
 		lc.loopTID.Store(0)
 		releaseCaptureThread(tid)

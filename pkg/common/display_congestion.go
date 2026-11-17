@@ -120,7 +120,7 @@ func congestionNotes(cols []resultColumn, anyDown bool, library string) []string
 }
 
 // congestionLibraryNote names the QUIC library controller behind the
-// library-sourced cells once ("QUIC: newreno, fixed by quic-go v0.62.0"),
+// library-sourced cells once ("QUIC: newreno, fixed by quic-go v0.63.0"),
 // or per side when the two ends run different library versions.
 func congestionLibraryNote(cols []resultColumn, library string) string {
 	type entry struct{ side, text string }

@@ -13,8 +13,13 @@ const (
 	MPQUICGoModule = "github.com/qoke/mp-quic-go"
 )
 
+// quicCongestionReviewed records the controllers of the pinned transports.
+// Source review checks internal/ackhandler/sent_packet_handler.go: the
+// selected NewCubicSender uses Reno. The MP-QUIC transport has an uncoupled
+// controller for each path. OLIA is not enabled.
+// TestQUICCongestionTableCoversGoMod requires review when either pin changes.
 var quicCongestionReviewed = map[string]map[string]string{
-	QUICGoModule:   {"v0.62.0": "newreno"},
+	QUICGoModule:   {"v0.63.0": "newreno"},
 	MPQUICGoModule: {"v0.3.1": "newreno"},
 }
 

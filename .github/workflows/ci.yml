@@ -1,23 +1,262 @@
-name: Verify
-on: [push, pull_request]
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Test (${{ matrix.os }}, ${{ matrix.go-version }})
     strategy:
+      # Each OS reports on its own: a failure on one must not cancel the
+      # others, or the Windows and Linux results are never seen.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        os: [linux, windows, macos]
+        # The go.mod minimum: this job proves the module still builds and
+        # passes on the version it declares. Snapshot and release jobs
+        # use the latest stable Go.
+        go-version: ['1.26']
+        # Live capture uses libpcap on Linux and macOS. Windows tests
+        # that require Npcap skip when it is unavailable.
+        include:
+          - os: linux
+            runner: ubuntu-latest
+          - os: windows
+            runner: windows-latest
+          - os: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-go@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: .go-version
+          go-version: ${{ matrix.go-version }}
+          cache: true
+
+      # Live capture links libpcap with cgo on Linux and macOS; Windows
+      # loads Npcap's DLL at run time and builds without cgo.
       - name: Install libpcap (Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y libpcap-dev
-      - run: go test ./...
-      - run: go build ./...
+
+      - name: Install libpcap (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install libpcap
+
+      - name: Install dependencies
+        run: go mod download
+
+      # Make targets match local checks. Windows uses equivalent Go commands.
+      - name: Run tests with coverage
+        if: runner.os != 'Windows'
+        shell: bash
+        run: make test-cover
+
+      - name: Run tests with coverage (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Quoted: PowerShell splits an unquoted -coverprofile=coverage.out
+          # at the dot and go test gets a package named ".out".
+          go test -v "-coverprofile=coverage.out" ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go tool cover "-func=coverage.out"
+
+      # Live capture needs root on Linux and macOS. Require it explicitly
+      # in this smoke test; the unprivileged suite can skip unavailable capture.
+      - name: Live capture smoke test (root)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          go test -c -o pcap.test ./pkg/pcap/
+          sudo NETSPLAIN_REQUIRE_LIVE_CAPTURE=1 ./pcap.test -test.run TestLiveCaptureLoopbackSmoke -test.v
+
+      - name: README hero fixtures and generated SVG
+        if: runner.os != 'Windows'
+        shell: bash
+        run: make hero-check
+
+      - name: README hero fixtures and generated SVG (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:GOWORK = 'off'
+          go -C examples/hero test ./...
+
+      # Use golangci-lint v2 with the settings in .golangci.yml.
+      - name: Run linting
+        if: runner.os == 'Linux'
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.13
+
+      - name: Test cross-platform build
+        if: runner.os != 'Windows'
+        shell: bash
+        run: make build
+
+      - name: Test cross-platform build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: go build ./...
+
+  release:
+    permissions:
+      contents: write
+    name: Release
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Install libpcap dependencies (Release)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev
+
+      # The release-tagged tests stand up real servers, clients and
+      # constrained network paths, so they are too slow for every push but
+      # must pass before anything is published.
+      - name: Run release test suite
+        run: make test-release
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v5
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # macOS binaries link the system libpcap with cgo for live capture, which
+  # needs a macOS runner; they are appended to the release the job above
+  # created (.goreleaser.darwin.yaml: release mode append).
+  release-darwin:
+    permissions:
+      contents: write
+    name: Release (macOS)
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Run GoReleaser (macOS)
+        uses: goreleaser/goreleaser-action@v5
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --clean --config .goreleaser.darwin.yaml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The snapshots also run on pull requests, so packaging breaks before a
+  # merge rather than after it.
+  build-snapshot:
+    name: Build Snapshot
+    needs: test
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Install libpcap dependencies (Snapshot)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev
+
+      - name: Run GoReleaser (snapshot)
+        uses: goreleaser/goreleaser-action@v5
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --snapshot --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload snapshot artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netsplain-snapshot
+          path: dist/*
+
+  build-snapshot-darwin:
+    name: Build Snapshot (macOS)
+    needs: test
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Run GoReleaser (macOS snapshot)
+        uses: goreleaser/goreleaser-action@v5
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --snapshot --clean --config .goreleaser.darwin.yaml
+
+      - name: Check the macOS binaries capture
+        shell: bash
+        run: |
+          for b in dist/*/netsplain; do
+            echo "$b: $(lipo -archs "$b")"
+            otool -L "$b" | grep -q libpcap || { echo "$b does not link libpcap"; exit 1; }
+          done
+
+      - name: Upload macOS snapshot artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netsplain-snapshot-darwin
+          path: dist/*
