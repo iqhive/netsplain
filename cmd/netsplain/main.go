@@ -25,12 +25,17 @@ import (
 	"github.com/iqhive/netsplain/pkg/server"
 	"github.com/iqhive/netsplain/pkg/trend"
 	"github.com/iqhive/netsplain/pkg/ui"
+	"github.com/iqhive/netsplain/pkg/version"
 )
 
 func main() {
 	cfg, err := config.NewConfig()
 	if err != nil {
 		iqlog.Fatalf("Failed to load configuration: %v", err)
+	}
+	if cfg.ShowVersion() {
+		fmt.Println(version.Get())
+		return
 	}
 	initLogging(cfg)
 
@@ -146,9 +151,23 @@ func printBanner() {
 	fmt.Println("│                     N E T S P L A I N                     │")
 	fmt.Println("│                                                           │")
 	fmt.Println("│             Network Performance Analysis Tool             │")
-	fmt.Println("│                                                           │")
+	fmt.Println("│" + bannerCentre(version.Version(), bannerWidth) + "│")
 	fmt.Println("└───────────────────────────────────────────────────────────┘")
 	fmt.Println()
+}
+
+// bannerWidth is the banner box's inner width in columns.
+const bannerWidth = 59
+
+// bannerCentre centres s in width columns, cutting a longer s (a long
+// pseudo-version) to fit.
+func bannerCentre(s string, width int) string {
+	r := []rune(s)
+	if len(r) > width-2 {
+		r = append(r[:width-3], '…')
+	}
+	left := (width - len(r)) / 2
+	return strings.Repeat(" ", left) + string(r) + strings.Repeat(" ", width-len(r)-left)
 }
 
 func runServer(cfg *config.Config) {
@@ -481,6 +500,7 @@ func runClient(cfg *config.Config) {
 	}
 
 	var summary common.TestSummary
+	summary.NetsplainVersion = version.Version()
 	summary.ServerAddress = host
 	summary.ServerTCPPort = cfg.TCPPort()
 	summary.ServerTLSPort = cfg.TLSPort()
@@ -490,10 +510,14 @@ func runClient(cfg *config.Config) {
 		summary.ServerMPQUICPort = cfg.MPQUICPort()
 	}
 	summary.StartTime = time.Now()
-
+	// testsEnd is when the last address's tests ended; invElapsed the time
+	// spent in investigations, invBeforeTestsEnd the part of it that came
+	// before testsEnd (an earlier address's). The summary's duration and
+	// end time are the tests' own.
 	var testsEnd time.Time
 	var invElapsed, invBeforeTestsEnd time.Duration
-
+	// savedCaptures name the capture files the run leaves behind, printed
+	// after the results (see capture.go for the policy).
 	var savedCaptures []string
 
 	enabledTests, implicitTLSFastOpen := selectClientTests(cfg)
@@ -522,7 +546,8 @@ func runClient(cfg *config.Config) {
 	shouldRun := func(t common.TestType) bool {
 		return testEnabled(enabledTests, t) && !wasInterrupted()
 	}
-
+	// Failed tests are recorded on the summary (and decide the exit status)
+	// instead of vanishing from the JSON and export with an exit code of 0.
 	var failMu sync.Mutex
 	recordFailure := func(what string, err error) {
 		iqlog.Errorf("%s failed: %v", what, err)
@@ -618,7 +643,8 @@ func runClient(cfg *config.Config) {
 			addrCapture := cfg.PCAPExport()
 			addrCaptureAuto := false
 			addrStart := time.Now()
-
+			// addrInvestigations are this pass's investigation results,
+			// which label their flows in the capture analysis.
 			var addrInvestigations []common.TestResult
 			switch {
 			case addrCapture != "":
@@ -755,8 +781,18 @@ func runClient(cfg *config.Config) {
 
 			if shouldRun(common.TCPTest) || shouldRun(common.TCPFastOpenTest) || shouldRun(common.TLSFastOpenTest) {
 				printFastOpenReadiness(c, a.addr)
+				probe := c.FastOpenProbeFor(a.addr)
 
-				fmt.Printf("Congestion control: %s\n", describeCongestionReadiness(common.ReadCongestionHostInfo(), c.FastOpenProbeFor(a.addr)))
+				fmt.Printf("Congestion control: %s\n", describeCongestionReadiness(common.ReadCongestionHostInfo(), probe))
+
+				line, serverVersion := describeVersions(version.Version(), probe)
+				fmt.Printf("NetSplain: %s\n", line)
+				if serverVersion != "" {
+					if summary.ServerVersions == nil {
+						summary.ServerVersions = map[string]string{}
+					}
+					summary.ServerVersions[a.addr] = serverVersion
+				}
 			}
 
 			if shouldRun(common.TCPTest) {
@@ -1499,6 +1535,27 @@ func printFastOpenReadiness(c *client.Client, addr string) {
 	for _, w := range warnings {
 		fmt.Printf("  Warning: %s\n", w)
 	}
+}
+
+// describeVersions is the per-address build line, "client dev; server
+// dev (linux)", from the startup probe's ServerInfo, and the server's
+// version for the summary ("" when the probe did not reach it).
+func describeVersions(client string, probe *common.FastOpenProbe) (line, server string) {
+	switch {
+	case probe != nil && probe.LegacyServer:
+		return "client " + client + "; server unknown (older netsplain server)", "unknown"
+	case probe == nil || probe.Server == nil:
+		return "client " + client + "; server not probed", ""
+	}
+	server = probe.Server.Version
+	if server == "" {
+		server = version.Dev
+	}
+	label := server
+	if probe.Server.OS != "" {
+		label += " (" + probe.Server.OS + ")"
+	}
+	return "client " + client + "; server " + label, server
 }
 
 // describeCongestionReadiness is the per-address congestion-control line:

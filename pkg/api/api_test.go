@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/version"
 )
 
 func TestStartStopServer(t *testing.T) {
@@ -837,5 +839,36 @@ func TestHealthEndpoint(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("Health endpoint should be accessible without API key, got status %d", w.Code)
+	}
+}
+
+// /api/version reports the build, and like every route but /api/health it
+// needs the API key.
+func TestVersionEndpoint(t *testing.T) {
+	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
+	if err != nil {
+		t.Fatalf("Failed to create auth manager: %v", err)
+	}
+	handler := NewAPI(authManager).HTTPHandler()
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("without a key: status %d, want 401", w.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	req.Header.Set("X-API-Key", "test_key")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("with a key: status %d: %s", w.Code, w.Body)
+	}
+	var got version.Info
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got != version.Get() {
+		t.Errorf("got %+v, want %+v", got, version.Get())
 	}
 }

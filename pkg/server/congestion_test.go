@@ -50,6 +50,8 @@ func checkLibraryCC(t *testing.T, what string, cc *common.CongestionControl, mod
 	}
 }
 
+// The probe reply advertises the host's congestion-control configuration
+// and the QUIC libraries' controllers, with the capability that says so.
 func TestProbeWantInfoCongestion(t *testing.T) {
 	s := startDiagTestServer(t, false)
 	raw := probeServer(t, s, `{"type":"probe","want-info":true}`)
@@ -69,8 +71,8 @@ func TestProbeWantInfoCongestion(t *testing.T) {
 		t.Errorf("Congestion = %+v, want the host's %+v", cg, host)
 	}
 	checkLibraryCC(t, "Congestion.QUIC", cg.QUIC, common.QUICGoModule, common.CCSideServer)
-	if cg.QUIC != nil && moduleVersion(common.QUICGoModule) == "v0.62.0" && cg.QUIC.Detail != "quic-go v0.62.0" {
-		t.Errorf("Congestion.QUIC.Detail = %q, want %q", cg.QUIC.Detail, "quic-go v0.62.0")
+	if v := moduleVersion(common.QUICGoModule); cg.QUIC != nil && v != "" && cg.QUIC.Detail != "quic-go "+v {
+		t.Errorf("Congestion.QUIC.Detail = %q, want %q", cg.QUIC.Detail, "quic-go "+v)
 	}
 	checkLibraryCC(t, "Congestion.MPQUIC", cg.MPQUIC, common.MPQUICGoModule, common.CCSideServer)
 	if moduleVersion(common.MPQUICGoModule) != "" && cg.MPQUIC != nil &&

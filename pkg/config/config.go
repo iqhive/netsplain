@@ -23,6 +23,7 @@ var lookupIP = net.LookupIP
 type Config struct {
 	cfggo.Structure
 
+	ShowVersion   func() bool   `cfggo:"version" default:"false" help:"Print the version and exit"`
 	ServerMode    func() bool   `cfggo:"server" default:"false" help:"Run in server mode"`
 	ServerAddress func() string `cfggo:"server-address" default:"0.0.0.0" help:"Server address to bind to"`
 	TCPPort       func() int    `cfggo:"tcp-port" default:"5201" help:"Client/Server port for TCP tests"`
@@ -59,12 +60,16 @@ type Config struct {
 
 	QUICTest func() bool `cfggo:"quic" default:"false" help:"Run QUIC protocol tests"`
 
+	// MP-QUIC (multipath QUIC) is opt-in on
+	// both ends and lives on its own UDP port and ALPN, so the standard
+	// QUIC test above is unaffected. Each flag can also be set in
+	// netsplain.json under the same key ("mp-quic": true).
 	MPQUIC           func() bool   `cfggo:"mp-quic" default:"false" help:"Enable MP-QUIC (IETF Multipath QUIC; both ends must use compatible NetSplain MP-QUIC protocols). Server: also listen for MP-QUIC tests on UDP --mp-quic-port. Client: also run the MP-QUIC throughput test (upload + download unless --one-way) in addition to the selected or default tests; the server must have been started with --mp-quic"`
 	MPQUICPort       func() int    `cfggo:"mp-quic-port" default:"5203" help:"Client/Server UDP port for MP-QUIC tests; must differ from --quic-port and --udp-port"`
 	MPQUICLocalAddrs func() string `cfggo:"mp-quic-local-addrs" default:"" help:"Client: comma-separated local source addresses for the MP-QUIC test, one path each, primary first (e.g. 192.168.1.10,10.0.0.5). Only addresses of the server address's family are used. Empty: one path from the routing table's source address. Windows supports one address, FreeBSD one IPv4 address"`
 	MPQUICScheduler  func() string `cfggo:"mp-quic-scheduler" default:"round-robin" help:"MP-QUIC path scheduler: round-robin (alternate packets across paths; aggregates similar paths), min-rtt (prefer the lowest-RTT path) or low-latency (lowest RTT only; never tries a second path, so effectively single-path)"`
 	MPQUICMaxPaths   func() int    `cfggo:"mp-quic-max-paths" default:"4" help:"MP-QUIC: maximum paths per connection (1-16), the handshake's path included. Server: how many paths one client connection may use. Client: at least the number of --mp-quic-local-addrs"`
-
+	// QUICBufferSize func() int  `cfggo:"quic_buffer" default:"128" help:"TCP buffer size in KB"`
 	OneWay func() bool `cfggo:"one-way" default:"false" help:"Run TCP/UDP/QUIC throughput tests upload-only (client to server). By default each test also measures the download direction, server to client, on the same connection right after the upload; total wall time is then about twice --duration per test."`
 
 	QoSTest        func() bool   `cfggo:"qos" default:"false" help:"Run QoS/DSCP validation tests"`
@@ -113,7 +118,9 @@ type Config struct {
 	Store        func() string `cfggo:"store" default:"" help:"Path to a CSV file for scheduled test results (enables /api/schedule/*); job definitions persist alongside it at <path>.jobs.json"`
 	AnomalyAlert func() bool   `cfggo:"anomaly-alert" default:"false" help:"Alert via webhook when a scheduled job's result deviates from its learned baseline (see --alert-webhook, --anomaly-threshold)"`
 	AlertWebhook func() string `cfggo:"alert-webhook" default:"" help:"Default webhook URL to POST a JSON alert to when a scheduled job's result is anomalous; a job may override it with its own alert_webhook"`
-
+	// A string, not a float64, so a malformed value fails with a clear
+	// "anomaly-threshold: ..." error from Validate() below rather than
+	// cfggo's own less specific parse error.
 	AnomalyThreshold func() string `cfggo:"anomaly-threshold" default:"3.0" help:"Standard deviations from a scheduled job's learned baseline that count as anomalous; a job may override it with its own anomaly_threshold"`
 
 	JSONOutput              func() bool   `cfggo:"json" default:"false" help:"Output results in JSON format"`

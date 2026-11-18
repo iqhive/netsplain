@@ -15,7 +15,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w
+      - -s -w -X github.com/iqhive/netsplain/pkg/version.version={{.Version}} -X github.com/iqhive/netsplain/pkg/version.commit={{.Commit}} -X github.com/iqhive/netsplain/pkg/version.date={{.Date}} -X github.com/iqhive/netsplain/pkg/version.builtBy=goreleaser
     env:
       - CGO_ENABLED=1
 

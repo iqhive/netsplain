@@ -4,43 +4,132 @@
   <img src="docs/hero.svg" width="836" alt="Animated NetSplain terminal: hexadecimal wordmark, illustrative TCP throughput convergence, UDP loss split into missing, reordered and corrupted packets, a build command, and the IQ Hive logo.">
 </p>
 
-## Badges
-
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-NetSplain is a comprehensive command-line network performance analysis and benchmarking tool designed for network engineers, system administrators, and developers. It is was inspired by iperf, and provides detailed performance metrics across multiple protocols including TCP, UDP, and QUIC, so that complex network performance issues introduced by platforms such firewalls, DPI or network filtering platforms, can be measured.
+A link can pass every speed test and still break the traffic that matters: a firewall that drops TCP Fast Open SYN data, a router that re-marks DSCP, a middlebox that clamps the MSS, a queue that bloats under load. NetSplain is a command-line network testing tool, inspired by iperf, built to find those problems. It measures throughput, latency, jitter and loss over TCP, UDP, QUIC and multipath QUIC in both directions, and then works out what on the path is misbehaving, where, and how often.
 
-## Overview
+It runs as a server on one end and a client on the other (both NetSplain), with a REST API, scheduled testing and an interactive terminal UI for when you are not at the command line.
 
-NetSplain operates in both server and client modes, enabling comprehensive network testing between endpoints. It measures performance characteristics including throughput, latency, jitter, packet loss, and connection statistics across different transfer sizes and protocols.
+## What NetSplain does
 
-### Key Capabilities
+### Throughput, both ways
 
-- **Multi-protocol Testing**: TCP, UDP, QUIC, and MTU discovery
-- **Dual-stack IPv4/IPv6 Support**: Automatic detection and separate performance measurements
-- **Flexible Operation Modes**: Server/client architecture with REST API integration
-- **Comprehensive Metrics**: Throughput, latency, jitter, and UDP packet loss split into three disjoint receiver-side buckets — never-arrived, out-of-order, and payload corruption (checksum mismatch)
-- **Result Export**: Human-readable CLI output and JSON export for automation
-- **TLS/SSL Encryption**: Secure testing with configurable certificates; servers listen for TLS by default
-- **TCP Fast Open diagnostics**: every TCP and TLS test dials with TCP Fast Open, reports per stream whether SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often
-- **Congestion control reporting**: each throughput leg names the congestion control algorithm of its sender (the client's on upload, the server's on download), read from the socket where the OS allows it, in the console tables and the JSON
-- **Optional MP-QUIC**: a multipath QUIC throughput test over several local addresses (`--mp-quic`), with a per-path breakdown of rates and of declared versus real loss
-- **PCAP analysis**: the run's own headers-only capture is analyzed after each server address for TCP loss and recovery, handshake trouble, ECN/DSCP marking and UDP datagrams that never arrived; `--analyze-pcap` does the same for any existing capture, and compares two ends' captures of the same flows
+- **TCP, UDP and QUIC tests** in small, medium and large transfer sizes, with parallel streams (`--parallel`). TCP also runs over TLS (`--use-tls`), and as dedicated TCP Fast Open and TLS Fast Open tests.
+- **Both directions by default.** Each test measures the upload, then reverses on the same connection to measure the download, so asymmetric links and one-way policers show up. `--one-way` measures the upload only.
+- **UDP loss split three ways**: datagrams that never arrived, arrived out of order, or arrived with a corrupted payload, plus RFC 3550 jitter.
+- **Multipath QUIC** (`--mp-quic`): one connection over several local addresses, with a per-path breakdown of rates and of declared versus real loss.
+- **Congestion control reporting**: each leg names its sender's congestion control algorithm, read from the socket where the OS allows it.
+- **Kernel TCP statistics** per stream (TCP_INFO on Linux, SIO_TCP_INFO on Windows): RTT, congestion window, retransmissions and timeouts.
+- **Auto or timed runs**: auto mode stops a TCP test once throughput converges; timed mode runs for the full `--duration`.
 
-## Features
+### Path diagnostics
 
-For up-to-date feature statuses, detailed descriptions, purpose, and developer notes, see the dedicated [FEATURES.md](FEATURES.md). This is the single source of truth for NetSplain features.
+- **TCP Fast Open diagnostics**: every TCP and TLS test dials with TFO, reports per stream whether the SYN data was used, flags connections that stall after the handshake, and investigates where on the path TFO breaks and how often.
+- **Investigations** that send their own probes when a detector fires, or always with `--investigate`: the TFO path, an MSS clamp hop walk, and a map of what the path does to all 64 DSCP values.
+- **MTU discovery** with Don't-Fragment probes.
+- **Bufferbloat**: latency and loss at idle and under load, upload and download, with suitability verdicts for audio, video calls, gaming, web browsing and 4K streaming.
+- **QoS/DSCP validation**: whether DSCP markings arrive as sent or are re-marked.
+- **DNS and HTTP tests**: query and request latency, serial and in parallel.
+- **Impairment injection** (`--impair`): add loss, delay, jitter and reordering to the UDP upload, with no OS tooling.
 
-High-level categories:
-- Core testing: TCP, UDP, QUIC, MTU discovery, Bufferbloat, QoS/DSCP validation
-- Operation modes: Server/Client architecture, REST API with authentication, Interactive CLI UI
-- Data and configuration: JSON export, PCAP capture/export, cfggo-based configuration with autosave
-- Security and networking: TLS/SSL, IPv4/IPv6 dual stack
-- CI/CD: Cross-platform builds and automated testing
+### Capture and analysis
 
-## Command Line Reference
+- **Automatic packet capture**: each run writes a headers-only rotating capture, keeps the segments around detected problems, and warns when the capture itself may be limiting throughput.
+- **PCAP analysis** after every run, and offline with `--analyze-pcap`: TCP loss and recovery, handshake options and MSS, ECN and DSCP marking, and UDP datagrams that never arrived. With both ends' captures it shows what changed between them, from MSS clamping to NAT.
 
-### Server Mode
+### Running it
+
+- **REST API** with API keys, admin keys, rate limiting and an audit log, covering every test and the server itself.
+- **Scheduled testing**: TCP and UDP jobs on an interval, with results kept in a CSV trend store and exposed as Prometheus metrics.
+- **Anomaly alerts**: each scheduled job learns its normal range and POSTs a webhook when a run falls outside it.
+- **Interactive terminal UI** (`--cli-ui`) and an enhanced display (`--enhanced-display`) with per-stream and per-interval detail.
+- **JSON output and export** (`--json`, `--export-results`), and a `netsplain.json` configuration file.
+- **IPv4 and IPv6**: both address families are tested when the server has both.
+
+### Platforms
+
+| | Linux | macOS | Windows | FreeBSD |
+|---|---|---|---|---|
+| Throughput tests (TCP, UDP, QUIC) | yes | yes | yes | yes |
+| MP-QUIC over several local addresses | yes | yes | one address | several IPv6, one IPv4 |
+| TCP Fast Open client | yes | no | no | no |
+| Per-stream kernel TCP statistics | TCP_INFO | no | SIO_TCP_INFO | no |
+| Congestion control | per socket | host default | inferred | per socket |
+| Live packet capture | libpcap (root or CAP_NET_RAW) | libpcap (root or /dev/bpf access) | [Npcap](https://npcap.com) | no |
+| Offline PCAP analysis | yes | yes | yes | yes |
+| Tested in CI | yes | yes | yes; Npcap-dependent tests skip | no |
+
+[FEATURES.md](FEATURES.md) holds every feature's status, design and developer notes, and the roadmap.
+
+## Installation
+
+### Binary packaging
+
+No binary releases have been published. Packaging configuration is provided for future releases; build from source below.
+
+### Build from source
+```bash
+git clone https://github.com/iqhive/netsplain.git
+cd netsplain
+go mod download
+go build -o netsplain ./cmd/netsplain
+```
+
+## Quick start
+
+Start a server on one host. It listens for TCP on 5201, TLS on 5202 (with a self-signed certificate), UDP on 5201 and QUIC on 5202:
+
+```bash
+netsplain --server
+```
+
+From another host, run the default test set (MTU discovery, QoS, DNS, TCP Fast Open, TLS Fast Open, UDP, QUIC, HTTP and bufferbloat), or pick tests:
+
+```bash
+netsplain --client 192.168.1.10
+netsplain --client 192.168.1.10 --tcp --udp --quic --duration 20
+netsplain --client 192.168.1.10 --tcp --parallel 8 --duration 60 --export-results results.json
+```
+
+Each address of the server (IPv4 and IPv6) is tested in turn. Results print as one table per test, with an Up column (client to server) and a Down column (server to client) for each size.
+
+### TCP Fast Open readiness
+Before the first TCP or TLS test of each address the CLI prints one line from the TCP Fast Open probe (two short connections to the TCP port, cached and reused by the tests):
+
+```
+TCP Fast Open: client on (sysctl 3); server ready (protocol 1, sysctl 3, TFO on TCP+TLS listeners); cookie granted; SYN data accepted
+TCP Fast Open: client on (sysctl 3); older netsplain server (no readiness info); cookie granted; SYN data accepted
+TCP Fast Open: disabled (--use-tcp-fast-open=false)
+TCP Fast Open: unsupported on this platform (windows); TCP and TLS tests run without it
+```
+
+Host-configuration problems (this host's or the server's `net.ipv4.tcp_fastopen` lacking the client/server bit) follow as warnings with the fix, e.g. `sysctl -w net.ipv4.tcp_fastopen=3`. When the probe saw SYN data dropped (not acknowledged, or the SYN retransmitted) the TCP/TLS tests dial without TFO for that server, so no stream pays a SYN retransmission timeout.
+
+`RunTestsWithRequest` callers (the API's full test) still get the one-line startup status:
+- Startup: TCP Fast Open available; will be used for TCP connections
+- Startup: TCP Fast Open not available for this server; will not be used
+- Startup: TCP Fast Open disabled by configuration (--use-tcp-fast-open=false)
+- Startup: TCP Fast Open unsupported on this platform
+
+You can turn TCP Fast Open off with `--use-tcp-fast-open=false`.
+
+A second line, from the same probe, gives both hosts' congestion control configuration (the tables then show what each leg's socket actually used, see [Congestion control reporting](#congestion-control-reporting)):
+
+```
+Congestion control: client cubic (host default; available reno cubic); server bbr (host default; available reno cubic bbr)
+Congestion control: client cubic (host default; available reno cubic); server unknown (older netsplain server)
+```
+
+A third gives both builds, so a result can be matched to the versions that produced it. The JSON summary carries the same as `netsplain_version` and `server_versions` (by address):
+
+```
+NetSplain: client dev; server dev (linux)
+NetSplain: client dev; server unknown (older netsplain server)
+```
+
+## Command line reference
+
+### Server mode
 ```bash
 # Basic server: TCP on 5201 and TLS on 5202 (self-signed certificate), both with TCP Fast Open
 netsplain --server
@@ -58,12 +147,12 @@ netsplain --server --api-address 0.0.0.0:5200 --api-key your-secret-key --verbos
 netsplain --server --mp-quic
 ```
 
-### Client Mode
+### Client mode
 ```bash
 # Basic TCP test
 netsplain --client 192.168.1.10:5201
 
-# Comprehensive test suite
+# Most tests at once
 netsplain --client 192.168.1.10 --tcp --tcp-fastopen --tls-fastopen --udp --quic --mtu-discovery --qos --qos-mode full --parallel 4 --duration 30
 
 # UDP performance test
@@ -92,20 +181,20 @@ netsplain --client 192.168.1.10 --use-ipv6 false --tcp --verbose
 netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1.20,10.0.0.20
 ```
 
-### Configuration Options
+### Options
 
-#### Network Configuration
+#### Network
 - `--server` - Run in server mode (default: false)
 - `--server-address` - Server bind address (default: "0.0.0.0")
 - `--client` - Client mode server target (format: host:port or host). An explicit port overrides the default TCP and UDP ports (5201); `--tcp-port`/`--udp-port` set to non-default values take precedence.
 - `--tcp-port` - TCP port (default: 5201)
 - `--tls-port` - TLS-over-TCP port (default: 5202)
-- `--udp-port` - UDP port (default: 5201)
+- `--udp-port` - UDP port (default: 5201)  
 - `--quic-port` - QUIC port (default: 5202); the server firewall must allow this port over UDP.
 - `--mp-quic-port` - MP-QUIC port (default: 5203, UDP); used only with `--mp-quic`. It must differ from `--quic-port` and `--udp-port`.
 - `--use-ipv6` - Enable IPv6 testing (default: true)
 
-#### Test Configuration
+#### Tests
 - `--mode` - Test mode: auto or timed (default: auto)
 - `--auto-short-term-seconds` - Auto mode: X seconds window for recent performance (default: 3)
 - `--auto-long-term-seconds` - Auto mode: Y seconds window for average baseline (default: 5)
@@ -117,14 +206,8 @@ netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1
 - `--bufferbloat` - Run Bufferbloat test (default: false)
 - `--use-tcp-fast-open` - Use TCP Fast Open for every TCP and TLS test connection (`--tcp`, `--use-tls --tcp`, `--tcp-fastopen`, `--tls-fastopen`) when this host supports it (default: true). A startup probe checks each server address; a TFO problem the probe or the tests detect is reported and triggers the TCP Fast Open investigation. `false` disables TFO, its probe and its detection everywhere. See [TCP Fast Open diagnostics](#tcp-fast-open-diagnostics-and-investigations).
 - `--investigate` - Run every investigation mode for each server address even when no problem was detected (default: false). Without it an investigation runs only when its problem detector fires. See [TCP Fast Open diagnostics](#tcp-fast-open-diagnostics-and-investigations).
-- `--bb-duration` - Bufferbloat test duration in seconds (default: 10)
-- `--bb-probe-hz` - Baseline/loaded probe rate in Hz (default: 5)
-- `--bb-bandwidth` - Load bandwidth for UDP traffic in Mbps (default: 100)
-- `--bb-packet` - Load packet size in bytes (default: 1200)
-- Bufferbloat output now includes packet loss (%) for baseline and loaded phases (uplink/downlink when applicable).
-
-- `--bb-uplink` - Run uplink phase (default: true)
-- `--bb-downlink` - Run downlink phase (default: true)
+- `--one-way` - Measure the upload only; by default each TCP, UDP and QUIC test also measures the download on the same connection (default: false). See [Bidirectional throughput](#bidirectional-throughput).
+- `--dns`, `--http` - Run the DNS and HTTP tests (default: false; both are in the default set). See [DNS and HTTP tests](#dns-and-http-tests).
 
 - `--udp` - Run UDP tests (default: false)
   CLI and interactive runs first require a reply to a small UDP probe. If the server's UDP measurement port does not respond after three attempts, the UDP throughput group is skipped for that address instead of sending traffic for every test size. Other tests continue.
@@ -136,141 +219,183 @@ netsplain --client 192.168.1.10 --quic --mp-quic --mp-quic-local-addrs 192.168.1
 - `--parallel` - Parallel connections (default: 1)
 - `--duration` - Test duration in seconds (default: 10)
 
-#### Protocol-Specific Options
+#### Protocol settings
 - `--tcp-buffer` - TCP socket buffer size in KB (default: 0 = kernel autotuning). A fixed size disables autotuning and caps each stream at roughly size/RTT, so only set it to reproduce a specific buffer configuration.
 - `--udp-packet` - UDP packet size in bytes for the large UDP test (default: 1400, range 16-65507); the small/medium sizes use `--small-payload-size`/`--medium-payload-size` or their built-in defaults.
 - `--udp-bandwidth` - UDP target bandwidth in Mbps (default: 1000)
 
-#### MP-QUIC Options
+#### MP-QUIC
 Used only with `--mp-quic`; all of them work in `netsplain.json` under the same names.
 - `--mp-quic-port` - Server and client UDP port for MP-QUIC (default: 5203)
 - `--mp-quic-local-addrs` - Client: comma-separated local source addresses, one path each, primary first (default: empty, meaning one path from the routing table's source). Only addresses of the server address's family are used.
 - `--mp-quic-scheduler` - `round-robin` (default), `min-rtt` or `low-latency`
 - `--mp-quic-max-paths` - Paths per connection, 1-16 (default: 4), counting the handshake's path. Each end advertises it as its IETF Multipath QUIC path limit (`initial_max_path_id` = paths - 1), so on the server it caps the paths one client connection may open.
 
-#### QoS/DSCP Options
-- `--qos-mode` - QoS test mode: disabled, default, specific, full (default: "disabled")
+#### QoS/DSCP
+- `--qos-mode` - QoS test mode: `disabled`, `default` (the 21 standard per-hop behaviour values), `specific` (only `--qos-dscp`) or `full` (with bursts, the same values as `default`) (default: `default`)
+- `--qos-all-dscp` - Send all 64 DSCP values instead of the 21 standard ones (default: false)
 - `--qos-dscp` - Specific DSCP value to test (0-63, default: 0)
-|- `--num-dscp-packets` - Number of DSCP bursts (each burst contains 8 DSCP packets) (default: 8)
+- `--num-dscp-packets` - Number of DSCP bursts (each burst contains eight DSCP packets) (default: 8)
 - `--qos-bandwidth` - QoS test bandwidth in Mbps (default: 100)
 
-#### Security Options
+#### TLS and security
 - `--use-tls` - Client: run the TCP test over TLS (to `--tls-port`), with TCP Fast Open like the plain TCP test. Server: make the TLS listener required, so the server refuses to start when it cannot open it (default: false)
 - `--tls-listener` - Server: also listen for TLS-over-TCP tests on `--tls-port`, with TCP Fast Open and a self-signed in-memory certificate unless `--tls-cert`/`--tls-key` are given (default: true). If the port or certificate fails, the server warns and keeps serving TCP/UDP/QUIC, unless `--use-tls` is set
 - `--tls-cert` - Path to TLS certificate file
 - `--tls-key` - Path to TLS private key file
 - `--tls-verify-cert` - Verify TLS certificates (default: false)
 - `--tls-session-resume` - Enable TLS session resumption for Fast Open (default: true)
-- `--api-key` - API key for HTTP API authentication
 
-#### Output Options
+#### Bufferbloat
+- `--bb-duration` - Test duration in seconds (default: 10)
+- `--bb-probe-hz` - Latency probe rate in Hz (default: 5)
+- `--bb-proto-test` - Protocol of the latency probes: `tcp`, `udp` or `quic` (default: `tcp`)
+- `--bb-proto-load` - Protocol of the load: `tcp`, `udp` or `quic` (default: `tcp`)
+- `--bb-bandwidth` - UDP load bandwidth in Mbps (default: 100)
+- `--bb-packet` - UDP load packet size in bytes (default: 1200)
+- `--bb-uplink`, `--bb-downlink` - Run the uplink and downlink load phases (default: both; the downlink phase needs TCP load)
+
+#### DNS and HTTP
+- `--dns-server-ip`, `--dns-server-port` - DNS server to query (default: 8.8.8.8, 53)
+- `--dns-record-name`, `--dns-record-type` - What to query (default: `www.google.com`, `A`; also AAAA, CNAME, MX, TXT, NS)
+- `--dns-queries`, `--dns-serial`, `--dns-parallel` - Total queries, how many go one at a time first, then how many at once (default: 10, 1, 5)
+- `--http-url`, `--http-method` - Request to time (default: `https://www.google.com`, `GET`)
+- `--http-payload`, `--http-payload-file` - Request body
+- `--http-queries`, `--http-serial`, `--http-parallel` - As for DNS (default: 10, 1, 5)
+
+#### Impairment
+- `--impair` - Emulate a bad link on the UDP upload: `loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1%`, any subset. See [Impairment injection](#impairment-injection).
+
+#### Packet capture and analysis
+- `--pcap-auto` - Capture every run automatically, headers only, into a rotating ring (default: true)
+- `--pcap` - Capture into one file instead
+- `--pcap-dir`, `--pcap-segment-mb`, `--pcap-ring-mb`, `--pcap-pinned-mb`, `--pcap-rotate-seconds` - The ring's location and sizes
+- `--pcap-filter` - Your own BPF filter (default: built from the tests' ports)
+- `--pcap-full-packets` - Capture whole packets rather than headers (default: false)
+- `--pcap-analyze` - Analyse the run's own capture after each address (default: true)
+- `--analyze-pcap`, `--analyze-pcap-peer`, `--analyze-pcap-from`, `--analyze-pcap-to`, `--analyze-pcap-local` - Analyse existing captures. See [Packet capture](#packet-capture) and [PCAP analysis](#pcap-analysis).
+
+#### Scheduling and alerts (server API)
+- `--store` - CSV file for scheduled test results; enables `/api/schedule/*`
+- `--anomaly-alert` - POST a webhook when a scheduled run deviates from its job's baseline (default: false)
+- `--alert-webhook` - Default webhook URL
+- `--anomaly-threshold` - Standard deviations that count as anomalous (default: 3.0)
+
+#### Display
+- `--cli-ui` - Interactive terminal UI
+- `--enhanced-display` - Every collected metric: per-stream TCP statistics, retransmissions, interval data, timing
+- `--monitoring-interval` - Seconds between live progress updates (default: 1)
+
+#### Output
+- `--version` - Print the version, commit, build date, Go version and platform, and exit
 - `--json` - Output results in JSON format (default: false)
 - `--export-results` - Export results to JSON file
 - `--verbose` - Enable verbose logging (default: false)
+- `--log-level`, `--log-format` - `debug`, `info`, `warn` or `error`; `console` or `json`
 
-#### API Configuration
+#### API
 - `--api-address` - API server bind address (default: "0.0.0.0:5200")
+- `--api-key` - API key; the API only listens when one is set
+- `--api-admin-key` - Admin key for `/api/admin/*` (key management and the audit log)
+- `--api-rate-limit` - Requests per minute per client (default: 100)
+- `--api-audit-log` - Audit log file
 
-## Roadmap
+## Configuration file
 
-Roadmap details have moved to [FEATURES.md](FEATURES.md). Refer there for proposed features, value, approach, flags/APIs, and acceptance criteria.
+NetSplain supports configuration via `netsplain.json`:
 
-## Installation
+```json
+{
+  "server": false,
+  "server-address": "0.0.0.0",
+  "tcp-port": 5201,
+  "tls-port": 5202,
+  "udp-port": 5201,
+  "quic-port": 5202,
+  "client": "",
+  "duration": 10,
+  "parallel": 1,
+  "tcp": true,
+  "udp": false,
+  "quic": false,
+  "mtu-discovery": false,
+  "qos": false,
+  "qos-mode": "disabled",
+  "qos-dscp": 0,
+  "qos-bandwidth": 100,
+  "use-ipv6": true,
+  "use-tls": false,
+  "tls-listener": true,
+  "use-tcp-fast-open": true,
+  "investigate": false,
+  "mp-quic": false,
+  "mp-quic-port": 5203,
+  "mp-quic-local-addrs": "",
+  "mp-quic-scheduler": "round-robin",
+  "mp-quic-max-paths": 4,
+  "api-address": "0.0.0.0:5200",
+  "api-key": "",
+  "json": false,
+  "verbose": false
+}
+```
 
-### Binary packaging
+The keys are the flag names. The file is optional and read from the working directory; command-line flags override it. `{"mp-quic": true}` alone enables MP-QUIC on a server or client.
 
-No binary releases have been published. Packaging configuration is provided for future releases; build from source below.
+## Bidirectional throughput
 
-### Build from Source
+Every TCP (plain and TLS), TCP Fast Open, TLS Fast Open, UDP and QUIC test runs its upload, then the server becomes the sender on the same connection for an independently timed download. The client never opens a listener, so the NAT and firewall state the upload created carries the download, and a run takes about twice `--duration`. Each leg is measured by its receiver, and nothing combines the two into one figure: the tables show `Up` and `Down` columns, and the JSON nests the download as `download` inside each result. `--one-way` (API `one_way`) selects upload only.
+
+A server accepts 128 downloads at once and 32 from one source address, so `--parallel` above 32 from one host gets `download refused by server (busy)`.
+
+## Bufferbloat
+
+`--bufferbloat` measures latency at idle, then again while a load fills the link, uplink and downlink in turn. The load is TCP by default: it starts with four connections and adds one a second until throughput levels off (within 10% for three seconds) or reaches 32. `--bb-proto-load` and `--bb-proto-test` switch the load and the latency probes to UDP or QUIC. The results give baseline and loaded latency and jitter, loss in each phase, throughput in each direction, the bufferbloat figure (the worse direction's added latency) and verdicts for audio, video calls, gaming, web browsing and 4K streaming. Probes that time out count as samples of at least 2 seconds, and the test waits for the queue to drain between phases.
+
+## QoS and DSCP
+
+`--qos` sends bursts of UDP datagrams marked with DSCP values, and the server reports the values it received, so you can see which markings survive the path and which are re-marked or cleared. `--qos-mode default` (the default) sends the 21 standard per-hop behaviour values, `specific` only `--qos-dscp`, and `--qos-all-dscp` all 64. The `dscp-map` investigation (`--investigate`) maps all 64 values in one go.
+
+## DNS and HTTP tests
+
+`--dns` times queries to `--dns-server-ip` for `--dns-record-name`, first `--dns-serial` one at a time, then `--dns-parallel` at once, and reports latency and failures. `--http` does the same for HTTP or HTTPS requests to `--http-url`, with the method and body you give. Neither needs a NetSplain server: they test the resolver and web server you point them at.
+
+## Impairment injection
+
+`--impair loss=1%,delay=30ms,jitter=5ms,reorder=0.1%` makes the client's UDP upload behave like a bad link (any subset of the four terms), with no `tc`/netem and no special privileges, on every platform. Loss drops datagrams after counting them as sent, delay and jitter go through one ordered queue (so a fixed delay reorders nothing), and reordering holds a share of datagrams back behind later ones. Only the UDP upload is impaired: the download, TCP and QUIC are not.
+
+## Scheduled testing, trends and alerts
+
+A server started with `--store results.csv` and an API key runs TCP and UDP tests on a schedule and keeps every result:
+
 ```bash
-git clone https://github.com/iqhive/netsplain.git
-cd netsplain
-go mod download
-go build -o netsplain cmd/netsplain/main.go
+netsplain --server --api-key your-secret-key --store results.csv --anomaly-alert --alert-webhook https://hooks.example.com/netsplain
+
+curl -X POST http://localhost:5200/api/schedule/create -H "X-API-Key: your-secret-key" -H "Content-Type: application/json" \
+  -d '{"test_type": "tcp", "server_addr": "203.0.113.10", "server_tcp_port": 5201, "interval_seconds": 300, "duration": 10}'
 ```
 
-### Development
+- Each run, successful or not, is appended to the CSV file. `GET /api/schedule/results?id=...` returns a job's history, and `GET /api/schedule/metrics` exposes the latest result of every job in Prometheus text format, for scraping.
+- Jobs are saved beside the store (`results.csv.jobs.json`) and resume under the same IDs when the server restarts.
+- With `--anomaly-alert`, each run is compared with its job's own history (the mean and standard deviation of throughput, loss, jitter and latency over past successful runs). A run more than `--anomaly-threshold` standard deviations out (default 3) POSTs the findings to the job's webhook, or to `--alert-webhook`. A job needs a few runs of history before it can alert.
+- `GET /api/schedule/list` shows each job's run count, last result and last anomaly; `POST /api/schedule/delete` stops it.
 
-Build and test with `make`:
+## Interactive UI and enhanced display
 
-| Target | Runs |
-|---|---|
-| `make test` | unit tests |
-| `make test-cover` | unit tests with coverage |
-| `make test-release` | the release suite (`-tags=release -race`: real servers, constrained paths) |
-| `make build` | builds every package |
-| `make bench` | benchmarks; output appended to `bench-results/bench.txt` |
-| `make check` | `build`, `test` and `test-release` |
+`--cli-ui` opens a terminal UI: pick tests and settings, run them against a server directly or through a remote NetSplain API, and watch per-leg progress and results. `--enhanced-display` prints everything the tests collected, including per-stream TCP statistics and the TCP Fast Open stream table, retransmissions, per-interval throughput and connection timing. On a terminal, progress is one live line per test.
 
-`PKGS=./pkg/client/...` narrows any of them.
+## REST API
 
-Benchmark output is appended to `bench-results/bench.txt`.
+A server started with `--api-key` also serves a REST API on `--api-address` (default `0.0.0.0:5200`). Every request needs the key in `X-API-Key`; `--api-admin-key` adds key management (`/api/admin/keys`, `generate`, `revoke`) and the audit log (`/api/admin/audit`). Requests are rate-limited per client (`--api-rate-limit`), and `--api-audit-log` records every authenticated request with a key fingerprint, never the key itself.
 
-## Quick Start
+- Tests: `/api/test/tcp`, `tcp_fastopen`, `tls_fastopen`, `udp`, `quic`, `mp_quic`, `mtu`, `mss_clamp`, `qos`, `dns`, `http`, `bufferbloat`, and `/api/test/full` for a whole run. One test runs at a time; a second gets HTTP 409.
+- Server: `/api/server/start`, `/api/server/stop`, `/api/health` (the only route without a key), `/api/version` (the build, as `--version` gives it).
+- Investigations: `/api/investigate`.
+- Scheduling: `/api/schedule/create`, `list`, `delete`, `results`, `metrics`.
+- Configuration: `/api/config/get`, `/api/config/set`.
 
-### 1. Start a Server
-```bash
-# Terminal 1: Start server
-## Bufferbloat TCP auto-ramp (default)
-- Protocol: TCP by default (override with --bb-proto udp)
-- Uplink and optional downlink phases with auto-ramp: start at 4 threads and add 1 thread per second until per-second aggregate throughput plateaus within ±10% for 3 consecutive seconds. Hard cap at 32 threads.
-- At-load latency is re-probed after ramp. Use --bb-downlink to include downlink phase.
-- UDP path is unchanged and remains available with --bb-proto udp.
+The API accepts both `snake_case` and `dashed-case` JSON keys. Some examples:
 
-- Results now include directional metrics:
-  - Latency: BaselineUplinkLatencyMs, BaselineDownlinkLatencyMs, LoadedUplinkLatencyMs, LoadedDownlinkLatencyMs
-  - Throughput (per direction): AvgThroughputUplinkMbps, MaxThroughputUplinkMbps, AvgThroughputDownlinkMbps, MaxThroughputDownlinkMbps
-  - Backward-compat fields remain populated (BaselineLatencyMs, DownlinkLoadedLatencyMs, Mean/Median/Max throughput).
-netsplain --server --verbose
-
-# Server with API enabled
-## TCP MSS-aligned sending
-
-NetSplain aligns TCP send chunk sizes and socket write buffers to the connection’s TCP MSS during TCP tests (including TCP Fast Open and TLS Fast Open). This reduces trailing non-full-size segments. No flags required; alignment is automatic and cross-platform with sensible fallbacks.
-
-netsplain --server --api-address 0.0.0.0:5200 --api-key test-key-123
-```
-
-### 2. Run Client Tests
-```bash
-# Terminal 2: Basic TCP test
-netsplain --client localhost:5201
-
-# Comprehensive test suite with Fast Open
-netsplain --client localhost --tcp --tcp-fastopen --tls-fastopen --udp --quic --mtu-discovery --export-results results.json
-
-# Performance testing with custom parameters
-netsplain --client localhost --tcp --parallel 8 --duration 60 --tcp-buffer 512
-```
-
-#### TCP Fast Open readiness
-Before the first TCP or TLS test of each address the CLI prints one line from the TCP Fast Open probe (two short connections to the TCP port, cached and reused by the tests):
-
-```
-TCP Fast Open: client on (sysctl 3); server ready (protocol 1, sysctl 3, TFO on TCP+TLS listeners); cookie granted; SYN data accepted
-TCP Fast Open: client on (sysctl 3); older netsplain server (no readiness info); cookie granted; SYN data accepted
-TCP Fast Open: disabled (--use-tcp-fast-open=false)
-TCP Fast Open: unsupported on this platform (windows); TCP and TLS tests run without it
-```
-
-Host-configuration problems (this host's or the server's `net.ipv4.tcp_fastopen` lacking the client/server bit) follow as warnings with the fix, e.g. `sysctl -w net.ipv4.tcp_fastopen=3`. When the probe saw SYN data dropped (not acknowledged, or the SYN retransmitted) the TCP/TLS tests dial without TFO for that server, so no stream pays a SYN retransmission timeout.
-
-`RunTestsWithRequest` callers (the API's full test) still get the one-line startup status:
-- Startup: TCP Fast Open available; will be used for TCP connections
-- Startup: TCP Fast Open not available for this server; will not be used
-- Startup: TCP Fast Open disabled by configuration (--use-tcp-fast-open=false)
-- Startup: TCP Fast Open unsupported on this platform
-
-You can turn TCP Fast Open off with `--use-tcp-fast-open=false`.
-
-A second line, from the same probe, gives both hosts' congestion control configuration (the tables then show what each leg's socket actually used, see [Congestion control reporting](#congestion-control-reporting)):
-
-```
-Congestion control: client cubic (host default; available reno cubic); server bbr (host default; available reno cubic bbr)
-Congestion control: client cubic (host default; available reno cubic); server unknown (older netsplain server)
-```
-
-### 3. API Usage
 ```bash
 # Start server via API
 curl -X POST http://localhost:5200/api/server/start \
@@ -318,7 +443,7 @@ curl -X POST http://localhost:5200/api/investigate \
 curl -X POST http://localhost:5200/api/test/qos \
   -H "X-API-Key: test-key-123" \
   -H "Content-Type: application/json" \
-  -d '{"server_addr": "localhost", "server_udp_port": 5202, "mode": "specific", "dscp": 46, "duration": 10, "bandwidth": 100}'
+  -d '{"server_addr": "localhost", "server_udp_port": 5201, "mode": "specific", "dscp": 46, "duration": 10, "bandwidth": 100}'
 
 # Start a server with the MP-QUIC listener (port 0 binds an ephemeral port, like the other ports)
 curl -X POST http://localhost:5200/api/server/start \
@@ -332,48 +457,6 @@ curl -X POST http://localhost:5200/api/test/mp_quic \
   -H "Content-Type: application/json" \
   -d '{"server_addr": "192.168.1.10", "server_mp_quic_port": 5203, "local_addrs": ["192.168.1.20", "10.0.0.20"], "scheduler": "round-robin", "duration": 10}'
 ```
-
-## Configuration File
-
-NetSplain supports configuration via `netsplain.json`:
-
-```json
-{
-  "server": false,
-  "server-address": "0.0.0.0",
-  "tcp-port": 5201,
-  "tls-port": 5202,
-  "udp-port": 5201,
-  "quic-port": 5202,
-  "client": "",
-  "duration": 10,
-  "parallel": 1,
-  "tcp": true,
-  "udp": false,
-  "quic": false,
-  "mtu-discovery": false,
-  "qos": false,
-  "qos-mode": "disabled",
-  "qos-dscp": 0,
-  "qos-bandwidth": 100,
-  "use-ipv6": true,
-  "use-tls": false,
-  "tls-listener": true,
-  "use-tcp-fast-open": true,
-  "investigate": false,
-  "mp-quic": false,
-  "mp-quic-port": 5203,
-  "mp-quic-local-addrs": "",
-  "mp-quic-scheduler": "round-robin",
-  "mp-quic-max-paths": 4,
-  "api-address": "0.0.0.0:5200",
-  "api-key": "",
-  "json": false,
-  "verbose": false
-}
-```
-
-The keys are the flag names. The file is optional and read from the working directory; command-line flags override it. `{"mp-quic": true}` alone enables MP-QUIC on a server or client.
 
 ## TCP Fast Open diagnostics and investigations
 
@@ -454,7 +537,7 @@ How each value is learnt (`source` in the JSON):
 | `unknown` | Nothing to go on; `detail` says why | other platforms, older servers |
 
 - **QUIC** libraries do not expose their controller. NetSplain reads the linked quic-go or mp-quic-go version from the binary's build info and looks it up in a reviewed table (the reviewed quic-go versions hard-code NewReno). A version outside the table is reported as `inferred`.
-- **Older servers** send no congestion control. TCP and TLS downloads then read `unknown (old server)`, a QUIC download `newreno? (server)` (inferred), even when the server really runs bbr.
+- **Older servers** send no congestion control. TCP and TLS downloads then read `unknown (old server)`, a QUIC download `newreno? (server)` (inferred), even when the server runs bbr.
 - **Bufferbloat**: a UDP load has no congestion control (NetSplain paces it) and reports none.
 - The per-address line before the TCP tests gives both hosts' configuration (see [TCP Fast Open readiness](#tcp-fast-open-readiness)); a server's probe reply carries it as `server-info.congestion`.
 
@@ -496,7 +579,7 @@ The results show an `MP-QUIC TEST RESULTS` table (the QUIC rows, `Congestion Con
 MP-QUIC: round-robin scheduler, multipath negotiated, max 4 paths; local addresses 127.0.0.1, 127.0.0.2
 ```
 
-`Pkts Sent` and `Pkts Recv` are the leg's sender and receiver socket counters for the path's address tuple, so `Real Lost` is what actually went missing; `Declared Lost` is what the sender's QUIC stack declared lost. Both ends' counts are cut where the server ends each leg (the client's own cut is bracketed between finishing its side of the leg and reading the server's result), so the packets that cross the result frame are not reported as loss; in a bidirectional run `Real Lost` covers the whole connection in the leg's direction. When the leg's sender reports its per-path congestion window, two more columns follow: `Cwnd End/Peak` and `In Flight End/Peak`, the sender's congestion window and unacknowledged bytes on the path at the leg's end and the highest value during the leg (the client's on Up, the server's on Down; `-` for a path with no figures). `--enhanced-display` adds each path's bring-up time and RTT variance and the server's raw per-tuple counters (with its window on Down, where it is the sender). In the JSON, each leg carries `mp_quic` with `negotiated`, `scheduler`, `paths[]` (with `cwnd_bytes`, `bytes_in_flight`, `peak_cwnd_bytes` and `peak_bytes_in_flight` when reported) and `server_flows[]`, and the summary `server_mp_quic_port`. The API offers `POST /api/test/mp_quic` and an `mp_quic` object on `POST /api/server/start` (see [API Usage](#3-api-usage)).
+`Pkts Sent` and `Pkts Recv` are the leg's sender and receiver socket counters for the path's address tuple, so `Real Lost` is what actually went missing; `Declared Lost` is what the sender's QUIC stack declared lost. Both ends' counts are cut where the server ends each leg (the client's own cut is bracketed between finishing its side of the leg and reading the server's result), so the packets that cross the result frame are not reported as loss; in a bidirectional run `Real Lost` covers the whole connection in the leg's direction. When the leg's sender reports its per-path congestion window, two more columns follow: `Cwnd End/Peak` and `In Flight End/Peak`, the sender's congestion window and unacknowledged bytes on the path at the leg's end and the highest value during the leg (the client's on Up, the server's on Down; `-` for a path with no figures). `--enhanced-display` adds each path's bring-up time and RTT variance and the server's raw per-tuple counters (with its window on Down, where it is the sender). In the JSON, each leg carries `mp_quic` with `negotiated`, `scheduler`, `paths[]` (with `cwnd_bytes`, `bytes_in_flight`, `peak_cwnd_bytes` and `peak_bytes_in_flight` when reported) and `server_flows[]`, and the summary `server_mp_quic_port`. The API offers `POST /api/test/mp_quic` and an `mp_quic` object on `POST /api/server/start` (see [REST API](#rest-api)).
 
 Errors identify missing listeners, protocol mismatches, unreachable UDP endpoints and local send failures. When a probe advertises a different listener port, the diagnostic includes that port.
 
@@ -509,11 +592,21 @@ Caveats:
 - **Interactive UI** (`--cli-ui`): `MP-QUIC Test` is a row of the test selection (ticked from the start with `--mp-quic`); a hint under the list names the settings it will use. Locally it runs the Large size with the `--mp-quic-*` settings and live progress per leg; the results show the throughput table followed by one line per leg and path (rate, share, declared and real loss, SRTT, window) and the notes. In remote API mode it calls `POST /api/test/mp_quic` with the port, scheduler and path limit, but not `--mp-quic-local-addrs`, which names this machine's addresses: the API host runs one path from its own source address.
 - Not covered: trend CSV stores (scheduled jobs are TCP or UDP only) and sizes other than Large. The automatic PCAP filter includes `--mp-quic-port` on both ends. Both QUIC libraries honour the `QUIC_GO_*` environment variables and may each print a UDP buffer warning; the binary grows by about 1.4 MB.
 
+## Packet capture
+
+Unless `--pcap-auto=false`, each client run and each server captures the test traffic into a rotating ring of pcap segments with a JSON index, in the temp directory or `--pcap-dir`. The filter is built from the tests' ports, so nothing else is captured.
+
+- **Headers only** (128 bytes per packet) unless `--pcap-full-packets`. Every record keeps the packet's original length, so the analysis loses nothing; whole packets are for reading payloads, and cost CPU and disk on fast links.
+- **Rotation and pins**: the ring keeps `--pcap-ring-mb` per kind (256 MB on a server, 128 MB on a client), deleting the oldest unpinned segment first. Segments around something worth keeping are pinned: on the server, investigation trials and connections whose own counters show loss or a stall; on the client, a pass whose problem detector fired or that ran an investigation.
+- **Capture pressure**: each capturing end watches its own CPU and the kernel's dropped-packet counter during every test, and says so under the results when the capture may have limited throughput.
+- **Where it works**: Linux and macOS through libpcap, Windows through Npcap (WinPcap is not supported). Capture needs root or CAP_NET_RAW on Linux, root or read access to `/dev/bpf*` on macOS, and Npcap on Windows; without them the run says what is missing and carries on without a capture.
+- `--pcap FILE` writes one file instead, capped at `--pcap-max-size`, never rotated.
+
 ## PCAP analysis
 
 Every capture netsplain writes (the client's automatic ring, a `--pcap` file, a server's ring) can be turned into per-flow findings that say what happened, where relative to the capture point, and what to check. The analysis reads packets only; it sends nothing, needs no libpcap and runs on every OS. Captures are headers only by default, and payload sizes come from each record's original length, so nothing is lost by that.
 
-Analyzers, each with findings of its own kinds:
+Analysers, each with findings of its own kinds:
 - `tcp-loss`: retransmissions (fast, after a timeout, probes), spurious retransmissions, loss before this host apart from reordering on the path, capture gaps, zero-window and window-limited time, resets (also resets a box injected);
 - `handshake`: SYN and SYN-ACK retransmissions, unanswered and refused connections, options not answered or not offered, clamped MSS, TCP Fast Open cookies and SYN data;
 - `marking`: ECN negotiation, bleaching, CE marks and their echo, ECT(1) re-marking, QUIC turning ECN off, DSCP values alternating within a connection;
@@ -522,42 +615,42 @@ Analyzers, each with findings of its own kinds:
 
 One capture point places a problem before or after this host, never on a hop; the findings say so, and the other end's capture narrows it down.
 
-**After a run** (`--pcap-analyze`, on by default): after each address's tests and investigations, the pass's own capture (automatic or `--pcap`, at most 256 MB) is analyzed while it is still open. Warning and critical findings are printed under `PCAP ANALYSIS` after the summary and keep the capture's segments pinned; every finding and each analyzer's per-flow detail is in `pcap_analysis[]` of `--json` and `--export-results`. Ctrl-C skips it. Findings never change the exit status.
+**After a run** (`--pcap-analyze`, on by default): after each address's tests and investigations, the pass's own capture (automatic or `--pcap`, at most 256 MB) is analysed while it is still open. Warning and critical findings are printed under `PCAP ANALYSIS` after the summary and keep the capture's segments pinned; every finding and each analyser's per-flow detail is in `pcap_analysis[]` of `--json` and `--export-results`. Ctrl-C skips it. Findings never change the exit status.
 
 **Offline**:
-- `--analyze-pcap PATH` - Analyze a `.pcap`/`.pcapng` file, a rotating capture's `<set>.index.json` (all its segments) or a directory, print every finding and exit (`--json` prints only `{"pcap_analysis": [...]}`, `--export-results` writes it)
+- `--analyze-pcap PATH` - Analyse a `.pcap`/`.pcapng` file, a rotating capture's `<set>.index.json` (all its segments) or a directory, print every finding and exit (`--json` prints only `{"pcap_analysis": [...]}`, `--export-results` writes it)
 - `--analyze-pcap-peer PATH` - The other end's capture of the same flows (one file or index on each side), to show what changed between the two capture points
 - `--analyze-pcap-from`, `--analyze-pcap-to` - Only packets in this window (RFC 3339)
 - `--analyze-pcap-local ADDRS` - The addresses of the host that captured (default: this host's interface addresses, else inferred from TTLs); without either, findings name both endpoints
 
 ```bash
-# Analyze the client's automatic capture of earlier runs (path as printed at the end of a run)
+# Analyse the client's automatic capture of earlier runs (path as printed at the end of a run)
 netsplain --analyze-pcap /tmp/netsplain_client_ipv4_20250101T070000Z-1.index.json
 
 # Compare the client's capture with the server's capture of the same test, as JSON
 netsplain --analyze-pcap client.pcap --analyze-pcap-peer server.pcap --analyze-pcap-local 192.0.2.50 --json
 ```
 
-Not analyzed: ICMP (not in the automatic capture filter) and QUIC's own loss and sequence, which QUIC encrypts. See [FEATURES.md](FEATURES.md#pcap-analytics-post-processors) for each analyzer's evidence and limits.
+Not analysed: ICMP (not in the automatic capture filter) and QUIC's own loss and sequence, which QUIC encrypts. See [FEATURES.md](FEATURES.md#pcap-analytics-post-processors) for each analyser's evidence and limits.
 
 ## Examples
 
-### Network Performance Baseline
+### Baseline between two hosts
 ```bash
 # Establish baseline performance between two hosts
 netsplain --client production-server.example.com --tcp --tcp-fastopen --udp --parallel 4 --duration 30 --export-results baseline.json
 
-# TCP Fast Open latency optimization testing
+# TCP Fast Open latency testing
 netsplain --client production-server.example.com --tcp-fastopen --tls-fastopen --mtu-hint 1450 --duration 15 --export-results fastopen-baseline.json
 ```
 
-### IPv6 Performance Comparison
+### IPv4 and IPv6
 ```bash
 # Test both IPv4 and IPv6 performance
 netsplain --client dual-stack-server.example.com --tcp --use-ipv6 true --verbose
 ```
 
-### Secure Testing with TLS
+### Testing over TLS
 ```bash
 # Server with your own certificate (the TLS listener is on by default; --use-tls makes it required)
 netsplain --server --use-tls --tls-cert server.crt --tls-key server.key
@@ -566,9 +659,9 @@ netsplain --server --use-tls --tls-cert server.crt --tls-key server.key
 netsplain --client secure-server.example.com --tcp --quic --use-tls
 ```
 
-### QoS/DSCP Policy Validation
+### QoS/DSCP policy validation
 ```bash
-# Full QoS validation testing all major DSCP values
+# QoS validation of the standard DSCP values
 netsplain --client qos-server.example.com --qos --qos-mode full --export-results qos-compliance.json
 
 # Test specific DSCP value (EF - Expedited Forwarding)
@@ -578,13 +671,13 @@ netsplain --client firewall.example.com --qos --qos-mode specific --qos-dscp 46 
 netsplain --client router.example.com --qos --qos-mode default --tcp --udp
 ```
 
-### Automated Testing
+### Automation
 ```bash
 # JSON output for automation
 netsplain --client test-server --tcp --udp --qos --qos-mode full --json --export-results "results-$(date +%Y%m%d-%H%M%S).json"
 ```
 
-## Exit Codes
+## Exit codes
 
 - `0` - every selected test produced a result
 - `1` - no test produced a result (or a configuration error)
@@ -593,14 +686,36 @@ netsplain --client test-server --tcp --udp --qos --qos-mode full --json --export
 
 Detected problems and investigations never change the exit status.
 
-## Measurement Notes
+## Measurement notes
 
+- TCP sends are sized to the connection's MSS (TCP Fast Open and TLS Fast Open included), so few segments go out short. It is automatic and needs no flag.
 - TCP throughput is reported from the bytes the server received over its receive window (the receiver's view, as iperf reports it). Bytes accepted by the local socket buffer but never delivered are not counted.
 - The QUIC throughput test streams framed data continuously; the server acknowledges each frame and the reported latency/jitter is the per-frame round trip measured while the pipe is full (latency under load). Peers that do not support the streaming protocol are reported as incompatible.
 - UDP data packets carry a send timestamp, from which the server derives RFC 3550 interarrival jitter for the UDP results table. Clock synchronisation is not required.
 - The end-of-test UDP control packet is padded to 512 bytes; the server does not answer smaller control packets from an address it has received no data from, so it cannot be used as a traffic amplifier.
-- Bufferbloat: `--bb-uplink`/`--bb-downlink` select the load phases (both flags unset means uplink). The headline loaded latency and bufferbloat figures are the worse of the two directions; per-direction figures and suitability verdicts are reported alongside. Probes that time out are counted as at-least-2-second samples rather than dropped, and the test waits for the queue to drain between phases.
-- The REST API accepts both `snake_case` and `dashed-case` JSON keys, serves one test at a time (a second concurrent test request receives HTTP 409), rejects durations above 3600 s and payload sizes above 64 MiB, and audits every authenticated request with a key fingerprint rather than key material.
+- Bufferbloat: an API request that sets neither `uplink` nor `downlink` loads the uplink only.
+- The REST API rejects durations above 3600 s and payload sizes above 64 MiB.
+
+## Development
+
+Build and test with `make`:
+
+| Target | Runs |
+|---|---|
+| `make test` | unit tests |
+| `make test-cover` | unit tests with coverage |
+| `make test-release` | the release suite (`-tags=release -race`: real servers, constrained paths) |
+| `make build` | builds every package |
+| `make bench` | benchmarks; output appended to `bench-results/bench.txt` |
+| `make check` | `build`, `test` and `test-release` |
+
+`PKGS=./pkg/client/...` narrows any of them.
+
+Benchmark output is appended to `bench-results/bench.txt`.
+
+CI uses GitHub-hosted Linux, Windows, and macOS runners. Live capture smoke
+tests run on Linux and macOS. Windows live capture requires a separate Npcap
+installation; tests that need it skip when Npcap is unavailable.
 
 ## Licence and trademarks
 

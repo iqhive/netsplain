@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -389,6 +390,43 @@ func TestMPQUICCompletion(t *testing.T) {
 	}
 	if d, _ := mpquicCompletion(&common.TestResult{}); d != "no path report" {
 		t.Errorf("no report: %q", d)
+	}
+}
+
+// The per-address build line and the server version the summary records.
+func TestDescribeVersions(t *testing.T) {
+	cases := []struct {
+		name       string
+		probe      *common.FastOpenProbe
+		line, kept string
+	}{
+		{"stamped server", &common.FastOpenProbe{Reachable: true, Server: &common.ServerInfo{Version: "v0.0.0-example.1", OS: "linux"}},
+			"client v0.0.0-example.2; server v0.0.0-example.1 (linux)", "v0.0.0-example.1"},
+		{"older development server", &common.FastOpenProbe{Reachable: true, Server: &common.ServerInfo{OS: "windows"}},
+			"client v0.0.0-example.2; server dev (windows)", "dev"},
+		{"legacy server", &common.FastOpenProbe{Reachable: true, LegacyServer: true},
+			"client v0.0.0-example.2; server unknown (older netsplain server)", "unknown"},
+		{"probe failed", &common.FastOpenProbe{Error: "connection refused"}, "client v0.0.0-example.2; server not probed", ""},
+		{"not probed", nil, "client v0.0.0-example.2; server not probed", ""},
+	}
+	for _, c := range cases {
+		line, kept := describeVersions("v0.0.0-example.2", c.probe)
+		if line != c.line || kept != c.kept {
+			t.Errorf("%s:\n got %q, %q\nwant %q, %q", c.name, line, kept, c.line, c.kept)
+		}
+	}
+}
+
+// The banner's version line keeps the box's width whatever the version.
+func TestBannerCentre(t *testing.T) {
+	for _, v := range []string{"v0.0.0-example.1", "dev", "v0.0.0-20250101010203-1a2b3c4d5e6f+dirty", strings.Repeat("x", 80)} {
+		got := bannerCentre(v, bannerWidth)
+		if n := len([]rune(got)); n != bannerWidth {
+			t.Errorf("%q: %d columns, want %d", v, n, bannerWidth)
+		}
+		if len(v) < bannerWidth-2 && strings.TrimSpace(got) != v {
+			t.Errorf("%q: got %q", v, got)
+		}
 	}
 }
 

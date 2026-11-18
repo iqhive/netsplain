@@ -14,6 +14,7 @@ import (
 func TestBufferbloatTest(t *testing.T) {
 	testServer := server.NewServer("127.0.0.1", 0, 0, 0, 0, false, true, "", "")
 
+	// Start the server in the background
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -156,17 +157,9 @@ func TestBufferbloatTest(t *testing.T) {
 			}
 
 			expectedBufferbloat := result.LoadedLatencyMs - result.BaselineLatencyMs
-			switch {
-			case runtime.GOOS == "windows":
-				if expectedBufferbloat < 0 {
-					t.Errorf("Expected non-negative bufferbloat on Windows, got %f", expectedBufferbloat)
-				}
-
-			default:
-				const tol = 1e-6
-				if math.Abs(result.BufferbloatMs-expectedBufferbloat) > tol {
-					t.Errorf("Expected bufferbloat %f, got %f", expectedBufferbloat, result.BufferbloatMs)
-				}
+			const tol = 1e-6
+			if math.Abs(result.BufferbloatMs-expectedBufferbloat) > tol {
+				t.Errorf("Expected bufferbloat %f, got %f", expectedBufferbloat, result.BufferbloatMs)
 			}
 
 			if tt.params.ProtoLoad == "tcp" || tt.params.ProtoLoad == "quic" {

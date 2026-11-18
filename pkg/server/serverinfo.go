@@ -2,10 +2,9 @@ package server
 
 import (
 	"runtime"
-	"runtime/debug"
-	"sync"
 
 	"github.com/iqhive/netsplain/pkg/common"
+	"github.com/iqhive/netsplain/pkg/version"
 )
 
 // listenerCaps records what Start managed to set up, for the ServerInfo a
@@ -29,18 +28,16 @@ type listenerCaps struct {
 	mpquicPort int
 }
 
-var buildVersion = sync.OnceValue(func() string {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok || bi.Main.Version == "" || bi.Main.Version == "(devel)" {
-		return ""
-	}
-	return bi.Main.Version
-})
-
+// serverInfo describes this server for a probe reply that asked for it
+// (common.ProbeRequest.WantInfo). conn is the probe connection's own view,
+// so the client sees its SYN exactly as it arrived here.
+//
+// The kernel's TCP Fast Open settings are re-read for every probe (a few
+// tens of microseconds) so fixing the sysctl shows up without a restart.
 func (s *Server) serverInfo(conn *common.ServerConnInfo) *common.ServerInfo {
 	info := &common.ServerInfo{
 		ProtocolVersion: common.ServerProtocolVersion,
-		Version:         buildVersion(),
+		Version:         version.Version(),
 		OS:              runtime.GOOS,
 		FastOpen:        common.ReadFastOpenHostInfo(),
 		Capabilities:    []string{common.CapServerConn},

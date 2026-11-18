@@ -217,6 +217,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # The linker stamp must reach pkg/version: go build ignores an -X for
+      # a variable that does not exist, and the binary would then report a
+      # pseudo-version or "dev" instead of the release. "modified" means
+      # the tree changed during the build (an untracked file, a hook's edit),
+      # which a release binary must not say.
+      - name: Check the snapshot reports its version
+        shell: bash
+        run: |
+          bin=$(find dist -type f -name netsplain -path "*$(go env GOOS)_$(go env GOARCH)*" | head -n 1)
+          out=$("$bin" --version)
+          echo "$bin: $out"
+          case $out in *"by goreleaser"*) ;; *) echo "the version stamp did not reach the binary" >&2; exit 1 ;; esac
+          case $out in *", modified"*) echo "the binary was built from a modified tree" >&2; exit 1 ;; esac
+
       - name: Upload snapshot artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -246,6 +260,20 @@ jobs:
           distribution: goreleaser
           version: latest
           args: release --snapshot --clean --config .goreleaser.darwin.yaml
+
+      # The linker stamp must reach pkg/version: go build ignores an -X for
+      # a variable that does not exist, and the binary would then report a
+      # pseudo-version or "dev" instead of the release. "modified" means
+      # the tree changed during the build (an untracked file, a hook's edit),
+      # which a release binary must not say.
+      - name: Check the snapshot reports its version
+        shell: bash
+        run: |
+          bin=$(find dist -type f -name netsplain -path "*$(go env GOOS)_$(go env GOARCH)*" | head -n 1)
+          out=$("$bin" --version)
+          echo "$bin: $out"
+          case $out in *"by goreleaser"*) ;; *) echo "the version stamp did not reach the binary" >&2; exit 1 ;; esac
+          case $out in *", modified"*) echo "the binary was built from a modified tree" >&2; exit 1 ;; esac
 
       - name: Check the macOS binaries capture
         shell: bash

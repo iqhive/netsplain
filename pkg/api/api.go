@@ -21,6 +21,7 @@ import (
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
 	"github.com/iqhive/netsplain/pkg/trend"
+	"github.com/iqhive/netsplain/pkg/version"
 )
 
 // API handles HTTP measurement requests.
@@ -389,6 +390,15 @@ func (a *API) RunBufferbloatTest(ctx context.Context, serverAddr string, serverT
 	}, nil)
 }
 
+// RunFullTest runs the selected test families back to back. Individual tests
+// that fail are left out of the summary; if none of them produced a result
+// the error explains why each one failed. oneWay applies to every TCP and
+// UDP test in the run (each is bidirectional by default, so wall time is
+// about twice duration per test). noFastOpen keeps the plain TCP streams
+// off TCP Fast Open (the dedicated Fast Open families still use it).
+// investigate, when not off, runs the investigations for each tested
+// address after its tests (auto: only for a detected problem; all: every
+// mode) and fills the summary's Problems and Investigations.
 func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort int, serverTLSPort int, serverUDPPort int, serverQUICPort int, serverDNSPort int, runTCP bool, runUDP bool, runMTU bool, parallel int, duration int, tcpBufferSize int, udpBandwidth int, verbose bool, useTLS bool, useIPv6 bool, oneWay bool, noFastOpen bool, investigate common.InvestigateMode) (*common.TestSummary, error) {
 	if !runTCP && !runUDP && !runMTU {
 		return nil, fmt.Errorf("no tests selected")
@@ -398,13 +408,14 @@ func (a *API) RunFullTest(ctx context.Context, serverAddr string, serverTCPPort 
 	c.SetContext(ctx)
 
 	summary := &common.TestSummary{
-		ServerAddress:  serverAddr,
-		ServerTCPPort:  serverTCPPort,
-		ServerTLSPort:  serverTLSPort,
-		ServerUDPPort:  serverUDPPort,
-		ServerQUICPort: serverQUICPort,
-		ServerDNSPort:  serverDNSPort,
-		StartTime:      time.Now(),
+		NetsplainVersion: version.Version(),
+		ServerAddress:    serverAddr,
+		ServerTCPPort:    serverTCPPort,
+		ServerTLSPort:    serverTLSPort,
+		ServerUDPPort:    serverUDPPort,
+		ServerQUICPort:   serverQUICPort,
+		ServerDNSPort:    serverDNSPort,
+		StartTime:        time.Now(),
 	}
 
 	var errs []error
@@ -682,6 +693,14 @@ func (a *API) HTTPHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	mux.HandleFunc("/api/version", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, version.Get())
+	})
+
 	mux.HandleFunc("/api/server/start", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -695,12 +714,17 @@ func (a *API) HTTPHandler() http.Handler {
 			UDPPort  int    `json:"udp_port"`
 			QUICPort int    `json:"quic_port"`
 			Verbose  bool   `json:"verbose"`
-
+			// UseTLS and TLSListener are pointers so "omitted" differs from
+			// false: the TLS listener is on unless a request turns it off
+			// (an existing caller sending use_tls:false keeps getting no
+			// TLS), and an explicit use_tls:true makes it required.
 			UseTLS      *bool  `json:"use_tls"`
 			TLSListener *bool  `json:"tls_listener"`
 			TLSCertFile string `json:"tls_cert_file"`
 			TLSKeyFile  string `json:"tls_key_file"`
-
+			// MPQUIC, when present, also opens the MP-QUIC listener:
+			// {"port": 5203, "scheduler": "round-robin", "max_paths": 4};
+			// port 0 binds an ephemeral port, like the other ports here.
 			MPQUIC *serverMPQUICParams `json:"mp_quic"`
 		}
 
@@ -762,12 +786,17 @@ func (a *API) HTTPHandler() http.Handler {
 			UseTLS         bool            `json:"use_tls"`
 			UseIPv6        bool            `json:"use_ipv6"`
 
+			// Auto mode tunables: see common.TCPTestParams for what each one
+			// does. All three default to 0 (off) when omitted.
 			MinAutoRunSeconds       int `json:"min_auto_run_seconds"`
 			MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds"`
 			RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds"`
 
+			// OneWay runs upload-only; omitted (false) measures both
+			// directions and nests the download leg under "download".
 			OneWay bool `json:"one_way"`
-
+			// NoFastOpen keeps the streams off TCP Fast Open; omitted
+			// (false) dials with TFO where this host supports it.
 			NoFastOpen bool `json:"no_fast_open"`
 		}
 
@@ -833,10 +862,14 @@ func (a *API) HTTPHandler() http.Handler {
 			UseTLS         bool            `json:"use_tls"`
 			UseIPv6        bool            `json:"use_ipv6"`
 
+			// Auto mode tunables: see common.UDPTestParams for what each one
+			// does. All three default to 0 (off) when omitted.
 			MinAutoRunSeconds       int `json:"min_auto_run_seconds"`
 			MaxTimeToPlateauSeconds int `json:"max_time_to_plateau_seconds"`
 			RunAfterPlateauSeconds  int `json:"run_after_plateau_seconds"`
 
+			// OneWay runs upload-only; omitted (false) measures both
+			// directions and nests the download leg under "download".
 			OneWay bool `json:"one_way"`
 		}
 
@@ -1308,7 +1341,7 @@ func (a *API) HTTPHandler() http.Handler {
 			Duration       int    `json:"duration"`
 			Bandwidth      int    `json:"bandwidth"`
 			NumDSCPPackets int    `json:"num_dscp_packets"`
-			AllDSCP        bool   `json:"all_dscp"`
+			AllDSCP        bool   `json:"all_dscp"` // absent -> false (Go zero value): use the standard PHB set
 			Verbose        bool   `json:"verbose"`
 			UseTLS         bool   `json:"use_tls"`
 			UseIPv6        bool   `json:"use_ipv6"`
@@ -1458,7 +1491,7 @@ func (a *API) HTTPHandler() http.Handler {
 			UseIPv6        bool   `json:"use_ipv6"`
 			OneWay         bool   `json:"one_way"`
 			NoFastOpen     bool   `json:"no_fast_open"`
-
+			// Investigate is off (default), auto or all; see RunFullTest.
 			Investigate string `json:"investigate"`
 		}
 

@@ -597,6 +597,9 @@ func (c *Client) runTLSFastOpenTestSingleAddress(testReq *common.TestRequest, pr
 	return &totalResult, nil
 }
 
+// runSingleTCPFastOpenTest runs one stream of a Fast Open run. stats are the
+// run's shared counters and prog its reporter (nil when nobody listens),
+// told when this stream's upload has completed.
 func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestRequest, data []byte, stats *tcpRunStats, prog *tcpProgress) (tcpStreamResult, error) {
 	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerTCPPort)
 
@@ -733,7 +736,8 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 
 	applyStreamDiag(&result, conn, connID, dial)
 	fastOpenSuccessful = result.FastOpenSuccessful
-	result.FastOpenDataSent = out.bytesSent
+
+	result.FastOpenDataSent = result.BytesSent
 	result.TCPConnectTime = float64(connectTime) / float64(time.Millisecond)
 	result.MTUHint = testReq.MTUHint
 	if pmtu := tcpPathMTU(conn); pmtu > 0 {
@@ -750,6 +754,8 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 	return res, nil
 }
 
+// runSingleTLSFastOpenTest is runSingleTCPFastOpenTest over TLS, with the
+// same shared stats and reporter.
 func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestRequest, data []byte, stats *tcpRunStats, prog *tcpProgress) (tcpStreamResult, error) {
 	port := testReq.ServerTLSPort
 	if port <= 0 {
@@ -957,7 +963,8 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 
 	applyStreamDiag(&result, conn, connID, dial)
 	fastOpenSuccessful = result.FastOpenSuccessful
-	result.FastOpenDataSent = out.bytesSent
+
+	result.FastOpenDataSent = result.BytesSent
 	result.TCPConnectTime = float64(connectTime) / float64(time.Millisecond)
 	result.MTUHint = testReq.MTUHint
 	if pmtu := tcpPathMTU(conn); pmtu > 0 {
