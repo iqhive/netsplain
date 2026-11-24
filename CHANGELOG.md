@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+See the [feature guide](FEATURES.md) for the full list of measurements.
+
 ### Changed
 
 - TCP tests report upload and download throughput separately. If a busy server
