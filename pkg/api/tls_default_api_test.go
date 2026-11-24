@@ -8,19 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/iqhive/netsplain/pkg/auth"
 )
-
-func newTestAPI(t *testing.T) (*API, http.Handler) {
-	t.Helper()
-	authManager, err := auth.NewAuthManager("test_key", "", 1000, "")
-	if err != nil {
-		t.Fatalf("auth manager: %v", err)
-	}
-	a := NewAPI(authManager)
-	return a, a.HTTPHandler()
-}
 
 // postJSON sends an authenticated POST and returns the recorder.
 func postJSON(t *testing.T, h http.Handler, path, body string) *httptest.ResponseRecorder {
@@ -70,7 +58,8 @@ func TestServerStartTLSDefault(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a, h := newTestAPI(t)
+			a := newTestAPI(t, 1000)
+			h := a.HTTPHandler()
 			w := postJSON(t, h, "/api/server/start", tc.body)
 			if w.Code != http.StatusOK {
 				t.Fatalf("status %d: %s", w.Code, w.Body.String())
@@ -105,7 +94,8 @@ func TestServerStartTLSPortBusy(t *testing.T) {
 	defer busy.Close()
 	port := strconv.Itoa(busy.Addr().(*net.TCPAddr).Port)
 
-	a, h := newTestAPI(t)
+	a := newTestAPI(t, 1000)
+	h := a.HTTPHandler()
 	w := postJSON(t, h, "/api/server/start", `{"address":"127.0.0.1","tls_port":`+port+`}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("default TLS listener on a busy port: status %d: %s", w.Code, w.Body.String())
@@ -128,7 +118,7 @@ func TestServerStartTLSPortBusy(t *testing.T) {
 }
 
 func TestGetConfigReportsTFOKeys(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	req := httptest.NewRequest(http.MethodGet, "/api/config/get", nil)
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()

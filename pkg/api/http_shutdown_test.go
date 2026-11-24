@@ -6,24 +6,13 @@ import (
 	"net/http"
 	"testing"
 	"time"
-
-	"github.com/iqhive/netsplain/pkg/auth"
 )
-
-func newShutdownTestAPI(t *testing.T) *API {
-	t.Helper()
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatalf("Failed to create auth manager: %v", err)
-	}
-	return NewAPI(authManager)
-}
 
 // TestStopHTTPServerEndsListener checks that StopHTTPServer makes a running
 // StartHTTPServer return http.ErrServerClosed (which the server command does
 // not report as an error) and frees the API port.
 func TestStopHTTPServerEndsListener(t *testing.T) {
-	a := newShutdownTestAPI(t)
+	a := newTestAPI(t, 100)
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -79,7 +68,7 @@ func TestStopHTTPServerEndsListener(t *testing.T) {
 // TestStopHTTPServerBeforeStart checks that a StartHTTPServer which loses
 // the race with a shutdown does not start serving afterwards.
 func TestStopHTTPServerBeforeStart(t *testing.T) {
-	a := newShutdownTestAPI(t)
+	a := newTestAPI(t, 100)
 	if err := a.StopHTTPServer(); err != nil {
 		t.Fatalf("StopHTTPServer: %v", err)
 	}

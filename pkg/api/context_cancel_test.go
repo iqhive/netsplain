@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
 )
@@ -19,11 +18,7 @@ func TestAPIContextCancelsRunningTest(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := NewAPI(authManager)
+	a := newTestAPI(t, 100)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(300*time.Millisecond, cancel)

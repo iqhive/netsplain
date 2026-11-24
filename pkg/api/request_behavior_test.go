@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
 )
@@ -22,14 +21,11 @@ func TestRunTCPTestUsesTLSPort(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := NewAPI(authManager)
+	a := newTestAPI(t, 100)
 
 	done := make(chan struct{})
 	var result *common.TestResult
+	var err error
 	go func() {
 		defer close(done)
 		result, err = a.RunTCPTest(context.Background(), "127.0.0.1", s.GetTCPPort(), s.GetTLSPort(), common.SmallTest, 1024, 1, 1, 64, false, true, false, 0, 0, 0, false, false)
@@ -56,11 +52,7 @@ func TestRunTCPTestUsesTLSPort(t *testing.T) {
 // The HTTP API must reject payload_file so callers cannot read files from
 // the API host.
 func TestHTTPHandlerRejectsPayloadFile(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := NewAPI(authManager).HTTPHandler()
+	handler := newTestAPI(t, 100).HTTPHandler()
 
 	body := `{"url":"http://127.0.0.1:1/","method":"POST","payload_file":"/etc/passwd","queries":1,"serial":1,"parallel":1}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/http", strings.NewReader(body))
@@ -79,11 +71,7 @@ func TestHTTPHandlerRejectsPayloadFile(t *testing.T) {
 // A QoS request without a mode must select a valid default and run
 // successfully.
 func TestQoSHandlerDefaultsModeToDefault(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := NewAPI(authManager).HTTPHandler()
+	handler := newTestAPI(t, 100).HTTPHandler()
 	body := `{"server_addr":"127.0.0.1","server_udp_port":1,"duration":1,"num_dscp_packets":1}`
 	req := httptest.NewRequest(http.MethodPost, "/api/test/qos", strings.NewReader(body))
 	req.Header.Set("X-API-Key", "test_key")

@@ -557,7 +557,7 @@ Limitations: macOS and Windows have no per-socket query, so their values are hos
 `--mp-quic` adds a multipath QUIC throughput test. One QUIC connection sends over several paths at once, one per local address given with `--mp-quic-local-addrs`, and the result shows how the traffic was split.
 
 - **Implementation**: [mp-quic-go](https://github.com/qoke/mp-quic-go) at `v0.3.1`, which speaks IETF Multipath QUIC ([draft-ietf-quic-multipath-21](https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath-21)). The test protocol on top is NetSplain's own, so **both ends must run NetSplain**. It runs on its own UDP port (`--mp-quic-port`, default **5203/udp**) with ALPN `netsplain-mpquic-v1`; the standard QUIC test (quic-go, port 5202) is untouched.
-- **Protocol compatibility**: both endpoints negotiate ALPN `netsplain-mpquic-v1`; unsupported protocols fail the TLS handshake.
+- **Protocol compatibility**: both endpoints negotiate ALPN `netsplain-mpquic-v1`; unsupported protocols fail the TLS handshake. The standard QUIC measurement framing uses protocol identifier 1. These identifiers select wire formats and do not refer to NetSplain releases.
 - **Enable it** with `--mp-quic` on both ends, or `"mp-quic": true` in `netsplain.json`. On the server the listener is best effort: if the port is taken it warns and TCP, UDP and QUIC still run, and it is advertised in the probe reply (`mp_quic_port`, capability `mp-quic`) only while it runs. On the client the test is added to whatever else runs; it runs the Large size, upload then download unless `--one-way`.
 - **Paths**: the client opens one path per `--mp-quic-local-addrs` address of the server address's family, primary first. With one address (or none) the test runs single-path and says so. Up to `--mp-quic-max-paths` paths (default 4). An address that is not one of the host's (a typo, an interface that is down) is left out with a note, `path 192.0.2.55 skipped: not usable on this host (bind: cannot assign requested address)`, and the test runs on the others; if none is usable it fails naming them. A path whose address cannot send once connected (no route from that source) is abandoned and the test runs on the others, with a note such as `path 10.0.0.20 failed: cannot reach the server from it (sendmsg: network is unreachable)`.
 - **Schedulers**: `round-robin` alternates eligible paths; `min-rtt` favors lower round-trip times; `low-latency` selects the eligible path with the smallest smoothed RTT. None estimates path capacity.
@@ -719,7 +719,10 @@ installation; tests that need it skip when Npcap is unavailable.
 
 ## Licence and trademarks
 
-Licensed under [Apache-2.0](LICENSE).
+First-party code is licensed under [Apache-2.0](LICENSE).
+Third-party components and any
+files with separate licence notices remain subject to their respective
+terms.
 
 The Apache licence does not grant general permission to use IQ Hive
 trademarks. See [Trademarks](TRADEMARKS.md).

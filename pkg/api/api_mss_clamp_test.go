@@ -9,18 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
 )
-
-func newMSSClampHandler(t *testing.T) http.Handler {
-	t.Helper()
-	authManager, err := auth.NewAuthManager("test_key", "", 100, "")
-	if err != nil {
-		t.Fatalf("Failed to create auth manager: %v", err)
-	}
-	return NewAPI(authManager).HTTPHandler()
-}
 
 func postMSSClamp(t *testing.T, handler http.Handler, body map[string]interface{}, apiKey string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -55,7 +45,7 @@ func canUseRawSockets() bool {
 // back honouring max_ttl; without it the handler must report the failure
 // (500), never a 200 with an empty or all-error result.
 func TestMSSClampEndpoint_ValidRequest(t *testing.T) {
-	handler := newMSSClampHandler(t)
+	handler := newTestAPI(t, 100).HTTPHandler()
 	privileged := canUseRawSockets()
 
 	tests := []struct {
@@ -114,7 +104,7 @@ func TestMSSClampEndpoint_ValidRequest(t *testing.T) {
 // Values outside the TCP MSS option / IP TTL ranges are rejected up front
 // with 400, before any probe is attempted.
 func TestMSSClampEndpoint_InvalidParams(t *testing.T) {
-	handler := newMSSClampHandler(t)
+	handler := newTestAPI(t, 100).HTTPHandler()
 
 	tests := []struct {
 		name        string
@@ -147,7 +137,7 @@ func TestMSSClampEndpoint_InvalidParams(t *testing.T) {
 }
 
 func TestMSSClampEndpoint_InvalidMethod(t *testing.T) {
-	handler := newMSSClampHandler(t)
+	handler := newTestAPI(t, 100).HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/test/mss_clamp", nil)
 	req.Header.Set("X-API-Key", "test_key")
@@ -160,7 +150,7 @@ func TestMSSClampEndpoint_InvalidMethod(t *testing.T) {
 }
 
 func TestMSSClampEndpoint_InvalidJSON(t *testing.T) {
-	handler := newMSSClampHandler(t)
+	handler := newTestAPI(t, 100).HTTPHandler()
 
 	req := httptest.NewRequest(http.MethodPost, "/api/test/mss_clamp", bytes.NewReader([]byte("invalid json")))
 	req.Header.Set("Content-Type", "application/json")
@@ -174,7 +164,7 @@ func TestMSSClampEndpoint_InvalidJSON(t *testing.T) {
 }
 
 func TestMSSClampEndpoint_MissingAuth(t *testing.T) {
-	handler := newMSSClampHandler(t)
+	handler := newTestAPI(t, 100).HTTPHandler()
 
 	w := postMSSClamp(t, handler, map[string]interface{}{
 		"server_addr":     "127.0.0.1",

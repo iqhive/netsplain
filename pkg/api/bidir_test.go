@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/server"
 )
@@ -30,15 +29,6 @@ func startLiveServer(t *testing.T, useTLS bool) *server.Server {
 	}
 	t.Cleanup(func() { _ = s.Stop() })
 	return s
-}
-
-func newLiveHandler(t *testing.T) http.Handler {
-	t.Helper()
-	authManager, err := auth.NewAuthManager("test_key", "", 1000, "")
-	if err != nil {
-		t.Fatalf("NewAuthManager: %v", err)
-	}
-	return NewAPI(authManager).HTTPHandler()
 }
 
 // postTestRequest posts body to a test endpoint and returns the raw
@@ -75,7 +65,7 @@ func postTestRequest(t *testing.T, h http.Handler, path, body string) (map[strin
 // upload leg and whose "download" object is the server-to-client leg.
 func TestTestEndpointsBidirectionalByDefault(t *testing.T) {
 	s := startLiveServer(t, false)
-	h := newLiveHandler(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 
 	cases := []struct {
 		name, path, body string
@@ -139,7 +129,7 @@ func TestTestEndpointsBidirectionalByDefault(t *testing.T) {
 // leg too (a "tcp_fastopen" entry must not carry a "tcp" download).
 func TestFullTestEntriesCarryDownload(t *testing.T) {
 	s := startLiveServer(t, true)
-	h := newLiveHandler(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 
 	body := fmt.Sprintf(`{"server_addr":"127.0.0.1","server_tcp_port":%d,"server_tls_port":%d,"run_tcp":true,"run_udp":false,"run_mtu":false,"parallel":1,"duration":1}`,
 		s.GetTCPPort(), s.GetTLSPort())

@@ -29,7 +29,7 @@ func closedTCPPort(t *testing.T) int {
 
 // An invalid investigate value is rejected before any test runs.
 func TestFullTestRejectsInvalidInvestigate(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	w := postJSON(t, h, "/api/test/full", `{"server_addr":"127.0.0.1","run_tcp":true,"investigate":"sometimes"}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status %d, want 400: %s", w.Code, w.Body.String())
@@ -40,7 +40,7 @@ func TestFullTestRejectsInvalidInvestigate(t *testing.T) {
 }
 
 func TestInvestigateEndpointValidation(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	for name, body := range map[string]string{
 		"missing server":   `{"server_tcp_port":5201}`,
 		"missing tcp port": `{"server_addr":"127.0.0.1"}`,
@@ -69,7 +69,7 @@ func TestInvestigateEndpointValidation(t *testing.T) {
 // here against a port nothing listens on, so nothing is sent beyond the
 // refused probe connections.
 func TestInvestigateEndpointResponseShape(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	port := strconv.Itoa(closedTCPPort(t))
 	w := postJSON(t, h, "/api/investigate",
 		`{"server_addr":"127.0.0.1","server_tcp_port":`+port+`,"modes":["tfo-path"],"budget_seconds":5}`)
@@ -97,7 +97,8 @@ func TestInvestigateEndpointResponseShape(t *testing.T) {
 
 // The test slot is shared with the test endpoints.
 func TestInvestigateEndpointHonoursTestSlot(t *testing.T) {
-	a, h := newTestAPI(t)
+	a := newTestAPI(t, 1000)
+	h := a.HTTPHandler()
 	release, ok := a.tryAcquireTestSlot()
 	if !ok {
 		t.Fatal("slot busy")
@@ -125,7 +126,8 @@ func TestScheduleFastOpenAndInvestigatePersist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, h := newTestAPI(t)
+	a := newTestAPI(t, 1000)
+	h := a.HTTPHandler()
 
 	release, _ := a.tryAcquireTestSlot()
 	defer release()
@@ -207,7 +209,8 @@ func TestScheduleCreateValidatesInvestigate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, h := newTestAPI(t)
+	a := newTestAPI(t, 1000)
+	h := a.HTTPHandler()
 	release, _ := a.tryAcquireTestSlot()
 	defer release()
 	if err := a.SetTrendStore(store, filepath.Join(dir, "jobs.json")); err != nil {

@@ -15,7 +15,7 @@ import (
 // POST /api/test/mp_quic exists and rejects options the client could not
 // honour with a 400 before any traffic (and before taking the test slot).
 func TestMPQUICTestEndpointValidates(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	for _, tc := range []struct {
 		body, want string
 	}{
@@ -48,7 +48,7 @@ func TestMPQUICTestEndpointValidates(t *testing.T) {
 // the test fails (500, the client's reason), it is not a validation error.
 // The request's context bounds the attempt.
 func TestMPQUICTestEndpointRunsClient(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	body := `{"server_addr":"127.0.0.1","server_mp_quic_port":35298,"local_addrs":["127.0.0.1"],"scheduler":"min-rtt","max_paths":2,"duration":1,"one_way":true}`
@@ -65,7 +65,8 @@ func TestMPQUICTestEndpointRunsClient(t *testing.T) {
 // are a 400; valid ones start the server with the listener best effort,
 // whose port is reported only while it runs.
 func TestServerStartMPQUICOption(t *testing.T) {
-	a, h := newTestAPI(t)
+	a := newTestAPI(t, 1000)
+	h := a.HTTPHandler()
 	for _, body := range []string{
 		`{"address":"127.0.0.1","tls_listener":false,"mp_quic":{"scheduler":"fastest"}}`,
 		`{"address":"127.0.0.1","tls_listener":false,"mp_quic":{"max_paths":99}}`,
@@ -113,7 +114,7 @@ func TestServerStartMPQUICOption(t *testing.T) {
 
 // /api/config/get mirrors the --mp-quic* flags' defaults.
 func TestGetConfigReportsMPQUICKeys(t *testing.T) {
-	_, h := newTestAPI(t)
+	h := newTestAPI(t, 1000).HTTPHandler()
 	req := httptest.NewRequest(http.MethodGet, "/api/config/get", nil)
 	req.Header.Set("X-API-Key", "test_key")
 	w := httptest.NewRecorder()

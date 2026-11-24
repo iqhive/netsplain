@@ -20,11 +20,7 @@ import (
 
 func newScheduleTestAPI(t *testing.T) (*API, string) {
 	t.Helper()
-	authManager, err := auth.NewAuthManager("test_key", "", 1000, "")
-	if err != nil {
-		t.Fatalf("NewAuthManager: %v", err)
-	}
-	a := NewAPI(authManager)
+	a := newTestAPI(t, 1000)
 
 	storePath := filepath.Join(t.TempDir(), "trends.csv")
 	store, err := trend.NewCSVStore(storePath)
@@ -60,11 +56,7 @@ func doScheduleRequest(t *testing.T, a *API, method, path string, body interface
 }
 
 func TestScheduleCreateDisabledWithoutStore(t *testing.T) {
-	authManager, err := auth.NewAuthManager("test_key", "", 1000, "")
-	if err != nil {
-		t.Fatalf("NewAuthManager: %v", err)
-	}
-	a := NewAPI(authManager)
+	a := newTestAPI(t, 1000)
 
 	w := doScheduleRequest(t, a, http.MethodPost, "/api/schedule/create", map[string]interface{}{
 		"test_type":        "tcp",
