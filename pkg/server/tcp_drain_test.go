@@ -17,7 +17,11 @@ func TestTCPDrainsFinalPayload(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
-	defer s.Stop()
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("stop server: %v", err)
+		}
+	})
 	c, err := net.DialTCP("tcp", nil, s.tcpListener.Addr().(*net.TCPAddr))
 	if err != nil {
 		t.Fatalf("connect to TCP listener: %v", err)
@@ -59,7 +63,11 @@ func TestParallelTCPAggregate(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
-	defer s.Stop()
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("stop server: %v", err)
+		}
+	})
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
 	c := client.NewClient("127.0.0.1", port, 0, 0, 0, 53, "127.0.0.1", false, false, true, false, false, nil)
 	result, err := c.RunTCPTest(common.TCPTestParams{Size: common.LargeTest, Parallel: 2, Duration: 1, BufferSize: 128})

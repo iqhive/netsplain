@@ -16,7 +16,11 @@ func TestConfiguredUDPPort(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
-	defer s.Stop()
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("stop server: %v", err)
+		}
+	})
 	if got := s.udpConn.LocalAddr().(*net.UDPAddr).Port; got != port {
 		t.Fatalf("UDP bound %d, requested %d", got, port)
 	}

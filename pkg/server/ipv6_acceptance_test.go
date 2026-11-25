@@ -18,7 +18,11 @@ func TestIPv6Measurement(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("start measurement server: %v", err)
 	}
-	defer s.Stop()
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("stop server: %v", err)
+		}
+	})
 	port := s.tcpListener.Addr().(*net.TCPAddr).Port
 	c := client.NewClient("::1", port, 0, 0, 0, 53, "127.0.0.1", false, false, true, false, false, nil)
 	r, err := c.RunTCPTest(common.TCPTestParams{Size: common.SmallTest, Parallel: 1, Duration: 1, BufferSize: 128})

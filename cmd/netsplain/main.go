@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/api"
 	"github.com/iqhive/netsplain/pkg/auth"
 	"github.com/iqhive/netsplain/pkg/client"
@@ -113,7 +113,7 @@ func resolveLogLevel(level string, verbose bool) (iqlog.Level, bool) {
 }
 
 // resolveLogFormat maps the configured log-format string to the JSON-mode
-// flag consumed by iqlog.SetJSONMode. An empty format means console.
+// setting for the logger. An empty format means console.
 // Unknown values fall back to console (jsonFormat=false) with ok=false so
 // the caller can warn.
 func resolveLogFormat(format string) (jsonFormat bool, ok bool) {
@@ -141,8 +141,16 @@ func initLogging(cfg *config.Config) {
 	if !formatOK {
 		iqlog.Warnf("unknown log format %q, falling back to console", cfg.LogFormat())
 	}
-	iqlog.SetJSONMode(jsonFormat)
-	iqlog.GlobalLogger.SetLevel(level)
+	logger := iqlog.Default()
+	settings := logger.Config()
+	settings.Level = level
+	settings.Format = iqlog.FormatConsole
+	if jsonFormat {
+		settings.Format = iqlog.FormatJSON
+	}
+	if err := logger.SetConfig(settings); err != nil {
+		iqlog.Fatalf("configure logger: %v", err)
+	}
 }
 
 func printBanner() {

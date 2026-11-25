@@ -1,7 +1,7 @@
 package client
 
 import (
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/common"
 )
 

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
@@ -34,6 +34,19 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
+func captureServerLogs(t *testing.T, logs *lockedBuffer) {
+	t.Helper()
+	old := iqlog.GetWriter()
+	if err := iqlog.SetWriter(logs); err != nil {
+		t.Fatalf("capture server logs: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := iqlog.SetWriter(old); err != nil {
+			t.Errorf("restore log writer: %v", err)
+		}
+	})
+}
+
 // A connection reset before its first byte (the SYN TTL walk of a
 // client's TCP Fast Open investigation reaching the server, a port scan)
 // is routine and must not be logged as an error; one that breaks off in
@@ -45,9 +58,7 @@ func TestResetBeforeRequestIsNotAnError(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
-	old := iqlog.GetWriter()
-	iqlog.SetWriter(logs)
-	defer iqlog.SetWriter(old)
+	captureServerLogs(t, logs)
 
 	reset := func(payload string) {
 		conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(s.GetTCPPort())))
@@ -89,9 +100,7 @@ func TestTrialResetMidUploadIsNotAnError(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
-	old := iqlog.GetWriter()
-	iqlog.SetWriter(logs)
-	defer iqlog.SetWriter(old)
+	captureServerLogs(t, logs)
 
 	const readErr = "Error reading from TCP connection"
 
@@ -145,9 +154,7 @@ func TestTrialResetMidRequestIsNotAnError(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 	logs := &lockedBuffer{}
-	old := iqlog.GetWriter()
-	iqlog.SetWriter(logs)
-	defer iqlog.SetWriter(old)
+	captureServerLogs(t, logs)
 
 	resetAfter := func(partial string) {
 		conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(s.GetTCPPort())))

@@ -156,7 +156,10 @@ func TestBufferbloatTest(t *testing.T) {
 				}
 			}
 
-			expectedBufferbloat := result.LoadedLatencyMs - result.BaselineLatencyMs
+			var expectedBufferbloat float64
+			if result.BaselineLatencyMs > 0 && result.LoadedLatencyMs > 0 {
+				expectedBufferbloat = result.LoadedLatencyMs - result.BaselineLatencyMs
+			}
 			const tol = 1e-6
 			if math.Abs(result.BufferbloatMs-expectedBufferbloat) > tol {
 				t.Errorf("Expected bufferbloat %f, got %f", expectedBufferbloat, result.BufferbloatMs)

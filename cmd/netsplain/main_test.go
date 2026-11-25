@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
 )
@@ -140,10 +140,10 @@ func TestInitLogging(t *testing.T) {
 			t.Fatalf("Set(log-level) failed: %v", err)
 		}
 		initLogging(cfg)
-		if !iqlog.GlobalLogger.Enabled(iqlog.LevelError) {
+		if !iqlog.Enabled(iqlog.LevelError) {
 			t.Errorf("error level should be enabled after initLogging with log-level=error")
 		}
-		if iqlog.GlobalLogger.Enabled(iqlog.LevelInfo) {
+		if iqlog.Enabled(iqlog.LevelInfo) {
 			t.Errorf("info level should be suppressed when log level is error")
 		}
 	})
@@ -156,7 +156,7 @@ func TestInitLogging(t *testing.T) {
 			t.Fatalf("Set(verbose) failed: %v", err)
 		}
 		initLogging(cfg)
-		if !iqlog.GlobalLogger.Enabled(iqlog.LevelDebug) {
+		if !iqlog.Enabled(iqlog.LevelDebug) {
 			t.Errorf("debug level should be enabled when verbose is set and log-level is empty")
 		}
 	})
@@ -169,7 +169,7 @@ func TestInitLogging(t *testing.T) {
 			t.Fatalf("Set(log-format) failed: %v", err)
 		}
 		initLogging(cfg)
-		if !iqlog.GlobalLogger.Enabled(iqlog.LevelInfo) {
+		if !iqlog.Enabled(iqlog.LevelInfo) {
 			t.Errorf("info level should be enabled after unknown level falls back")
 		}
 	})

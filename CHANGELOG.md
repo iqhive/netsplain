@@ -20,3 +20,8 @@ See the [feature guide](FEATURES.md) for the full list of measurements.
   to finish.
 - If a capture shows a retransmission arriving before the original TCP
   segment, the loss report can now recognize those bytes as reordered.
+
+### Packaging
+
+- Linux, Windows and macOS archives include the project licence, `NOTICE` and
+  third-party notices for the Go modules linked into the binary.

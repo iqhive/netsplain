@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 )
 
 // PinClass ranks why a segment is pinned. A higher class outlives a lower

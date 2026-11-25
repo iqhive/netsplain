@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
+	"github.com/iqhive/iqlog"
 
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/quic-go/quic-go"

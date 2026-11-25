@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"bitbucket.org/iqhive/iqlog/v3"
 	"github.com/google/gopacket"
+	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
