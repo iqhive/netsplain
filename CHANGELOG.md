@@ -24,4 +24,5 @@ See the [feature guide](FEATURES.md) for the full list of measurements.
 ### Packaging
 
 - Linux, Windows and macOS archives include the project licence, `NOTICE` and
-  third-party notices for the Go modules linked into the binary.
+  third-party notices for the Go modules linked into the binary. CI checks
+  those notices against the module list in each archived binary.
