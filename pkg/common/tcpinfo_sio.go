@@ -121,7 +121,7 @@ func tcpKernelStatsFromSIOTCPInfo(b []byte, version int) (*TCPKernelStats, error
 		BytesReceived:   u64(sioOffBytesIn),
 		BytesRetrans:    uint64(u32(sioOffBytesRetrans)),
 		BytesInFlight:   u32(sioOffBytesInFlight),
-		BytesReordered:  u32(sioOffBytesReordered),
+		BytesReordered:  uint64(u32(sioOffBytesReordered)),
 		FastRetrans:     u32(sioOffFastRetrans),
 		DupAcksIn:       u32(sioOffDupAcksIn),
 		TimeoutEpisodes: u32(sioOffTimeoutEpisodes),
@@ -147,12 +147,25 @@ func tcpKernelStatsFromSIOTCPInfo(b []byte, version int) (*TCPKernelStats, error
 	return st, nil
 }
 
-// EstimatedRetransSegments is the number of segments BytesRetrans makes at
-// the send MSS, rounded up: the retransmission count of a platform that
-// reports bytes but not segments (Windows). 0 when either is unknown.
+// EstimatedRetransSegments is TotalRetrans where the platform gives one
+// (a lower bound on FreeBSD), and otherwise the number of segments
+// BytesRetrans makes at the send MSS, rounded up: the count of a platform
+// that reports bytes but not segments (Windows). 0 when neither is known.
 func (s *TCPKernelStats) EstimatedRetransSegments() uint32 {
-	if s == nil || s.SndMSS == 0 || s.BytesRetrans == 0 {
+	if s == nil {
 		return 0
 	}
-	return uint32((s.BytesRetrans + uint64(s.SndMSS) - 1) / uint64(s.SndMSS))
+	if s.TotalRetrans > 0 {
+		return s.TotalRetrans
+	}
+	return uint32(segmentsForBytes(s.BytesRetrans, s.SndMSS))
+}
+
+// segmentsForBytes is the fewest segments of mss bytes that carry n bytes,
+// 0 when the MSS is unknown.
+func segmentsForBytes(n uint64, mss uint32) uint64 {
+	if n == 0 || mss == 0 {
+		return 0
+	}
+	return (n-1)/uint64(mss) + 1
 }

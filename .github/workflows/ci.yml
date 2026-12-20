@@ -85,6 +85,35 @@ jobs:
           go test -c -o pcap.test ./pkg/pcap/
           sudo NETSPLAIN_REQUIRE_LIVE_CAPTURE=1 ./pcap.test -test.run TestLiveCaptureLoopbackSmoke -test.v
 
+      # The eBPF kernel tests need root and a kernel that allows what the
+      # collectors use. tools/bpfcheck asks the kernel first. Where it says
+      # eBPF is not usable (status 1), the tests are skipped with a notice;
+      # once it has passed, a failing test fails the job.
+      - name: eBPF kernel tests (root, where the runner supports eBPF)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          make bpfcheck
+          status=0
+          sudo ./tools/bpfcheck/bpfcheck || status=$?
+          case $status in
+            0) ;;
+            1)
+              echo "::notice title=eBPF kernel tests skipped::This runner cannot run eBPF programs; bpfcheck's output above says why."
+              exit 0
+              ;;
+            *) echo "bpfcheck did not run (status $status)" >&2; exit 1 ;;
+          esac
+          sudo apt-get install -y nftables ethtool
+          mods="veth dummy sch_netem bonding macvlan ipvlan 8021q nft_nat"
+          if ! sudo modprobe -a $mods; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a $mods
+          fi
+          CGO_ENABLED=0 go test -c -o bpfmetrics.test ./pkg/bpfmetrics/
+          sudo NETSPLAIN_REQUIRE_BPF=1 ./bpfmetrics.test -test.run TestKernelCollectors -test.v
+
       - name: README hero fixtures and generated SVG
         if: runner.os != 'Windows'
         shell: bash

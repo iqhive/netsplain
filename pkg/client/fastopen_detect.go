@@ -38,6 +38,10 @@ func classifyStreamStall(d *common.TCPStreamDiag) (stalled bool, reason string) 
 		return false, ""
 	}
 	k := d.Kernel
+	if k.NoByteCounts {
+		// Every rule needs the retransmitted share.
+		return false, ""
+	}
 	ratio := k.RetransRatio()
 	if k.NoRTOCounts {
 		if ratio >= stallRuleCRetrans && k.SndCwnd <= stallRuleCCwnd && k.SndSSThresh > 0 && k.SndSSThresh <= stallRuleCSSThresh {
@@ -366,7 +370,9 @@ func describeStalledStream(d common.TCPStreamDiag) string {
 	var facts []string
 	facts = append(facts, fmt.Sprintf("%.1f Mbps", d.UploadMbps))
 	if k := d.Kernel; k != nil {
-		facts = append(facts, fmt.Sprintf("%.0f%% retransmitted", k.RetransRatio()*100))
+		if !k.NoByteCounts {
+			facts = append(facts, fmt.Sprintf("%.0f%% retransmitted", k.RetransRatio()*100))
+		}
 		if !k.NoRTOCounts {
 			facts = append(facts, fmt.Sprintf("%d RTOs", k.TotalRTO))
 		}

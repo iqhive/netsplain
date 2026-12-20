@@ -10,15 +10,18 @@ import (
 // TCP Fast Open diagnostics read, on either end of a connection. Fields the
 // running kernel does not report (older kernels return a shorter struct)
 // stay zero. Linux fills it from TCP_INFO, Windows from SIO_TCP_INFO
-// (tcpinfo_sio.go), which reports less: NoSYNData and NoRTOCounts mark the
-// fields it leaves unknown.
+// (tcpinfo_sio.go), macOS from TCP_CONNECTION_INFO and FreeBSD from its own
+// TCP_INFO (tcpinfo_bsd.go). Those report less: NoSYNData, NoRTOCounts and
+// NoByteCounts mark the fields they leave unknown.
 type TCPKernelStats struct {
 	// Source names where the stats came from when it is not Linux's
-	// TCP_INFO ("SIO_TCP_INFO v2" on Windows); empty on Linux.
+	// TCP_INFO ("SIO_TCP_INFO v2" on Windows, "TCP_CONNECTION_INFO" on
+	// macOS, "FreeBSD TCP_INFO"); empty on Linux.
 	Source string `json:"source,omitempty"`
 	// NoSYNData is set where the platform does not report the TCP Fast
-	// Open outcome (Windows): SYNData, FastOpenClientFail, Options and the
-	// window scales are then unknown, not zero.
+	// Open outcome (Windows, FreeBSD): SYNData and FastOpenClientFail are
+	// then unknown, not zero. On Windows so are Options and the window
+	// scales.
 	NoSYNData bool `json:"no_syn_data,omitempty"`
 	// State and CAState are tcpi_state / tcpi_ca_state (Linux numbering:
 	// state 1 = ESTABLISHED, 3 = SYN_RECV; ca_state 4 = Loss).
@@ -53,15 +56,25 @@ type TCPKernelStats struct {
 	Lost    uint32 `json:"lost,omitempty"`
 	Retrans uint32 `json:"retrans,omitempty"`
 
+	// TotalRetrans counts retransmitted segments. macOS and FreeBSD count
+	// sends, which segmentation offload makes fewer: on macOS the count is
+	// raised to the segments BytesRetrans fills, on FreeBSD it stays a
+	// lower bound.
 	TotalRetrans       uint32 `json:"total_retrans,omitempty"`
 	TotalRTO           uint16 `json:"total_rto,omitempty"`
 	TotalRTORecoveries uint16 `json:"total_rto_recoveries,omitempty"`
 	TotalRTOTimeMs     uint32 `json:"total_rto_time_ms,omitempty"`
 	// NoRTOCounts is set when the kernel predates tcpi_total_rto (Linux
-	// 6.7): TotalRTO, TotalRTORecoveries and TotalRTOTimeMs are then
+	// 6.7) or the platform has no such count (Windows, macOS, FreeBSD):
+	// TotalRTO, TotalRTORecoveries and TotalRTOTimeMs are then
 	// unknown, not zero, and the stall rules that count RTOs cannot be
 	// applied as they stand.
 	NoRTOCounts bool `json:"no_rto_counts,omitempty"`
+
+	// NoByteCounts is set where the platform does not count the
+	// connection's bytes (FreeBSD): BytesSent, BytesAcked, BytesRetrans and
+	// BytesReceived are then unknown, not zero, and so is RetransRatio.
+	NoByteCounts bool `json:"no_byte_counts,omitempty"`
 
 	BytesSent     uint64 `json:"bytes_sent,omitempty"`
 	BytesAcked    uint64 `json:"bytes_acked,omitempty"`
@@ -83,11 +96,12 @@ type TCPKernelStats struct {
 	DSACKDups  uint32 `json:"dsack_dups,omitempty"`
 	RcvOOOPack uint32 `json:"rcv_ooopack,omitempty"`
 
-	// Windows' own counters (SIO_TCP_INFO), which have no Linux
-	// equivalent of the same meaning: it counts timeout and fast
-	// retransmit episodes rather than retransmitted segments or each RTO.
+	// Counters with no Linux equivalent of the same meaning. They are
+	// Windows' (SIO_TCP_INFO), which counts timeout and fast retransmit
+	// episodes rather than retransmitted segments or each RTO; macOS also
+	// reports BytesReordered and FreeBSD 13 and later BytesInFlight.
 	BytesInFlight   uint32 `json:"bytes_in_flight,omitempty"`
-	BytesReordered  uint32 `json:"bytes_reordered,omitempty"`
+	BytesReordered  uint64 `json:"bytes_reordered,omitempty"`
 	FastRetrans     uint32 `json:"fast_retrans,omitempty"`
 	DupAcksIn       uint32 `json:"dup_acks_in,omitempty"`
 	TimeoutEpisodes uint32 `json:"timeout_episodes,omitempty"`
@@ -96,13 +110,14 @@ type TCPKernelStats struct {
 
 // SegmentCounts reports whether the segment counters (SegsOut, SegsIn,
 // DataSegsOut, DataSegsIn) were reported: Linux's TCP_INFO has them,
-// Windows' SIO_TCP_INFO does not, so a zero there is unknown rather than
+// Windows, macOS and FreeBSD do not, so a zero there is unknown rather than
 // "nothing arrived".
 func (s *TCPKernelStats) SegmentCounts() bool {
 	return s != nil && s.Source == ""
 }
 
-// RetransRatio is BytesRetrans / BytesSent (0 when nothing was sent).
+// RetransRatio is BytesRetrans / BytesSent (0 when nothing was sent, and
+// when NoByteCounts says the share is unknown).
 func (s *TCPKernelStats) RetransRatio() float64 {
 	if s == nil || s.BytesSent == 0 {
 		return 0

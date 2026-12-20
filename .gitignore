@@ -9,3 +9,4 @@ coverage.out
 # goreleaser output
 /dist/
 /.release-notices/
+/tools/bpfcheck/bpfcheck

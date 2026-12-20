@@ -489,10 +489,12 @@ func TestServerEvidenceSummary(t *testing.T) {
 		t.Fatalf("IPv6 flow located by IPv4 counters: %+v", s.location)
 	}
 
-	win := stalledView(0)
-	win.Server.TCP = &common.TCPKernelStats{Source: "SIO_TCP_INFO v2", NoSYNData: true, NoRTOCounts: true}
-	if s = summarizeServerEvidence([]trialRun{win}, syntheticHops(), nil); s.stalledCompared != 0 || s.pathLossConfirmed || s.missingSegs != 0 {
-		t.Fatalf("Windows server counters read as loss: %+v", s)
+	for _, source := range []string{"SIO_TCP_INFO v2", "TCP_CONNECTION_INFO", "FreeBSD TCP_INFO"} {
+		noSegs := stalledView(0)
+		noSegs.Server.TCP = &common.TCPKernelStats{Source: source, NoRTOCounts: true}
+		if s = summarizeServerEvidence([]trialRun{noSegs}, syntheticHops(), nil); s.stalledCompared != 0 || s.pathLossConfirmed || s.missingSegs != 0 {
+			t.Fatalf("%s server's missing counters read as loss: %+v", source, s)
+		}
 	}
 
 	bad := stalledView(0)

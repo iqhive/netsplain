@@ -148,7 +148,10 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 			result.TCPRetransmissions = retrans
 			result.TCPFastRetransmissions = ks.FastRetrans
 			result.TCPTimeoutRetransmissions = ks.TimeoutEpisodes
-			result.TCPRetransmitMethod = tcpRetransmitMethodServerBytes
+			result.TCPRetransmitMethod = tcpRetransmitMethodServer
+			if runtime.GOOS == "windows" {
+				result.TCPRetransmitMethod = tcpRetransmitMethodServerBytes
+			}
 		}
 	}
 	if stalled {
