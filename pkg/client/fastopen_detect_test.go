@@ -39,6 +39,11 @@ func TestClassifyStreamStall(t *testing.T) {
 		{"slower stall on a kernel without RTO counts", withoutRTOCounts(stalledRetransmissions), true, "retransmit-stall: 30% retransmitted, cwnd 2/ssthresh 2 (this kernel does not count RTOs)"},
 		{"healthy on a kernel without RTO counts", withoutRTOCounts(healthyMinorRetransmissions), false, ""},
 		{"initial slow start on a kernel without RTO counts", withoutRTOCounts(common.TCPKernelStats{BytesSent: 100000, BytesRetrans: 30000, SndCwnd: 4, SndSSThresh: 0x7fffffff}), false, ""},
+
+		{"macOS stall", &common.TCPKernelStats{Source: "TCP_CONNECTION_INFO", NoRTOCounts: true, BytesSent: 100000, BytesRetrans: 30000, TotalRetrans: 21, SndMSS: 1448, SndCwnd: 2, SndSSThresh: 2}, true, "retransmit-stall: 30% retransmitted, cwnd 2/ssthresh 2 (this kernel does not count RTOs)"},
+		{"macOS without an MSS to count the windows in", &common.TCPKernelStats{Source: "TCP_CONNECTION_INFO", NoRTOCounts: true, BytesSent: 100000, BytesRetrans: 30000}, false, ""},
+		{"macOS sender with a small window before any loss", &common.TCPKernelStats{Source: "TCP_CONNECTION_INFO", NoRTOCounts: true, BytesSent: 3000, SndMSS: 1448, SndCwnd: 2, SndSSThresh: 0x7fffffff}, false, ""},
+		{"FreeBSD cannot tell the retransmitted share", &common.TCPKernelStats{Source: "FreeBSD TCP_INFO", NoSYNData: true, NoRTOCounts: true, NoByteCounts: true, TotalRetrans: 500, SndMSS: 1448, SndCwnd: 2, SndSSThresh: 2}, false, ""},
 	}
 	for _, tc := range cases {
 		d := &common.TCPStreamDiag{Kernel: tc.k}
@@ -49,6 +54,15 @@ func TestClassifyStreamStall(t *testing.T) {
 	}
 	if s, _ := classifyStreamStall(nil); s {
 		t.Error("nil stream classified as stalled")
+	}
+}
+
+// A stream from a kernel without byte counts is described without a
+// retransmitted share or an RTO count rather than with zeros.
+func TestDescribeStalledStreamUnknownCounts(t *testing.T) {
+	d := common.TCPStreamDiag{UploadMbps: 0.5, Kernel: &common.TCPKernelStats{NoRTOCounts: true, NoByteCounts: true, SndCwnd: 2, SndSSThresh: 2}}
+	if got, want := describeStalledStream(d), "stream 0 (tcp): 0.5 Mbps, cwnd 2/ssthresh 2"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

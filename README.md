@@ -19,7 +19,7 @@ It runs as a server on one end and a client on the other (both NetSplain), with 
 - **UDP loss split three ways**: datagrams that never arrived, arrived out of order, or arrived with a corrupted payload, plus RFC 3550 jitter.
 - **Multipath QUIC** (`--mp-quic`): one connection over several local addresses, with a per-path breakdown of rates and of declared versus real loss.
 - **Congestion control reporting**: each leg names its sender's congestion control algorithm, read from the socket where the OS allows it.
-- **Kernel TCP statistics** per stream (TCP_INFO on Linux, SIO_TCP_INFO on Windows): RTT, congestion window, retransmissions and timeouts.
+- **Kernel TCP statistics** per stream (TCP_INFO on Linux and FreeBSD, SIO_TCP_INFO on Windows, TCP_CONNECTION_INFO on macOS): RTT, congestion window and retransmissions, plus timeouts on Linux and Windows.
 - **Auto or timed runs**: auto mode stops a TCP test once throughput converges; timed mode runs for the full `--duration`.
 
 ### Path diagnostics
@@ -36,6 +36,7 @@ It runs as a server on one end and a client on the other (both NetSplain), with 
 
 - **Automatic packet capture**: each run writes a headers-only rotating capture, keeps the segments around detected problems, and warns when the capture itself may be limiting throughput.
 - **PCAP analysis** after every run, and offline with `--analyze-pcap`: TCP loss and recovery, handshake options and MSS, ECN and DSCP marking, and UDP datagrams that never arrived. With both ends' captures it shows what changed between them, from MSS clamping to NAT.
+- **Kernel metrics** on Linux with `--use-bpf`: RTT, retransmissions, queueing delay and dropped packets with the reason, as this host's kernel saw them. `--use-xdp` adds a count at XDP. See [Kernel metrics](#kernel-metrics-ebpf).
 
 ### Running it
 
@@ -53,10 +54,11 @@ It runs as a server on one end and a client on the other (both NetSplain), with 
 | Throughput tests (TCP, UDP, QUIC) | yes | yes | yes | yes |
 | MP-QUIC over several local addresses | yes | yes | one address | several IPv6, one IPv4 |
 | TCP Fast Open client | yes | no | no | no |
-| Per-stream kernel TCP statistics | TCP_INFO | no | SIO_TCP_INFO | no |
+| Per-stream kernel TCP statistics | TCP_INFO | TCP_CONNECTION_INFO | SIO_TCP_INFO | TCP_INFO, no byte counts |
 | Congestion control | per socket | host default | inferred | per socket |
 | Live packet capture | libpcap (root or CAP_NET_RAW) | libpcap (root or /dev/bpf access) | [Npcap](https://npcap.com) | no |
 | Offline PCAP analysis | yes | yes | yes | yes |
+| Kernel metrics (`--use-bpf`, `--use-xdp`) | eBPF (root or capabilities) | no | no | no |
 | Tested in CI | yes | yes | yes; Npcap-dependent tests skip | no |
 
 [FEATURES.md](FEATURES.md) holds every feature's status, design and developer notes, and the roadmap.
@@ -274,6 +276,8 @@ Used only with `--mp-quic`; all of them work in `netsplain.json` under the same 
 - `--pcap-full-packets` - Capture whole packets rather than headers (default: false)
 - `--pcap-analyze` - Analyse the run's own capture after each address (default: true)
 - `--analyze-pcap`, `--analyze-pcap-peer`, `--analyze-pcap-from`, `--analyze-pcap-to`, `--analyze-pcap-local` - Analyse existing captures. See [Packet capture](#packet-capture) and [PCAP analysis](#pcap-analysis).
+- `--use-bpf` - Linux: also collect kernel metrics of the tests' flows with eBPF (default: false). See [Kernel metrics](#kernel-metrics-ebpf).
+- `--use-xdp` - Linux: `--use-bpf`, plus a count of the server's packets at XDP (default: false). It can lower the download rate. See [Kernel metrics](#kernel-metrics-ebpf).
 
 #### Scheduling and alerts (server API)
 - `--store` - CSV file for scheduled test results; enables `/api/schedule/*`
@@ -462,7 +466,7 @@ curl -X POST http://localhost:5200/api/test/mp_quic \
 
 TCP Fast Open (TFO) lets a client put its first request in the SYN. It is not TLS-only: NetSplain's plain TCP test and its TLS TCP test both dial with TFO by default (the JSON request, or the TLS ClientHello, rides in the SYN), next to the dedicated `--tcp-fastopen`/`--tls-fastopen` tests. That makes every TCP run a TFO measurement too, which matters because middleboxes that mishandle TFO break real traffic in ways ordinary tests never see.
 
-**Per-stream status.** Each TCP/TLS result carries the kernel's view of every stream (`tcp_streams[]` in the JSON: `syn_data`, `fast_open_client_fail`, `ready_ms`, `early_response`, the client's TCP_INFO at the end of the upload and, from a server that reports socket diagnostics, the server's view of the same connection: its TCP_INFO, its TFO verdict and its host counters). On Windows the kernel view comes from `SIO_TCP_INFO` (no elevation needed): RTT, cwnd, windows, bytes sent/received/retransmitted and Windows' own retransmit and timeout episode counts. Windows does not report the TFO outcome, so `syn_data` is absent there (`no_syn_data` marks it). The tables gain a `Fast Open` row only when a stream tried TFO:
+**Per-stream status.** Each TCP/TLS result carries the kernel's view of every stream (`tcp_streams[]` in the JSON: `syn_data`, `fast_open_client_fail`, `ready_ms`, `early_response`, the client's TCP_INFO at the end of the upload and, from a server that reports socket diagnostics, the server's view of the same connection: its TCP_INFO, its TFO verdict and its host counters). On Windows the kernel view comes from `SIO_TCP_INFO` (no elevation needed): RTT, cwnd, windows, bytes sent/received/retransmitted and Windows' own retransmit and timeout episode counts. Windows does not report the TFO outcome, so `syn_data` is absent there (`no_syn_data` marks it). macOS (`TCP_CONNECTION_INFO`) and FreeBSD (its own `TCP_INFO`) report RTT, cwnd, windows and retransmissions, but no timeout counts (`no_rto_counts`). The retransmission total is estimated from bytes on macOS and is a lower bound on FreeBSD with segmentation offload on. FreeBSD also has no byte counts (`no_byte_counts`) and no TFO outcome, so the retransmitted share is unknown and a FreeBSD stream is never flagged as stalled. The tables gain a `Fast Open` row only when a stream tried TFO:
 
 ```
 │ Fast Open                │                used 1/1 │                       - │
@@ -634,6 +638,35 @@ netsplain --analyze-pcap client.pcap --analyze-pcap-peer server.pcap --analyze-p
 
 Not analysed: ICMP (not in the automatic capture filter) and QUIC's own loss and sequence, which QUIC encrypts. See [FEATURES.md](FEATURES.md#pcap-analytics-post-processors) for each analyser's evidence and limits.
 
+## Kernel metrics (eBPF)
+
+On Linux, `--use-bpf` asks the client's kernel what it did with the tests' own packets. It needs root, or CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN, and a 64-bit kernel with BTF (common distribution kernels have it).
+
+```bash
+sudo netsplain --client 192.168.1.10 --tcp --udp --use-xdp
+```
+
+`--use-xdp` gives everything `--use-bpf` does, plus the `XDP ingress` line.
+
+```
+IPv4 (10.9.0.2), Linux 7.3.4+deb13-amd64
+  TCP smoothed RTT:  min 5.242 / mean 5.603 / max 25.723 ms (949 samples)
+  Retransmitted:     97 TCP segments (0 SYN, 97 fast recovery, 0 loss recovery, 0 other)
+  Queue delay:       c0: min 5.004 / mean 5.074 / max 9.618 ms (21616 buffers); 112 more not timed
+  Dropped here:      239 packets: QDISC_DROP 128 (udp to server), QDISC_DROP 108 (tcp to server),
+                     NO_SOCKET 3 (udp from server)
+  XDP ingress:       c0: 19316 packets, 171324078 bytes from the server
+```
+
+- **Queue delay** is the wait in this host's own queue, and **Dropped here** lists packets this host discarded, with the kernel's reason. Loss that shows in the results but not here happened elsewhere.
+- **Only the tests' flows** are counted: the server's address, the test ports and netsplain's own network namespace. Figures are totals, with no record of single packets.
+- **A collector that cannot run** is listed under `Not available` with the reason, and the rest still report. Without privileges, or on another OS, the run prints one warning and goes on. The JSON (`bpf_metrics[]`) then says `available: false`, with no zeros in place of missing figures.
+- **Translated addresses are not followed.** If this host rewrites the server's address (kube-proxy does this for a Kubernetes ClusterIP) or encrypts the packets with IPsec, queue delay, drops and the XDP count cannot see them, and the results list those three under `Not available`. The socket figures (RTT and retransmissions) usually still work. If the host rewrites only the UDP or QUIC ports, netsplain cannot tell, and the three figures leave that traffic out.
+- **`--use-xdp` can slow a download.** The kernel does not merge received packets (GRO) on an interface while the XDP counter is attached, so a fast download costs more CPU. The results say when this applied; counting on loopback or a VLAN does not cause it. `--use-bpf` alone does not attach the counter.
+- **Your XDP setup is left alone.** The counter passes every packet, does not attach over another XDP program, and is skipped where attaching would turn off LRO or hardware GRO, or where netsplain cannot check that (a container's ipvlan interface, for example). Everything detaches when netsplain exits, even if it is killed.
+
+It sees this end only: on a download, the retransmissions are the server's. See [FEATURES.md](FEATURES.md#ebpfxdp-inline-metrics) for what each figure includes and which kernels were tested.
+
 ## Examples
 
 ### Baseline between two hosts
@@ -720,7 +753,8 @@ installation; tests that need it skip when Npcap is unavailable.
 
 ## Licence and trademarks
 
-First-party code is licensed under [Apache-2.0](LICENSE).
+First-party code is licensed under [Apache-2.0](LICENSE), except the eBPF
+programs in `pkg/bpfmetrics/bpf/`, which are licensed under MIT.
 Third-party components and any
 files with separate licence notices remain subject to their respective
 terms.

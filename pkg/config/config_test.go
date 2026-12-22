@@ -311,3 +311,26 @@ func TestAnalyzePCAPFlags(t *testing.T) {
 		t.Error("--pcap-analyze must default to on")
 	}
 }
+
+// --use-bpf needs privileges and can slow a download, so it is opt-in.
+func TestUseBPFFlag(t *testing.T) {
+	if newInitConfig(t, nil).UseBPF() {
+		t.Error("--use-bpf must default to off")
+	}
+	if !newInitConfig(t, map[string]interface{}{"use-bpf": true}).UseBPF() {
+		t.Error("--use-bpf was ignored")
+	}
+}
+
+// The XDP counter turns GRO off, so it is opt-in apart from --use-bpf.
+func TestUseXDPFlag(t *testing.T) {
+	if newInitConfig(t, nil).UseXDP() {
+		t.Error("--use-xdp must default to off")
+	}
+	if newInitConfig(t, map[string]interface{}{"use-bpf": true}).UseXDP() {
+		t.Error("--use-bpf turned on --use-xdp")
+	}
+	if !newInitConfig(t, map[string]interface{}{"use-xdp": true}).UseXDP() {
+		t.Error("--use-xdp was ignored")
+	}
+}

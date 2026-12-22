@@ -156,6 +156,8 @@ type Config struct {
 	AnalyzePCAPTo      func() string `cfggo:"analyze-pcap-to" default:"" help:"--analyze-pcap: analyze only packets at or before this time (RFC 3339)"`
 	AnalyzePCAPLocal   func() string `cfggo:"analyze-pcap-local" default:"" help:"--analyze-pcap: comma-separated addresses of the host that captured (default: this host's interface addresses, else inferred from TTLs)"`
 	PCAPAnalyze        func() bool   `cfggo:"pcap-analyze" default:"true" help:"After each address's tests, analyze the run's own capture (automatic or --pcap, headers only, at most 256 MB) for TCP loss and recovery, handshake options and MSS, ECN/DSCP marking and UDP sequence; notable findings are printed as PCAP ANALYSIS and pin the capture segments; every result is in the JSON as pcap_analysis"`
+	UseBPF             func() bool   `cfggo:"use-bpf" default:"false" help:"Client, Linux: also collect kernel metrics of the tests' own flows with eBPF (TCP smoothed RTT, retransmissions, queueing delay, dropped packets and why). Needs root, or CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN; without them, or on another OS, the run says so and goes on"`
+	UseXDP             func() bool   `cfggo:"use-xdp" default:"false" help:"Client, Linux: --use-bpf, and also count the server's packets at XDP as they reach the interface. The XDP program turns GRO off on that interface while the tests run, which can lower the download rate"`
 	MaxConcurrentTests func() int    `cfggo:"max-concurrent-tests" default:"8" help:"Maximum number of tests to run concurrently"`
 	AllTests           func() bool   `cfggo:"all-tests" default:"true" help:"Run all tests by default when none specified"`
 	NoParallel         func() bool   `cfggo:"no-parallel" default:"false" help:"Disable parallel execution of tests"`

@@ -464,6 +464,9 @@ type TestSummary struct {
 	// PCAPAnalysis holds the post-run analysis of each address pass's own
 	// capture (pkg/pcap/analyze); not a test.
 	PCAPAnalysis []PCAPAnalysis `json:"pcap_analysis,omitempty"`
+	// BPFMetrics holds what the kernel counted during each address pass's
+	// tests (--use-bpf, pkg/bpfmetrics); not a test.
+	BPFMetrics []BPFMetrics `json:"bpf_metrics,omitempty"`
 }
 
 // TestRequest consolidates all possible test parameters into a single struct

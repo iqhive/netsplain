@@ -14,12 +14,14 @@ const (
 )
 
 // quicCongestionReviewed records the controllers of the pinned transports.
-// Source review checks internal/ackhandler/sent_packet_handler.go: the
-// selected NewCubicSender uses Reno. The MP-QUIC transport has an uncoupled
-// controller for each path. OLIA is not enabled.
+// Source review checks internal/ackhandler/sent_packet_handler.go: both build
+// a Reno sender, mp-quic-go through NewCubicSender's reno argument and quic-go
+// through NewRenoSender. quic-go's Config.CongestionControl can select Prague
+// instead; netsplain leaves it at the NewReno default. The MP-QUIC transport
+// has an uncoupled controller for each path. OLIA is not enabled.
 // TestQUICCongestionTableCoversGoMod requires review when either pin changes.
 var quicCongestionReviewed = map[string]map[string]string{
-	QUICGoModule:   {"v0.63.0": "newreno"},
+	QUICGoModule:   {"v0.67.0": "newreno"},
 	MPQUICGoModule: {"v0.3.1": "newreno"},
 }
 

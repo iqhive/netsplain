@@ -86,7 +86,7 @@ func (w netConnWrapper) NetConn() net.Conn { return w.Conn }
 // TestQUICCongestionTableCoversGoMod fails when go.mod requires a QUIC
 // library version nobody has checked: re-read that version's
 // internal/ackhandler/sent_packet_handler.go (the NewCubicSender reno
-// argument, or a new controller) and add it to quicCongestionReviewed.
+// argument or NewRenoSender, or a new controller) and add it to quicCongestionReviewed.
 func TestQUICCongestionTableCoversGoMod(t *testing.T) {
 	f, err := os.Open(filepath.Join("..", "..", "go.mod"))
 	if err != nil {
@@ -137,8 +137,8 @@ func TestQUICCongestionSourceStillReno(t *testing.T) {
 			}
 			checked++
 			s := string(src)
-			if !strings.Contains(s, "congestion.NewCubicSender(") || !strings.Contains(s, "true, // use Reno") {
-				t.Errorf("%s@%s no longer builds a Reno NewCubicSender; re-review", mod, ver)
+			if !buildsRenoSender(s) {
+				t.Errorf("%s@%s no longer builds a Reno sender; re-review", mod, ver)
 			}
 
 			if quicCongestionDetail[mod][ver] == mpquicPerPath &&
@@ -153,17 +153,26 @@ func TestQUICCongestionSourceStillReno(t *testing.T) {
 	}
 }
 
+// buildsRenoSender reports whether a sent_packet_handler.go builds a Reno
+// controller, through either constructor the reviewed versions use.
+func buildsRenoSender(src string) bool {
+	if strings.Contains(src, "congestion.NewRenoSender(") {
+		return true
+	}
+	return strings.Contains(src, "congestion.NewCubicSender(") && strings.Contains(src, "true, // use Reno")
+}
+
 func TestQUICCongestionFromInjectedDeps(t *testing.T) {
 	saved := quicBuildDeps
 	defer func() { quicBuildDeps = saved }()
 	quicBuildDeps = func() map[string]*debug.Module {
 		return map[string]*debug.Module{
-			QUICGoModule:   {Path: QUICGoModule, Version: "v0.63.0"},
+			QUICGoModule:   {Path: QUICGoModule, Version: "v0.67.0"},
 			MPQUICGoModule: {Path: MPQUICGoModule, Version: "v9.9.9"},
 		}
 	}
 	q := QUICCongestion(QUICGoModule, CCSideServer)
-	if q.Algorithm != "newreno" || q.Source != CCSourceLibrary || q.Detail != "quic-go v0.63.0" || q.Cell() != "newreno (server)" {
+	if q.Algorithm != "newreno" || q.Source != CCSourceLibrary || q.Detail != "quic-go v0.67.0" || q.Cell() != "newreno (server)" {
 		t.Fatalf("reviewed quic-go: %+v", q)
 	}
 	mp := QUICCongestion(MPQUICGoModule, CCSideClient)

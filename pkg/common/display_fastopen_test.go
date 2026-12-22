@@ -79,6 +79,12 @@ func TestEnhancedFastOpenStreams(t *testing.T) {
 		}
 	}
 
+	noCounts := r.TCPStreams[0]
+	noCounts.Kernel = &TCPKernelStats{NoRTOCounts: true, NoByteCounts: true, SndCwnd: 10}
+	if cells := fastOpenStreamCells(noCounts); cells[3] != "?" || cells[4] != "?" {
+		t.Errorf("unknown retransmitted share and RTOs shown as %q and %q, want ?", cells[3], cells[4])
+	}
+
 	r.TCPStreams[0].FastOpenAttempted = false
 	r.FastOpenAttempted, r.FastOpenStreams, r.FastOpenUsedStreams, r.FastOpenStalledStreams = false, 0, 0, 0
 	out = captureStdoutOf(t, func() { printEnhancedTCPResultsTitled("ENHANCED TCP TEST RESULTS", []TestResult{r}) })

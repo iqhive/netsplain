@@ -102,6 +102,9 @@ func fastOpenStreamCells(d TCPStreamDiag) []string {
 	retrans, rtos, cwnd := "-", "-", "-"
 	if k := d.Kernel; k != nil {
 		retrans = fmt.Sprintf("%.1f", 100*k.RetransRatio())
+		if k.NoByteCounts {
+			retrans = "?"
+		}
 		rtos = strconv.Itoa(int(k.TotalRTO))
 		if k.NoRTOCounts {
 			rtos = "?"

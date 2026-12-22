@@ -2,7 +2,7 @@ GO ?= go
 PKGS ?= ./...
 BENCH_RESULTS ?= bench-results
 
-.PHONY: hero hero-svg hero-check test test-cover test-release build bench check
+.PHONY: hero hero-svg hero-check test test-cover test-release build bench check bpfcheck
 hero:
 	env GOWORK=off $(GO) -C examples/hero run .
 
@@ -36,3 +36,11 @@ check: ## Build, unit tests and release suite
 	$(MAKE) build
 	$(MAKE) test
 	$(MAKE) test-release
+
+# bpfcheck says whether this host can run the eBPF kernel tests; see
+# tools/bpfcheck/bpfcheck.c. CI runs it before them.
+CC ?= cc
+tools/bpfcheck/bpfcheck: tools/bpfcheck/bpfcheck.c
+	$(CC) -O2 -Wall -Wextra -Werror -o $@ $<
+
+bpfcheck: tools/bpfcheck/bpfcheck ## Build the eBPF availability check

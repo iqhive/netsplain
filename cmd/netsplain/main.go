@@ -18,6 +18,7 @@ import (
 	"github.com/iqhive/iqlog"
 	"github.com/iqhive/netsplain/pkg/api"
 	"github.com/iqhive/netsplain/pkg/auth"
+	"github.com/iqhive/netsplain/pkg/bpfmetrics"
 	"github.com/iqhive/netsplain/pkg/client"
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/config"
@@ -686,6 +687,11 @@ func runClient(cfg *config.Config) {
 				}
 			}
 
+			var kernelMetrics *bpfmetrics.Collector
+			if cfg.UseBPF() || cfg.UseXDP() {
+				kernelMetrics = startBPFMetrics(cfg, a.label, a.addr)
+			}
+
 			fmt.Println("\n--- Starting parallel low-bandwidth tests ---")
 			var wg sync.WaitGroup
 			var resultsMutex sync.Mutex
@@ -1221,6 +1227,12 @@ func runClient(cfg *config.Config) {
 
 			testsEnd, invBeforeTestsEnd = time.Now(), invElapsed
 
+			// Before the investigations: they drop, reset and TTL-limit
+			// packets on purpose.
+			if kernelMetrics != nil {
+				summary.BPFMetrics = append(summary.BPFMetrics, kernelMetrics.Stop())
+			}
+
 			if !wasInterrupted() {
 				if cfg.Investigate() && !announcedInvestigate {
 					fmt.Println("\nInvestigations: --investigate set, running all modes")
@@ -1303,6 +1315,7 @@ func runClient(cfg *config.Config) {
 
 	common.PrintInvestigationResults(summary.Problems, summary.Investigations)
 	common.PrintPCAPAnalysis(summary.PCAPAnalysis, false)
+	common.PrintBPFMetrics(summary.BPFMetrics)
 
 	if cfg.ExportResults() != "" {
 		switch err := common.ExportResultsToFile(&summary, cfg.ExportResults()); {
