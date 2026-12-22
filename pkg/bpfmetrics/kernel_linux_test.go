@@ -226,6 +226,9 @@ func testDownload(t *testing.T) {
 	floodSmallBuffer(t)
 	errors := udpReceiveErrors(t) - errorsBefore
 	packets, size = counter(t, "rx_packets")-packets, counter(t, "rx_bytes")-size
+	// The datagrams that fit are freed with the socket after an RCU grace
+	// period, which can come after a quick stop.
+	awaitDropped(t, c, "udp", "from_server", floodDatagrams)
 	m := stop(t, c)
 
 	// The interface also counts the odd ARP or neighbour packet.
@@ -239,7 +242,7 @@ func testDownload(t *testing.T) {
 	// Closing the socket discarded the datagrams that did fit. TCP may
 	// have dropped duplicates of the download, so only UDP is exact.
 	if got := packetsDropped(m, "udp", "from_server"); got != floodDatagrams {
-		t.Errorf("%d packets dropped, want all %d datagrams: %+v", got, floodDatagrams, m.Drops.Reasons)
+		t.Errorf("%d packets dropped, want all %d datagrams: %+v", got, floodDatagrams, *m.Drops)
 	}
 	t.Logf("XDP %+v (interface %d packets, %d bytes), drops %+v", *x, packets, size, m.Drops.Reasons)
 }
@@ -492,7 +495,7 @@ func testLROLeftOn(t *testing.T) {
 		return strings.Contains(run(t, "ethtool", "-k", "bond0"), "large-receive-offload: on")
 	}
 	if !lroOn() {
-		t.Fatal("a new bond has no LRO on this kernel")
+		t.Skip("a new bond has no LRO on this kernel (Azure's has none), so there is nothing to leave alone")
 	}
 	for _, server := range []string{"10.98.0.2", "10.97.0.2"} {
 		c := Start(Config{XDP: true, Server: netip.MustParseAddr(server), TCPPorts: []uint16{testPort}})
@@ -541,7 +544,7 @@ func testLROInOtherNamespace(t *testing.T) {
 		return strings.Contains(run(t, "ip", "netns", "exec", other, "ethtool", "-k", "bond1"), "large-receive-offload: on")
 	}
 	if !lroOn() {
-		t.Fatal("a new bond has no LRO on this kernel")
+		t.Skip("a new bond has no LRO on this kernel (Azure's has none), so there is nothing to leave alone")
 	}
 	requireNoXDP(t, "10.95.0.2", "ipv0 is linked to another network namespace")
 	if !lroOn() {
@@ -860,6 +863,22 @@ func queueOn(t *testing.T, m common.BPFMetrics, name string) common.BPFInterface
 		t.Fatalf("queueing delay on %+v, want %s only", m.QueueDelay.Interfaces, name)
 	}
 	return m.QueueDelay.Interfaces[0]
+}
+
+// awaitDropped waits up to 5 seconds for the collector to count want drops
+// of protocol in direction, reading its maps while it runs.
+func awaitDropped(t *testing.T, c *Collector, protocol, direction string, want uint64) {
+	t.Helper()
+	maps := c.kernel.maps.Maps
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		d, err := c.drops(maps[probesMapDrops], maps[probesMapDropMiss])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if packetsDropped(common.BPFMetrics{Drops: d}, protocol, direction) >= want {
+			return
+		}
+	}
 }
 
 func packetsDropped(m common.BPFMetrics, protocol, direction string) uint64 {
