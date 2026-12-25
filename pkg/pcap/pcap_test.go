@@ -110,33 +110,6 @@ func TestCapturePacket(t *testing.T) {
 	}
 }
 
-func TestTimestampAlignment(t *testing.T) {
-	tempFile := "/tmp/test_timestamp.pcap"
-	defer os.Remove(tempFile)
-
-	config := CaptureConfig{
-		OutputFile:     tempFile,
-		RingBufferSize: 10,
-		MaxFileSize:    1024 * 1024,
-	}
-
-	pc, err := NewPacketCapture(config)
-	if err != nil {
-		t.Fatalf("Failed to create PacketCapture: %v", err)
-	}
-
-	startTime := pc.startTime
-	testTime := startTime.Add(5 * time.Second)
-
-	alignedTime := pc.alignTimestamp(testTime)
-	expectedOffset := testTime.Sub(startTime)
-	actualOffset := alignedTime.Sub(startTime)
-
-	if actualOffset != expectedOffset {
-		t.Errorf("Timestamp alignment failed: expected offset %v, got %v", expectedOffset, actualOffset)
-	}
-}
-
 func TestGenerateAutoFilter(t *testing.T) {
 	tests := []struct {
 		name         string

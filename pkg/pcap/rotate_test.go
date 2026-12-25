@@ -1,19 +1,24 @@
 package pcap
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/gopacket/pcapgo"
+	"github.com/iqhive/iqlog"
 )
 
 // testEpoch is the synthetic packet clock's origin: the wall clock at
@@ -40,6 +45,46 @@ func startRing(t *testing.T, dir string, rot RotationConfig) *PacketCapture {
 		t.Fatal(err)
 	}
 	return pc
+}
+
+// logTo sends everything that is logged during the test to w.
+func logTo(t *testing.T, w io.Writer) {
+	t.Helper()
+	before := iqlog.GetWriter()
+	if err := iqlog.SetWriter(w); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := iqlog.SetWriter(before); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// logged returns where everything goes that is logged during the test. It is
+// for a test that logs from one goroutine.
+func logged(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var log bytes.Buffer
+	logTo(t, &log)
+	return &log
+}
+
+// onLog is a writer for logTo that acts on each line.
+type onLog func(line string)
+
+func (act onLog) Write(line []byte) (int, error) {
+	act(string(line))
+	return len(line), nil
+}
+
+// maintain does what the ring's maintenance does, at a time of the test's
+// choosing.
+func maintain(t *testing.T, pc *PacketCapture) {
+	t.Helper()
+	if err := pc.ring.maintain(false); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // packet is a synthetic packet of size bytes carrying id.
@@ -111,7 +156,7 @@ func capture(t *testing.T, pc *PacketCapture, id uint32, size int, ts time.Time)
 // packet in order. The index lists the same files with the same counts.
 func TestRingRollsOverBySize(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 4096, BudgetBytes: 1 << 30})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 4096, BudgetBytes: 1 << 20})
 	const n = 200
 	for i := 0; i < n; i++ {
 		capture(t, pc, uint32(i), 200, testEpoch.Add(time.Duration(i)*time.Millisecond))
@@ -227,10 +272,14 @@ func writeSegments(t *testing.T, pc *PacketCapture, firstID, count int, start ti
 
 const testSegBytes = 1040
 
+// ringOf is a budget for n segments of writeSegments. The one being written
+// takes a whole segment's 1500 bytes of it.
+func ringOf(n int64) int64 { return (n-1)*testSegBytes + 1500 }
+
 // Over budget, the oldest segments go first and the newest stay.
 func TestRingEvictsOldestFirst(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes, PinnedBudgetBytes: 1})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(4), PinnedBudgetBytes: 1})
 	writeSegments(t, pc, 0, 10, testEpoch)
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
@@ -249,14 +298,127 @@ func TestRingEvictsOldestFirst(t *testing.T) {
 	}
 }
 
+// The capture and its maintenance can both come to delete the same segment.
+func TestRingCountsWhatItDeletesOnce(t *testing.T) {
+	const segments = 200
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(segments)})
+	writeSegments(t, pc, 0, segments, testEpoch)
+	pc.ring.stopMaintenance(true)
+	var deleting sync.WaitGroup
+	for range 4 { // the capture on a full volume, and its maintenance
+		deleting.Go(func() { pc.ring.evict(0) })
+	}
+	deleting.Wait()
+	left := len(segmentFiles(t, dir))
+	if got := pc.RingSummary(); left != 1 || got.Segments != 1 || got.Evicted != segments-1 || got.EvictedBytes != (segments-1)*testSegBytes {
+		t.Errorf("%d segments, %d evicted (%d bytes), %d on disk; want the open one, and each of the others once", got.Segments, got.Evicted, got.EvictedBytes, left)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another run can have deleted what this one has taken in as well. There is room
+// then, and the ring forgets those segments. The index follows at once, while the
+// volume still has room for it.
+func TestRingMakesRoomWhereAnotherRunHasDeleted(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10)}
+	earlier := startRing(t, dir, rot)
+	writeSegments(t, earlier, 0, 3, testEpoch)
+	if err := earlier.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	pc := startRing(t, dir, rot)
+	pc.ring.stopMaintenance(true)
+	pc.ring.kick = make(chan struct{}, 1) // nothing is left to do from the start
+	for _, path := range segmentFiles(t, dir) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	room := pc.ring.makeRoom(1)
+	if left, asked := pc.RingSummary().Earlier, len(pc.ring.kick); !room || left != 0 || asked != 1 {
+		t.Errorf("it found room: %v, it counts %d deleted segments, and the maintenance has %d things to do; want true, 0 and 1", room, left, asked)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What earlier runs left beyond the budget of a new one goes at its start. The
+// maintenance does it, so the start does not wait for that.
+func TestRingStartsWithinItsBudget(t *testing.T) {
+	dir := t.TempDir()
+	earlier := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10)})
+	writeSegments(t, earlier, 0, 10, testEpoch)
+	earlier.Pin(testEpoch, testEpoch.Add(time.Hour), PinLoss, "", "")
+	if err := earlier.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	ring, err := openSegmentRing(RotationConfig{Dir: dir, Prefix: "netsplain_test_", SegmentBytes: 1500, BudgetBytes: ringOf(5), PinnedBudgetBytes: 2 * testSegBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked, left := len(ring.kick), len(segmentFiles(t, dir)); asked != 1 || left != 10 {
+		t.Errorf("the maintenance has %d things to do, with %d segments left, want 1 and all 10", asked, left)
+	}
+	if err := ring.maintain(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(segmentFiles(t, dir)); got != 4 {
+		t.Errorf("%d segments are left at the start, want 4 and room for the next", got)
+	}
+	if err := ring.maintain(true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While a segment fills up, all of them together stay within the budget. The
+// ring looks at it when a segment ends, and then only every two seconds.
+func TestRingKeepsRoomForTheOpenSegment(t *testing.T) {
+	dir := t.TempDir()
+	const budget = 4 * 1200
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1200, BudgetBytes: budget})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	for i := range 20 {
+		at := testEpoch.Add(time.Duration(i) * time.Second)
+		for _, size := range []int{100, 1000} { // the first begins a segment, the second fills it
+			capture(t, pc, uint32(i), size, at)
+			if _, err := pc.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if size == 100 {
+				maintain(t, pc)
+			}
+		}
+		var total int64
+		files := segmentFiles(t, dir)
+		for _, path := range files {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += info.Size()
+		}
+		if total > budget || len(files) != min(i+1, 4) {
+			t.Errorf("%d bytes in %d segments after %d were written, want %d and at most %d bytes", total, len(files), i+1, min(i+1, 4), budget)
+		}
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A pinned segment survives eviction; the pin is in the index with its
 // class and reason.
 func TestRingPinSurvivesEviction(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes, PinnedBudgetBytes: 2 * testSegBytes})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(4), PinnedBudgetBytes: 2 * testSegBytes})
 	writeSegments(t, pc, 0, 3, testEpoch)
 
-	pc.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "investigation trial from 192.0.2.1:40000")
+	pc.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "investigation trial from 192.0.2.1:40000", "")
 	writeSegments(t, pc, 3, 10, testEpoch.Add(time.Hour))
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
@@ -294,13 +456,13 @@ func TestRingPinSurvivesEviction(t *testing.T) {
 // within a class the oldest: an investigation pin outlives newer loss pins.
 func TestRingPinnedBudgetDropsWeakestOldest(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 10 * testSegBytes, PinnedBudgetBytes: 3 * testSegBytes})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10), PinnedBudgetBytes: 3 * testSegBytes})
 	writeSegments(t, pc, 0, 1, testEpoch)
-	pc.Pin(testEpoch, testEpoch, PinInvestigation, "trial")
+	pc.Pin(testEpoch, testEpoch, PinInvestigation, "trial", "")
 	for i := 1; i <= 4; i++ {
 		ts := testEpoch.Add(time.Duration(i) * time.Minute)
 		writeSegments(t, pc, i, 1, ts)
-		pc.Pin(ts, ts, PinLoss, fmt.Sprintf("loss %d", i))
+		pc.Pin(ts, ts, PinLoss, fmt.Sprintf("loss %d", i), "")
 	}
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
@@ -315,14 +477,453 @@ func TestRingPinnedBudgetDropsWeakestOldest(t *testing.T) {
 	}
 }
 
+// The pin of the open segment waits until that is finished. It takes part in what
+// there is room for, so an older one goes.
+func TestRingKeepsThePinOfTheOpenSegment(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10), PinnedBudgetBytes: testSegBytes - 1})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	writeSegments(t, pc, 0, 2, testEpoch)
+	pc.Pin(testEpoch, testEpoch.Add(time.Minute), PinLoss, "", "")
+	maintain(t, pc)
+	if segs := mustIndex(t, pc).Segments; len(segs) != 2 || segs[0].Pinned != "" || !segs[1].Open || segs[1].Pinned != "loss" {
+		t.Errorf("with room for less than one pinned segment: %+v, want the open one pinned", segs)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if segs := mustIndex(t, pc).Segments; segs[1].Pinned != "" {
+		t.Errorf("the last segment is pinned for %s after the stop, with no room for it", segs[1].Pinned)
+	}
+}
+
+// Any client can say that its connection is a trial. However many of them do,
+// the pins for the loss that others had keep half of the pinned budget.
+func TestRingTrialsDoNotDisplaceLoss(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(20), PinnedBudgetBytes: 4 * testSegBytes})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	seq := 0
+	pinned := func(class PinClass, count int) string {
+		for range count {
+			at := testEpoch.Add(time.Duration(seq) * time.Minute)
+			writeSegments(t, pc, seq, 1, at)
+			pc.Pin(at, at, class, "", "")
+			seq++
+		}
+		// The newest segment is open, and cannot be unpinned.
+		capture(t, pc, 1000, 1000, testEpoch.Add(time.Duration(seq)*time.Hour))
+		seq++
+		if _, err := pc.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		maintain(t, pc)
+		var got []string
+		for _, s := range mustIndex(t, pc).Segments {
+			if s.Pinned != "" {
+				got = append(got, fmt.Sprintf("%d=%s", s.Seq, s.Pinned))
+			}
+		}
+		return strings.Join(got, " ")
+	}
+	if got, want := pinned(PinLoss, 1), "1=loss"; got != want {
+		t.Errorf("one connection with loss: pins %s, want %s", got, want)
+	}
+	pc.Pin(testEpoch, testEpoch, PinInvestigation, "", "") // also in that segment
+	if got, want := pinned(PinInvestigation, 6), "1=loss 6=investigation 7=investigation 8=investigation"; got != want {
+		t.Errorf("after six trials: pins %s, want %s", got, want)
+	}
+	if got, want := pinned(PinLoss, 2), "7=investigation 8=investigation 10=loss 11=loss"; got != want {
+		t.Errorf("after more loss: pins %s, want %s", got, want)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A client can have loss for as long as it likes, also over IPv4 and IPv6 at
+// once. It then loses its own oldest pins, and not those of others.
+func TestRingSharesItsPinsAmongClients(t *testing.T) {
+	for _, tt := range []struct {
+		what    string
+		clients []string // of a segment each
+		want    []string
+	}{
+		// Once each has one, the oldest goes first.
+		{"one client", []string{"a", "b", "c", "c", "c", "c,d", "c", "c"}, []string{"2 of b", "6 of d", "8 of c"}},
+		{"two in the same segments", []string{"a", "b", "c,d", "c,d", "c,d", "c,d", "c,d"}, []string{"1 of a", "2 of b", "7 of c"}},
+		{"two in turn", []string{"a", "c", "d", "c", "d", "c", "d"}, []string{"1 of a", "6 of c", "7 of d"}},
+		{"some that are not known", []string{"", "", "", "a", "a"}, []string{"2 of ", "3 of ", "5 of a"}},
+	} {
+		for n := range 4 {
+			class, atOnce := []PinClass{PinLoss, PinInvestigation}[n%2], n >= 2
+			t.Run(fmt.Sprintf("%s %s, all at once %v", tt.what, class, atOnce), func(t *testing.T) {
+				pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1100, BudgetBytes: 40 * testSegBytes, PinnedBudgetBytes: 3 * testSegBytes})
+				pc.ring.stopMaintenance(true) // it is done here instead, or at the end
+				for i, clients := range tt.clients {
+					at := testEpoch.Add(time.Duration(i) * time.Minute)
+					writeSegments(t, pc, i, 1, at)
+					for client := range strings.SplitSeq(clients, ",") {
+						pc.Pin(at, at, class, "of "+client, client)
+						pc.Pin(at, at, class, "again of "+client, client)
+					}
+					if !atOnce {
+						maintain(t, pc)
+					}
+				}
+				if err := pc.Stop(); err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, s := range mustIndex(t, pc).Segments {
+					if s.Pinned != "" {
+						got = append(got, fmt.Sprintf("%d %s", s.Seq, s.PinReason))
+					}
+				}
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("pinned %q, want %q", got, tt.want)
+				}
+			})
+		}
+	}
+}
+
+// Packets can claim any number of source addresses, and all of them are in one
+// segment. The ring remembers a few, once each.
+func TestRingBoundsTheSourcesOfAPin(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10)})
+	writeSegments(t, pc, 0, 1, testEpoch)
+	pc.ring.stopMaintenance(true)
+	var want []pinned
+	for i := range 1000 {
+		p := pinned{reason: fmt.Sprintf("the %dth", i), source: fmt.Sprint(i / 2)}
+		pc.Pin(testEpoch, testEpoch, PinLoss, p.reason, p.source)
+		if i%2 == 0 && len(want) < maxPinSources {
+			want = append(want, p)
+		}
+	}
+	if got := pc.ring.segs[0].pins[PinLoss]; !slices.Equal(got, want) {
+		t.Errorf("pinned %q, want %q", got, want)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// On a full volume pins give up what they have beyond half of the room, as much
+// as a write needs. When others get more than three quarters of the room that the
+// ring makes, twice in a row, they wait before they give up more.
+func TestRingPinsGiveUpRoomInSteps(t *testing.T) {
+	const kb = 1 << 10
+	now := testEpoch
+	r := &segmentRing{cfg: RotationConfig{SegmentBytes: 100 * kb}, now: func() time.Time { return now }}
+	for i := range 30 {
+		s := &segment{seq: i, bytes: 100 * kb}
+		if i < 26 {
+			s.pins[PinLoss] = []pinned{{reason: "loss"}}
+		}
+		r.segs = append(r.segs, s)
+	}
+	for i, step := range []struct {
+		freed, wrote int64
+		passed       time.Duration
+		needs        int64
+		pinned       int
+	}{
+		{needs: 10 * kb, pinned: 25},
+		{freed: 100 * kb, needs: 10 * kb, pinned: 24}, // others have it all
+		{freed: 100 * kb, needs: 10 * kb, pinned: 24}, // and again
+		{wrote: 21 * kb, needs: 10 * kb, pinned: 24},
+		{wrote: 1 * kb, needs: 10 * kb, pinned: 23}, // four times 22 KB, and 14
+		{needs: 10 * kb, pinned: 22},                // nothing could be deleted
+		{freed: 100 * kb, needs: 10 * kb, pinned: 21},
+		{freed: 100 * kb, passed: pinPause - 1, needs: 10 * kb, pinned: 21},
+		{passed: 1, needs: 10 * kb, pinned: 20},
+		{freed: 100 * kb, passed: pinPause - 1, needs: 10 * kb, pinned: 20},
+		{passed: 1, needs: 10 * kb, pinned: 19},
+		{freed: 100 * kb, wrote: 100 * kb, needs: 250 * kb, pinned: 16}, // the ring has it
+		{freed: 300 * kb, wrote: 300 * kb, needs: 250 * kb, pinned: 15}, // half of all
+		{freed: 200 * kb, wrote: 200 * kb, needs: 250 * kb, pinned: 15},
+	} {
+		now = now.Add(step.passed)
+		r.freed += step.freed
+		r.wrote.Add(step.wrote)
+		r.yieldPinsLocked(step.needs)
+		if got := len(r.claimsLocked(PinLoss, 0)); got != step.pinned {
+			t.Errorf("step %d: %d segments are pinned, want %d", i+1, got, step.pinned)
+		}
+	}
+}
+
+// For a write on a full volume the oldest segment goes first. A pin protects one
+// unless pins have more than half, and those with none go before newer pinned ones.
+func TestRingDeletesTheOldestForAFullVolume(t *testing.T) {
+	for _, tt := range []struct {
+		segments string // P pinned, - not, o open
+		keep     int
+		stuck    int // how many of the oldest
+		next     int // -1 for none
+		after    string
+	}{
+		{"PP--o", 0, 0, 2, "PP--o"},
+		{"PPP-o", 0, 0, 0, "-PP-o"},
+		{"-PPPo", 0, 0, 0, "-PPPo"},
+		{"-PPPo", 0, 1, 1, "--PPo"},
+		{"--PPPPo", 0, 2, 2, "---PPPo"},
+		{"P-Po", 0, 0, 1, "P-Po"},
+		{"P-PPo", 0, 0, 0, "--PPo"},
+		{"Po", 0, 0, -1, "Po"},
+		{"o", 0, 0, -1, "o"},
+		{"--", 1, 0, 0, "--"},
+		{"-", 1, 0, -1, "-"},
+	} {
+		r := &segmentRing{cfg: RotationConfig{SegmentBytes: 1 << 20, PinnedBudgetBytes: 1 << 30}, now: time.Now}
+		for i, kind := range tt.segments {
+			s := &segment{seq: i, bytes: 1 << 20, open: kind == 'o'}
+			if kind == 'P' {
+				s.pins[PinLoss] = []pinned{{reason: "loss"}}
+			}
+			r.segs = append(r.segs, s)
+		}
+		next := -1
+		if s := r.nextToGo(1, tt.keep, r.segs[:tt.stuck]); s != nil {
+			next = s.seq
+		}
+		after := ""
+		for _, s := range r.segs {
+			switch {
+			case s.open:
+				after += "o"
+			case s.pin() == PinNone:
+				after += "-"
+			default:
+				after += "P"
+			}
+		}
+		if next != tt.next || after != tt.after {
+			t.Errorf("%s, %d to keep, %d stuck: %d goes next and it is %s then; want %d and %s", tt.segments, tt.keep, tt.stuck, next, after, tt.next, tt.after)
+		}
+	}
+}
+
+// Clients with as many segments as each other: the oldest goes first, though
+// it is a few bytes smaller than the others.
+func TestRingComparesPinsInSegments(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1100, BudgetBytes: 40 * testSegBytes, PinnedBudgetBytes: 3*testSegBytes + 100})
+	for i, client := range []string{"a", "a", "b", "b"} {
+		at, size := testEpoch.Add(time.Duration(i)*time.Minute), 1000
+		if client == "b" {
+			size += 20
+		}
+		capture(t, pc, uint32(i), size, at)
+		pc.Pin(at, at, PinLoss, "of "+client, client)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range mustIndex(t, pc).Segments {
+		if s.Pinned != "" {
+			got = append(got, fmt.Sprintf("%d %s", s.Seq, s.PinReason))
+		}
+	}
+	if want := []string{"2 of a", "3 of b", "4 of b"}; !slices.Equal(got, want) {
+		t.Errorf("pinned %q, want %q", got, want)
+	}
+}
+
+// A segment that is pinned for loss and for a trial stays pinned for each as
+// long as that has room, also in the budget of a later run.
+func TestRingKeepsEachPinOfASegment(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(20), PinnedBudgetBytes: 2 * testSegBytes}
+	first := startRing(t, dir, rot)
+	writeSegments(t, first, 0, 1, testEpoch)
+	first.Pin(testEpoch, testEpoch, PinLoss, "an upload with loss", "")
+	first.Pin(testEpoch, testEpoch, PinInvestigation, "a trial", "")
+	if err := first.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	index := first.RingSummary().IndexPath
+	pinned := func() IndexSegment {
+		t.Helper()
+		idx, err := ReadRingIndex(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx.Segments[0]
+	}
+	if s := pinned(); s.Pinned != "investigation" || s.PinReason != "a trial" || s.LossReason != "an upload with loss" {
+		t.Errorf("pinned %q (%s) and for loss (%s), want both", s.Pinned, s.PinReason, s.LossReason)
+	}
+
+	later := startRing(t, dir, rot)
+	at := testEpoch.Add(time.Hour)
+	writeSegments(t, later, 1, 3, at)
+	later.Pin(at, at.Add(time.Hour), PinInvestigation, "more trials", "")
+	if err := later.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if s := pinned(); s.Pinned != "loss" || s.PinReason != "an upload with loss" || s.LossReason != "" {
+		t.Errorf("after more trials: pinned %q (%s, %s), want for loss only", s.Pinned, s.PinReason, s.LossReason)
+	}
+}
+
+// The kernel stamps packets by the wall clock, and a pin's times come from
+// time.Now, which also counts on from the start of the process. After the
+// clock has been set the two disagree, so all are compared as wall clock
+// times.
+func TestRingComparesWallClockTimes(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 1 << 30})
+	defer func() { _ = pc.Stop() }()
+	now := time.Now()
+	if now == now.Round(0) {
+		t.Skip("the wall clock's reading is the only one here")
+	}
+	capture(t, pc, 1, 100, now)
+	pc.Pin(now, now, PinLoss, "loss", "")
+	if _, err := pc.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	pc.ring.mu.Lock()
+	defer pc.ring.mu.Unlock()
+	seg, pin := pc.ring.segs[0], pc.ring.pins[0]
+	for what, got := range map[string]time.Time{"the segment's first packet": seg.first, "its last packet": seg.last, "the pin's start": pin.from, "the pin's end": pin.to} {
+		if got != got.Round(0) {
+			t.Errorf("%s is %v, want the wall clock's reading only", what, got)
+		}
+	}
+	if got := seg.pin(); got != PinLoss {
+		t.Errorf("the segment is pinned %q, want loss", got)
+	}
+}
+
+// The wall clock can be set while a connection lasts. Its packets are stamped
+// by what the clock showed before that and after it.
+func TestWallTimes(t *testing.T) {
+	from := testEpoch
+	at := func(d time.Duration) time.Time { return from.Add(d) }
+	for _, tt := range []struct {
+		what         string
+		to           time.Time
+		took         time.Duration
+		starts, ends []time.Duration
+	}{
+		{"left alone", at(10 * time.Second), 10 * time.Second, []time.Duration{0}, []time.Duration{10 * time.Second}},
+		{"adjusted a little", at(3601 * time.Second), time.Hour, []time.Duration{0}, []time.Duration{time.Hour}},
+		{"set back an hour", at(10*time.Second - time.Hour), 10 * time.Second, []time.Duration{0, -time.Hour}, []time.Duration{10 * time.Second, 10*time.Second - time.Hour}},
+		{"set ahead an hour", at(10*time.Second + time.Hour), 10 * time.Second, []time.Duration{0, time.Hour}, []time.Duration{10 * time.Second, 10*time.Second + time.Hour}},
+		{"ends swapped", at(-10 * time.Second), -10 * time.Second, []time.Duration{-10 * time.Second}, []time.Duration{0}},
+	} {
+		got := wallTimes(from, tt.to, tt.took)
+		var want []pendingPin
+		for i := range tt.starts {
+			want = append(want, pendingPin{from: at(tt.starts[i]), to: at(tt.ends[i])})
+		}
+		if !slices.EqualFunc(got, want, func(a, b pendingPin) bool { return a.from.Equal(b.from) && a.to.Equal(b.to) }) {
+			t.Errorf("%s: %v, want %v", tt.what, got, want)
+		}
+	}
+}
+
+// Packets are stamped by the kernel, a little before or after the times that a
+// pin gives, whichever of those comes first.
+func TestRingPinHasAMargin(t *testing.T) {
+	from, to := testEpoch, testEpoch.Add(10*time.Second)
+	offsets := []time.Duration{-pinMargin - time.Second, -pinMargin, 0, 10 * time.Second, 10*time.Second + pinMargin, 11*time.Second + pinMargin}
+	for way, ends := range map[string][2]time.Time{"in order": {from, to}, "swapped": {to, from}} {
+		pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1100, BudgetBytes: 40 * testSegBytes})
+		pc.Pin(ends[0], ends[1], PinLoss, "", "")
+		for i, offset := range offsets {
+			capture(t, pc, uint32(i), 1000, testEpoch.Add(offset))
+		}
+		if err := pc.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		var got []bool
+		for _, s := range mustIndex(t, pc).Segments {
+			got = append(got, s.Pinned != "")
+		}
+		if want := []bool{false, true, true, true, true, false}; !slices.Equal(got, want) {
+			t.Errorf("%s: pinned %v, want %v", way, got, want)
+		}
+	}
+}
+
+// Pins wait for packets that have yet to be written, though not all of them.
+func TestRingPinsWaitForPackets(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1100, BudgetBytes: 40 * testSegBytes})
+	for i := range maxPendingPins + 10 {
+		at := testEpoch.Add(time.Duration(i) * time.Hour)
+		pc.Pin(at, at, PinLoss, "", "")
+	}
+	pc.ring.mu.Lock()
+	waiting, first := len(pc.ring.pins), pc.ring.pins[0].to
+	pc.ring.mu.Unlock()
+	if want := testEpoch.Add(10*time.Hour + pinMargin); waiting != maxPendingPins || !first.Equal(want) {
+		t.Errorf("%d pins wait, the first until %v; want the latest %d, from %v on", waiting, first, maxPendingPins, want)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An index with thousands of segments has a megabyte. It is not written whole
+// every two seconds because a packet came.
+func TestRingWritesItsIndexSeldomWhileASegmentGrows(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1500, BudgetBytes: 1 << 20})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	now := testEpoch
+	pc.ring.now = func() time.Time { return now }
+	indexed := func(id uint32, size int) (segments int, packets int64) {
+		t.Helper()
+		capture(t, pc, id, size, now)
+		if _, err := pc.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		maintain(t, pc)
+		segs := mustIndex(t, pc).Segments
+		return len(segs), segs[len(segs)-1].Packets
+	}
+	for _, step := range []struct {
+		what     string
+		after    time.Duration
+		size     int
+		segments int
+		packets  int64
+	}{
+		{"the first packet", 0, 100, 1, 1},
+		{"another one", syncInterval, 100, 1, 1},
+		{"one a minute after the last write", growthInterval, 100, 1, 3},
+		{"one right after it", syncInterval, 100, 1, 3},
+		{"one that opens a segment", syncInterval, 1400, 2, 1},
+	} {
+		now = now.Add(step.after)
+		if segments, packets := indexed(1, step.size); segments != step.segments || packets != step.packets {
+			t.Errorf("%s: the index has %d segments and %d packets in the last, want %d and %d", step.what, segments, packets, step.segments, step.packets)
+		}
+	}
+	// Where files have no locks, other runs go by when it was written last.
+	now = now.Add(heartbeatInterval)
+	maintain(t, pc)
+	if got := mustIndex(t, pc).Updated; !got.Equal(now) {
+		t.Errorf("a quiet capture's index is from %v, want %v", got, now)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if segs := mustIndex(t, pc).Segments; segs[0].Packets != 4 {
+		t.Errorf("at the end the first segment has %d packets in the index, want 4", segs[0].Packets)
+	}
+}
+
 // A pin whose packets are still buffered in memory pins the segment those
 // packets open later.
 func TestRingPinAppliesToSegmentsWrittenLater(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: 4 * testSegBytes})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(4)})
 	writeSegments(t, pc, 0, 2, testEpoch)
 	pinAt := testEpoch.Add(time.Hour)
-	pc.Pin(pinAt, pinAt.Add(time.Second), PinInvestigation, "problem")
+	pc.Pin(pinAt, pinAt.Add(time.Second), PinInvestigation, "problem", "")
 
 	capture(t, pc, 100, 1000, pinAt.Add(500*time.Millisecond))
 	writeSegments(t, pc, 200, 8, testEpoch.Add(2*time.Hour))
@@ -387,7 +988,8 @@ func TestRingSegmentOnDiskIsValidMidCapture(t *testing.T) {
 	}
 }
 
-// A failed write is cut back to the last whole record.
+// A failed write is cut back to the last whole record, and what it was to write
+// is there to try again.
 func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.pcap")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -400,11 +1002,11 @@ func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	_, _ = b.Write([]byte("lost"))
+	_, _ = b.Write([]byte("next"))
 	if err := b.commit(f); err == nil {
 		t.Fatal("commit to a closed file succeeded")
 	}
-	if b.size() != 0 || b.committed != 5 {
+	if b.size() != 4 || b.committed != 5 {
 		t.Fatalf("after failure: %d buffered, %d committed", b.size(), b.committed)
 	}
 	if data, _ := os.ReadFile(path); string(data) != "whole" {
@@ -412,11 +1014,154 @@ func TestRecordBatchCommitFailureKeepsRecordBoundary(t *testing.T) {
 	}
 }
 
+// After a write that failed partway, the torn record is cut off the open
+// segment. Windows refuses that on a file opened for appending.
+func TestOpenSegmentCanBeCutBack(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 1 << 30})
+	capture(t, pc, 1, 100, testEpoch)
+	paths, err := pc.Sync()
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("Sync = %v, %v", paths, err)
+	}
+	if err := pc.file.Truncate(pc.batch.committed); err != nil {
+		t.Errorf("the open segment cannot be cut back: %v", err)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// blockRemoval makes path impossible to delete, as a file is on Windows
+// while another program reads it. The returned function ends that.
+func blockRemoval(t *testing.T, path string) (unblock func()) {
+	t.Helper()
+	aside := path + ".aside"
+	if err := os.Rename(path, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "in-use"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(aside, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A segment that cannot be deleted is still on disk: the ring keeps it in
+// its budget and its index, deletes the next oldest in its place, and
+// deletes it once it can. It used to be counted as evicted, and nothing
+// looked at it again until the next run.
+func TestRingKeepsASegmentItCannotDelete(t *testing.T) {
+	dir := t.TempDir()
+	const budget = 4
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(budget), PinnedBudgetBytes: 1})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	writeSegments(t, pc, 0, 3, testEpoch)
+	var unblock []func()
+	for seq := 1; seq <= 2; seq++ {
+		unblock = append(unblock, blockRemoval(t, pc.ring.segmentPath(seq)))
+	}
+	numbers := func(files []string) string {
+		var names []string
+		for _, f := range files {
+			names = append(names, strings.TrimSuffix(f[len(f)-7:], ".pcap"))
+		}
+		return strings.Join(names, " ")
+	}
+	indexed := func() string {
+		var files []string
+		for _, seg := range mustIndex(t, pc).Segments {
+			files = append(files, seg.File)
+		}
+		return numbers(files)
+	}
+
+	writeSegments(t, pc, 3, 6, testEpoch.Add(time.Hour))
+	maintain(t, pc)
+	const want = "01 02 08 09"
+	if on := numbers(segmentFiles(t, dir)); on != want || indexed() != want {
+		t.Errorf("on disk %s, in the index %s; want the two that are stuck and the newest: %s", on, indexed(), want)
+	}
+	if got := pc.RingSummary(); got.Segments != budget || got.Evicted != 9-budget {
+		t.Errorf("summary: %d segments, %d evicted", got.Segments, got.Evicted)
+	}
+
+	for _, do := range unblock {
+		do()
+	}
+	writeSegments(t, pc, 9, 2, testEpoch.Add(2*time.Hour))
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if on := numbers(segmentFiles(t, dir)); on != "08 09 10 11" || indexed() != on {
+		t.Errorf("on disk %s, in the index %s, after all could be deleted; want the newest %d", on, indexed(), budget)
+	}
+	if got := pc.RingSummary().Evicted; got != 11-budget {
+		t.Errorf("%d segments evicted, want %d", got, 11-budget)
+	}
+}
+
+// An index that could not be written, on a full disk or while another
+// program on Windows was reading it, is written at the next maintenance. It
+// used to wait for the next change to the ring, or for half an hour.
+func TestRingWritesAFailedIndexAgain(t *testing.T) {
+	dir := t.TempDir()
+	const budget = 5
+	rot := RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(budget), PinnedBudgetBytes: 1}
+	earlier := startRing(t, dir, rot)
+	writeSegments(t, earlier, 0, 3, testEpoch)
+	if err := earlier.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	pc := startRing(t, dir, rot)
+	defer func() { _ = pc.Stop() }()
+	pc.ring.stopMaintenance(true) // it is done here instead
+	maintain(t, pc)
+
+	indexes := []string{earlier.RingSummary().IndexPath, pc.RingSummary().IndexPath}
+	var unblock []func()
+	for _, path := range indexes {
+		unblock = append(unblock, blockRemoval(t, path))
+	}
+	writeSegments(t, pc, 3, 4, testEpoch.Add(time.Hour))
+	if err := pc.ring.maintain(false); err == nil {
+		t.Error("an index that could not be written is not reported")
+	}
+	for _, do := range unblock {
+		do()
+	}
+	maintain(t, pc)
+
+	var listed, onDisk []string
+	for _, path := range indexes {
+		idx, err := ReadRingIndex(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, seg := range idx.Segments {
+			listed = append(listed, filepath.Base(seg.File))
+		}
+	}
+	for _, path := range segmentFiles(t, dir) {
+		onDisk = append(onDisk, filepath.Base(path))
+	}
+	slices.Sort(listed)
+	slices.Sort(onDisk)
+	if len(onDisk) != budget || !slices.Equal(listed, onDisk) {
+		t.Errorf("in the indexes:\n%s\non disk:\n%s\nwant the same %d", strings.Join(listed, "\n"), strings.Join(onDisk, "\n"), budget)
+	}
+}
+
 // Packets captured concurrently while segments roll over, the periodic
 // sync runs and pins arrive are all written exactly once.
 func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 	dir := t.TempDir()
-	pc := startRing(t, dir, RotationConfig{SegmentBytes: 16 << 10, BudgetBytes: 1 << 30})
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 16 << 10, BudgetBytes: 32 << 20})
 	const writers, perWriter = 8, 3000
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {
@@ -444,7 +1189,7 @@ func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 			default:
 			}
 			pc.syncRing(time.Now())
-			pc.Pin(time.Now().Add(-time.Millisecond), time.Now(), PinLoss, "test")
+			pc.Pin(time.Now().Add(-time.Millisecond), time.Now(), PinLoss, "test", "")
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -484,7 +1229,7 @@ func TestRingConcurrentWritesLoseNothing(t *testing.T) {
 // prefixes and symlinks are left alone.
 func TestRingAdoptsEarlierRuns(t *testing.T) {
 	dir := t.TempDir()
-	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: 6 * testSegBytes, PinnedBudgetBytes: 2 * testSegBytes}
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(6), PinnedBudgetBytes: 2 * testSegBytes}
 
 	for i := 0; i < 5; i++ {
 		writeAgedFile(t, filepath.Join(dir, fmt.Sprintf("netsplain_server_%d.pcap", 1000+i)), 100, time.Duration(10-i)*time.Hour)
@@ -494,13 +1239,13 @@ func TestRingAdoptsEarlierRuns(t *testing.T) {
 
 	first := startRing(t, dir, rot)
 	writeSegments(t, first, 0, 3, testEpoch)
-	first.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "trial")
+	first.Pin(testEpoch.Add(10*time.Second), testEpoch.Add(10*time.Second), PinInvestigation, "trial", "")
 	if err := first.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	firstIdx := mustIndex(t, first)
 
-	live := startRing(t, dir, RotationConfig{Prefix: rot.Prefix, SegmentBytes: 1500, BudgetBytes: 1 << 30})
+	live := startRing(t, dir, RotationConfig{Prefix: rot.Prefix, SegmentBytes: 1500, BudgetBytes: 1 << 20})
 	writeSegments(t, live, 500, 2, testEpoch.Add(30*time.Minute))
 	liveSum := live.RingSummary()
 
@@ -572,7 +1317,7 @@ func TestRingAdoptsAbandonedSets(t *testing.T) {
 	crashed := filepath.Join(dir, prefix+"20000101T000000Z-1"+indexSuffix)
 	seg := filepath.Join(dir, prefix+"20000101T000000Z-1_000001.pcap")
 	writeAgedFile(t, seg, 2000, 48*time.Hour)
-	if err := writeIndexFile(crashed, RingIndex{Version: 1, Set: prefix + "20000101T000000Z-1", PID: os.Getpid(),
+	if _, err := writeIndexFile(crashed, RingIndex{Version: 1, Set: prefix + "20000101T000000Z-1", PID: os.Getpid(),
 		Segments: []IndexSegment{{File: filepath.Base(seg), Seq: 1, Bytes: 2000, Packets: 1, Open: true}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -581,11 +1326,11 @@ func TestRingAdoptsAbandonedSets(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := filepath.Join(dir, prefix+"20000102T000000Z-2"+indexSuffix)
-	if err := writeIndexFile(empty, RingIndex{Version: 1, Closed: true}); err != nil {
+	if _, err := writeIndexFile(empty, RingIndex{Version: 1, Closed: true}); err != nil {
 		t.Fatal(err)
 	}
 
-	pc := startRing(t, dir, RotationConfig{Prefix: prefix, SegmentBytes: 1500, BudgetBytes: 2 * testSegBytes})
+	pc := startRing(t, dir, RotationConfig{Prefix: prefix, SegmentBytes: 1500, BudgetBytes: ringOf(2)})
 	writeSegments(t, pc, 0, 2, testEpoch)
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
@@ -598,6 +1343,531 @@ func TestRingAdoptsAbandonedSets(t *testing.T) {
 	}
 	if _, err := os.Stat(empty); !os.IsNotExist(err) {
 		t.Errorf("index of an empty set not removed: %v", err)
+	}
+}
+
+// kill ends a run without its doing, as when its host crashes: the system
+// closes the files of a process that ends.
+func kill(t *testing.T, pc *PacketCapture) {
+	t.Helper()
+	pc.ring.stopMaintenance(true)
+	for _, f := range []*os.File{pc.ring.lock, pc.file} {
+		if f == nil {
+			continue
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A run that has crashed counts in the budget of the next one, whatever it or
+// those before it left behind.
+func TestRingAdoptsWhatACrashLeaves(t *testing.T) {
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(4)}
+	for _, tt := range []struct {
+		what  string
+		after func(t *testing.T, dir, index string)
+	}{
+		{"it crashed", func(*testing.T, string, string) {}},
+		{"the next one crashed before it wrote anything", func(t *testing.T, dir, _ string) {
+			next := startRing(t, dir, rot)
+			if got := next.RingSummary().Earlier; got != 3 {
+				t.Errorf("the next run has %d earlier segments, want 3", got)
+			}
+			kill(t, next)
+		}},
+		{"its index was lost with the power", func(t *testing.T, _, index string) {
+			if err := os.Truncate(index, 0); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"its index was deleted", func(t *testing.T, _, index string) {
+			if err := os.Remove(index); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.what, func(t *testing.T) {
+			dir := t.TempDir()
+			crashed := startRing(t, dir, rot)
+			writeSegments(t, crashed, 0, 3, testEpoch.Add(-time.Hour))
+			crashed.ring.stopMaintenance(true)
+			maintain(t, crashed)
+			kill(t, crashed)
+			tt.after(t, dir, crashed.RingSummary().IndexPath)
+
+			last := startRing(t, dir, rot)
+			if got := last.RingSummary().Earlier; got != 3 {
+				t.Errorf("%d earlier segments, want 3", got)
+			}
+			last.ring.stopMaintenance(true) // it is done here instead
+			maintain(t, last)
+			if locks, _ := filepath.Glob(filepath.Join(dir, "*"+lockSuffix)); len(locks) != 1 {
+				t.Errorf("lock files %v, want that of the last run only", locks)
+			}
+			writeSegments(t, last, 100, 4, testEpoch.Add(time.Hour))
+			if err := last.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(segmentFiles(t, dir)); n != 4 {
+				t.Errorf("%d segments on disk, want the budget's 4", n)
+			}
+			if left, _ := filepath.Glob(filepath.Join(dir, "*"+lockSuffix)); len(left) != 0 {
+				t.Errorf("left behind: %v", left)
+			}
+			if indexes, _ := filepath.Glob(filepath.Join(dir, "*"+indexSuffix)); len(indexes) != 1 {
+				t.Errorf("%d indexes, want that of the last run only: %v", len(indexes), indexes)
+			}
+		})
+	}
+}
+
+// A lock file with nothing else is that of a capture that is starting, or of
+// one that got no further.
+func TestRingRemovesOldLocksWithNothingElse(t *testing.T) {
+	dir := t.TempDir()
+	const prefix = "netsplain_server_"
+	old := filepath.Join(dir, prefix+"20000101T000000Z-1"+lockSuffix)
+	writeAgedFile(t, old, 0, 2*staleSetAge)
+	starting, err := os.Create(filepath.Join(dir, prefix+"20000101T000000Z-2"+lockSuffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer starting.Close()
+	if err := startRing(t, dir, RotationConfig{Prefix: prefix}).Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*")); !slices.Equal(left, []string{starting.Name()}) {
+		t.Errorf("left behind: %v, want the lock file of the capture that is starting", left)
+	}
+}
+
+// An index that cannot be read, and has no lock file, can be that of a running
+// capture of another version.
+func TestRingLeavesANewIndexItCannotRead(t *testing.T) {
+	const prefix = "netsplain_server_"
+	const set = prefix + "20000101T000000Z-1"
+	for _, tt := range []struct {
+		what string
+		age  time.Duration
+		mine int
+	}{
+		{"written now", 0, 0},
+		{"written long ago", 2 * staleSetAge, 1},
+	} {
+		t.Run(tt.what, func(t *testing.T) {
+			dir := t.TempDir()
+			index := filepath.Join(dir, set+indexSuffix)
+			writeAgedFile(t, index, 10, tt.age)
+			writeAgedFile(t, filepath.Join(dir, set+"_000001.pcap"), 100, tt.age)
+			pc := startRing(t, dir, RotationConfig{Prefix: prefix})
+			if got := pc.RingSummary().Earlier; got != tt.mine {
+				t.Errorf("%d earlier segments, want %d", got, tt.mine)
+			}
+			if err := pc.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(index); os.IsNotExist(err) != (tt.mine == 1) {
+				t.Errorf("its index afterwards: %v", err)
+			}
+		})
+	}
+}
+
+// A capture that goes on without its index still holds its lock, and its
+// segments are left alone.
+func TestRingLeavesARunningCaptureWithoutItsIndex(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(4)}
+	running := startRing(t, dir, rot)
+	writeSegments(t, running, 0, 4, testEpoch.Add(-time.Hour))
+	running.ring.stopMaintenance(true)
+	if err := os.Remove(running.RingSummary().IndexPath); err != nil {
+		t.Fatal(err)
+	}
+	other := startRing(t, dir, rot)
+	if got := other.RingSummary().Earlier; got != 0 {
+		t.Errorf("%d segments of the running capture were adopted", got)
+	}
+	writeSegments(t, other, 100, 4, testEpoch)
+	if err := other.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(mustIndex(t, running).Segments); got != 4 || len(segmentFiles(t, dir)) != 8 {
+		t.Errorf("the running capture has %d segments, and there are %d; want its 4 and 8", got, len(segmentFiles(t, dir)))
+	}
+}
+
+// A capture can stop between another one's look at the directory and at its
+// index. It has more segments then than the look showed.
+func TestRingAdoptsWhatCameAfterTheListing(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(10)}
+	stopping := startRing(t, dir, rot)
+	set := stopping.ring.setID
+	other := startRing(t, dir, rot)
+	writeSegments(t, stopping, 0, 3, testEpoch)
+	stopping.Pin(testEpoch, testEpoch, PinInvestigation, "trial", "")
+	if err := stopping.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	other.ring.mu.Lock()
+	other.ring.adoptSet(set, []string{set + indexSuffix, set + lockSuffix, set + "_000001.pcap"}, time.Now())
+	other.ring.mu.Unlock()
+	if err := other.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := other.RingSummary().Earlier; got != 3 {
+		t.Errorf("%d segments adopted, want 3", got)
+	}
+	if segs := mustIndex(t, stopping).Segments; len(segs) != 3 || segs[0].Pinned != "investigation" {
+		t.Errorf("its index afterwards: %+v, want 3 segments with the first pinned", segs)
+	}
+}
+
+// Two captures that start together adopt the same earlier set, and each writes
+// its index when it deletes from it.
+func TestRingsThatAdoptTheSameSet(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(4)}
+	earlier := startRing(t, dir, rot)
+	writeSegments(t, earlier, 0, 4, testEpoch.Add(-time.Hour))
+	if err := earlier.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	first, second := startRing(t, dir, rot), startRing(t, dir, rot)
+	for i, pc := range []*PacketCapture{first, second} {
+		writeSegments(t, pc, 100+100*i, 3-i, testEpoch) // the first needs more room
+		if err := pc.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segs := mustIndex(t, earlier).Segments
+	for _, s := range segs {
+		if _, err := os.Stat(filepath.Join(dir, s.File)); err != nil {
+			t.Errorf("the earlier set's index has %d segments, one of which is gone: %v", len(segs), err)
+		}
+	}
+	if len(segs) == 0 {
+		t.Error("the earlier set has no segments left, want the newest")
+	}
+}
+
+// What earlier runs left is deleted by age, also where they ran side by side.
+func TestRingDeletesEarlierRunsByAge(t *testing.T) {
+	dir := t.TempDir()
+	wide := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(20)}
+	a, b := startRing(t, dir, wide), startRing(t, dir, wide)
+	for i, pc := range []*PacketCapture{a, b, a, b, a, b} {
+		writeSegments(t, pc, i, 1, testEpoch.Add(time.Duration(i-10)*time.Minute))
+	}
+	for _, pc := range []*PacketCapture{a, b} {
+		if err := pc.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	narrow := wide
+	narrow.BudgetBytes = ringOf(3)
+	last := startRing(t, dir, narrow)
+	writeSegments(t, last, 100, 1, testEpoch)
+	if err := last.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	var got []uint32
+	for _, path := range segmentFiles(t, dir) {
+		ids, _ := readPcap(t, path)
+		got = append(got, ids...)
+	}
+	slices.Sort(got)
+	if want := []uint32{4, 5, 100}; !slices.Equal(got, want) {
+		t.Errorf("packets %v are left, want the newest %v", got, want)
+	}
+}
+
+// Whoever finds an index can ask whether its capture runs: the lock is there
+// first.
+func TestRingHasItsLockBeforeItsIndex(t *testing.T) {
+	dir := t.TempDir()
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			indexes, _ := filepath.Glob(filepath.Join(dir, "*"+indexSuffix))
+			for _, index := range indexes[max(0, len(indexes)-3):] {
+				if held, known := fileIsHeld(lockPath(index)); !held {
+					t.Errorf("%s is there, and its lock says held %v, known %v", filepath.Base(index), held, known)
+					return
+				}
+			}
+		}
+	}()
+	var rings []*segmentRing
+	for range 200 {
+		ring, err := openSegmentRing(RotationConfig{Dir: dir, Prefix: "netsplain_server_"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rings = append(rings, ring)
+	}
+	close(stop)
+	<-stopped
+	for _, ring := range rings {
+		ring.releaseLock(true)
+	}
+}
+
+// Captures that start together do not take each other for earlier ones. It takes
+// many of them, each on a thread of its own, to find one between two steps of its
+// start.
+func TestRingsThatStartTogether(t *testing.T) {
+	const together = 16
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(together))
+	began := time.Now()
+	for round := 0; round < 300 && time.Since(began) < 5*time.Second; round++ {
+		rot := RotationConfig{Dir: t.TempDir(), Prefix: "netsplain_server_"}
+		rings := make([]*segmentRing, together)
+		begin := make(chan struct{})
+		var starting sync.WaitGroup
+		for i := range rings {
+			starting.Go(func() {
+				<-begin
+				ring, err := openSegmentRing(rot)
+				if err != nil {
+					t.Error(err)
+				}
+				rings[i] = ring
+			})
+		}
+		close(begin)
+		starting.Wait()
+		if t.Failed() {
+			return
+		}
+		for _, ring := range rings {
+			if len(ring.foreign) > 0 {
+				t.Errorf("a capture has adopted %d that run", len(ring.foreign))
+			}
+			if _, err := ReadRingIndex(ring.indexPath); err != nil {
+				t.Errorf("a capture that runs has lost its index: %v", err)
+			}
+		}
+		for _, ring := range rings {
+			ring.releaseLock(true)
+		}
+	}
+}
+
+// Captures end while others look for what earlier runs left, which do not go by
+// an index from before the end, nor warn of one that has gone since.
+func TestRingsThatEndWhileOthersStart(t *testing.T) {
+	logTo(t, onLog(func(line string) { t.Errorf("logged: %s", line) }))
+	cfg := RotationConfig{Dir: t.TempDir(), Prefix: "netsplain_server_"}.normalized()
+	stop := make(chan struct{})
+	var looking sync.WaitGroup
+	for range 4 {
+		looking.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				r := &segmentRing{cfg: cfg}
+				if r.adoptEarlier(); len(r.foreign) > 0 {
+					t.Error("a capture was adopted while it ran")
+					return
+				}
+			}
+		})
+	}
+	for began := time.Now(); time.Since(began) < 300*time.Millisecond && !t.Failed(); {
+		r := &segmentRing{cfg: cfg, now: time.Now, started: time.Now()}
+		if err := r.createSet(); err != nil {
+			t.Error(err)
+		}
+		if err := r.maintain(true); err != nil {
+			t.Errorf("the index of a capture went away while it ran: %v", err)
+		}
+	}
+	close(stop)
+	looking.Wait()
+}
+
+// A clean-up of old files, or whoever deletes the directory of a capture that
+// runs, takes the lock file along. It is made again with the index.
+func TestRingMakesItsLockAgain(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "captures")
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(4)}
+	running := startRing(t, dir, rot)
+	running.ring.stopMaintenance(true) // it is done here instead
+	path := lockPath(running.RingSummary().IndexPath)
+	aside := filepath.Join(dir, "aside")
+	if err := os.Rename(path, aside); err != nil {
+		_ = running.Stop() // the directory cannot be removed either while it runs
+		t.Skipf("a file that is open cannot go away here: %v", err)
+	}
+	writeSegments(t, running, 0, 2, testEpoch)
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.ring.maintain(false); err == nil {
+		t.Error("the index was written without its directory")
+	}
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	maintain(t, running)
+	if held, known := fileIsHeld(path); !held {
+		t.Errorf("the lock says held %v, known %v, once the index has been written", held, known)
+	}
+	if held, _ := fileIsHeld(aside); held {
+		t.Error("the file that was the lock is still held")
+	}
+	if err := running.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the lock file is there after the stop (%v)", err)
+	}
+}
+
+// Whoever asks while the lock file is made again finds none, or one that is held.
+func TestRingHoldsTheLockThatItMakesAgain(t *testing.T) {
+	ring, err := openSegmentRing(RotationConfig{Dir: t.TempDir(), Prefix: "netsplain_server_"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { ring.releaseLock(true) }()
+	path := lockPath(ring.indexPath)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	var asked atomic.Int64
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if held, known := fileIsHeld(path); known && !held {
+				t.Error("the lock file is there, and nobody holds it")
+				return
+			}
+			asked.Add(1)
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	for range 300 {
+		if err := os.Remove(path); err != nil {
+			t.Skipf("a file that is open cannot go away here: %v", err)
+		}
+		for before := asked.Load(); asked.Load() < before+2 && !t.Failed(); {
+			runtime.Gosched() // someone can still be looking at the old file
+		}
+		if ring.renewLock(); t.Failed() {
+			return
+		}
+	}
+}
+
+// The analysis takes the segments before the first number for deleted ones. A
+// number is used once its segment is there, or when its name is taken.
+func TestRingNumbersItsSegments(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "captures")
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10)})
+	pc.ring.stopMaintenance(true)
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		_ = pc.Stop() // it cannot be removed either while the capture runs
+		t.Skipf("the directory of an open file cannot go away here: %v", err)
+	}
+	capture(t, pc, 1, 1000, testEpoch)
+	for range 5 {
+		if _, err := pc.Sync(); err == nil {
+			t.Fatal("writing without the directory did not fail")
+		}
+	}
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, seq := range []int{2, 3} {
+		if err := os.WriteFile(pc.ring.segmentPath(seq), []byte("another's"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capture(t, pc, 2, 1000, testEpoch.Add(time.Second))
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, s := range mustIndex(t, pc).Segments {
+		got = append(got, s.Seq)
+	}
+	if want := []int{1, 4}; !slices.Equal(got, want) {
+		t.Errorf("segments %v, want %v", got, want)
+	}
+	for _, seq := range []int{2, 3} {
+		if data, err := os.ReadFile(pc.ring.segmentPath(seq)); string(data) != "another's" {
+			t.Errorf("the file that had the name of segment %d has %q now (%v)", seq, data, err)
+		}
+	}
+}
+
+// A server in a container has the same process number at every start. What a
+// killed one leaves behind is adopted at once all the same, and what one that
+// still runs has written is left alone.
+func TestRingTellsADeadRunFromALiveOne(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: ringOf(4)}
+	killed := startRing(t, dir, rot)
+	writeSegments(t, killed, 0, 3, testEpoch.Add(-time.Hour))
+	killed.ring.stopMaintenance(true)
+	maintain(t, killed)
+	index := killed.RingSummary().IndexPath
+	if idx := mustIndex(t, killed); idx.PID != os.Getpid() || idx.Closed || !idx.Segments[2].Open {
+		t.Fatalf("not the index of a run in progress: %+v", idx)
+	}
+
+	other := startRing(t, dir, rot)
+	if got := other.RingSummary().Earlier; got != 0 {
+		t.Errorf("%d segments of a run in progress were adopted", got)
+	}
+	if err := other.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	kill(t, killed)
+	next := startRing(t, dir, rot)
+	if got := next.RingSummary().Earlier; got != 3 {
+		t.Errorf("%d segments of the killed run were adopted, want 3", got)
+	}
+	next.ring.stopMaintenance(true)
+	maintain(t, next)
+	idx, err := ReadRingIndex(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := idx.Segments[len(idx.Segments)-1]
+	if info, err := os.Stat(filepath.Join(dir, last.File)); err != nil || !idx.Closed || last.Open || !last.LastPacket.Equal(info.ModTime()) {
+		t.Errorf("its index now: closed %v, last segment %+v; want that closed and to have grown until its file was last written (%v, %v)", idx.Closed, last, info.ModTime(), err)
+	}
+	writeSegments(t, next, 100, 4, testEpoch.Add(time.Hour))
+	if err := next.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(segmentFiles(t, dir)); n != 4 {
+		t.Errorf("%d segments on disk, want the budget's 4", n)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*"+lockSuffix)); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }
 
@@ -630,7 +1900,137 @@ func TestRotationNamesAndDefaults(t *testing.T) {
 	if c.SegmentBytes != minSegmentBytes || c.BudgetBytes != 2*minSegmentBytes || c.PinnedBudgetBytes != minSegmentBytes || c.RotateInterval <= 0 || c.Dir == "" {
 		t.Errorf("normalized %+v", c)
 	}
+	// A budget of very many segments takes larger ones, so that maxSegments
+	// does not hold the ring below it.
+	if c := (RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 100 << 30}).normalized(); c.BudgetBytes != 100<<30 || c.BudgetBytes/c.SegmentBytes > maxSegments/2 {
+		t.Errorf("a 100 GB ring of 1 MB segments: %+v", c)
+	}
+	if c := (RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 1 << 30}).normalized(); c.SegmentBytes != 1<<20 {
+		t.Errorf("a 1 GB ring of 1 MB segments: %+v", c)
+	}
 	if d := DefaultServerRotation().normalized(); d != (RotationConfig{Dir: os.TempDir(), Prefix: "netsplain_server_", SegmentBytes: 32 << 20, BudgetBytes: 256 << 20, PinnedBudgetBytes: 128 << 20, RotateInterval: 5 * time.Minute}) {
 		t.Errorf("server defaults changed by normalization: %+v", d)
+	}
+}
+
+// A capture that sees a packet now and then closes tiny segments for months
+// without coming near its budget in bytes. Their number is bounded too: the
+// oldest go first, pins stay, and the index can be read back. Of the pins, the
+// client with the most loses its oldest.
+func TestRingBoundsTheNumberOfSegments(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 256 << 20, RotateInterval: time.Minute})
+	const written = maxSegments + 100
+	at := func(i int) time.Time { return testEpoch.Add(time.Duration(i) * time.Minute) }
+	pc.Pin(at(5), at(5), PinInvestigation, "trial", "")
+	pc.Pin(at(7), at(7), PinLoss, "loss", "a")
+	// More loss pins than may be kept, all of them newer.
+	pc.Pin(at(1000), at(1000+maxSegments/2), PinLoss, "loss", "b")
+	for i := range written {
+		capture(t, pc, uint32(i), 60, at(i))
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	if files := segmentFiles(t, dir); len(files) != maxSegments {
+		t.Fatalf("%d segments left of %d, want the bound of %d", len(files), written, maxSegments)
+	}
+	segs := mustIndex(t, pc).Segments
+	if len(segs) != maxSegments {
+		t.Fatalf("the index lists %d segments, want %d", len(segs), maxSegments)
+	}
+	if segs[0].Seq != 6 || segs[0].Pinned != "investigation" {
+		t.Errorf("oldest segment %d is pinned %q, want segment 6 with its investigation pin", segs[0].Seq, segs[0].Pinned)
+	}
+	if segs[1].Seq != 8 || segs[1].Pinned != "loss" {
+		t.Errorf("segment %d is next and pinned %q, want 8 with the only pin of a client", segs[1].Seq, segs[1].Pinned)
+	}
+	if segs[2].Seq != 103 || segs[len(segs)-1].Seq != written {
+		t.Errorf("then segments %d to %d, want 103 to %d: the oldest go first", segs[2].Seq, segs[len(segs)-1].Seq, written)
+	}
+	pins := 0
+	for _, s := range segs {
+		if s.Pinned != "" {
+			pins++
+		}
+	}
+	if pins != maxSegments/2 {
+		t.Errorf("%d segments pinned, want the bound of %d", pins, maxSegments/2)
+	}
+}
+
+// The pins of an earlier run hold whatever the size of its index: the one
+// this test writes is larger than earlier versions could read back.
+func TestRingAdoptsALargeIndex(t *testing.T) {
+	dir := t.TempDir()
+	const prefix = "netsplain_server_"
+	const set = prefix + "20000101T000000Z-1"
+	const listed = 40_000
+	idx := RingIndex{Version: ringIndexVersion, Set: set, Prefix: prefix, Closed: true}
+	for i := range listed {
+		s := IndexSegment{File: fmt.Sprintf("%s_%06d.pcap", set, i+1), Seq: i + 1, FirstPacket: testEpoch, LastPacket: testEpoch, Bytes: 100, Packets: 1}
+		if i == listed-1 {
+			s.Pinned, s.PinReason = "investigation", "trial"
+		}
+		idx.Segments = append(idx.Segments, s)
+	}
+	indexPath := filepath.Join(dir, set+indexSuffix)
+	if _, err := writeIndexFile(indexPath, idx); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(indexPath); err != nil || info.Size() <= 8<<20 {
+		t.Fatalf("the index has %d bytes (%v), too few to prove anything", info.Size(), err)
+	}
+	old := time.Now().Add(-2 * staleSetAge)
+	if err := os.Chtimes(indexPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	last := filepath.Join(dir, idx.Segments[listed-1].File)
+	for _, f := range []string{filepath.Join(dir, idx.Segments[0].File), last} {
+		writeAgedFile(t, f, 100, 2*staleSetAge)
+	}
+
+	pc := startRing(t, dir, RotationConfig{Prefix: prefix, SegmentBytes: 1500, BudgetBytes: ringOf(2)})
+	writeSegments(t, pc, 0, 5, testEpoch.Add(time.Hour))
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(last); err != nil {
+		t.Errorf("the pinned segment of the earlier run was not kept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, idx.Segments[0].File)); !os.IsNotExist(err) {
+		t.Errorf("its unpinned segment was kept over the budget: %v", err)
+	}
+	after, err := ReadRingIndex(indexPath)
+	if err != nil || len(after.Segments) != 1 || after.Segments[0].Pinned != "investigation" {
+		t.Errorf("its index afterwards: %+v, %v; want the one pinned segment", after, err)
+	}
+}
+
+// The largest index a ring writes can be read back, with the longest file
+// names and generous reasons.
+func TestFullIndexCanBeReadBack(t *testing.T) {
+	segs := make([]*segment, maxSegments)
+	why := strings.Repeat("why ", 1000)
+	for i := range segs {
+		segs[i] = &segment{path: strings.Repeat("n", 255), seq: i, first: testEpoch, last: testEpoch, bytes: 1 << 40, packets: 1 << 40}
+		segs[i].pins[PinLoss], segs[i].pins[PinInvestigation] = []pinned{{reason: why}}, []pinned{{reason: why}}
+	}
+	path := filepath.Join(t.TempDir(), "full"+indexSuffix)
+	if _, err := writeIndexFile(path, RingIndex{Segments: indexSegments(segs)}); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ReadRingIndex(path)
+	if err != nil || len(idx.Segments) != maxSegments {
+		t.Fatalf("read back %v", err)
+	}
+
+	// An index over the limit is an error that says so, not a short one.
+	if err := os.Truncate(path, maxIndexBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRingIndex(path); err == nil || !strings.Contains(err.Error(), "64 MB") {
+		t.Errorf("an index over the limit: %v", err)
 	}
 }

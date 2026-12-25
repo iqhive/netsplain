@@ -158,3 +158,36 @@ func TestCapturePacketAfterStopIsRejected(t *testing.T) {
 			beforePackets, beforeBytes, afterPackets, afterBytes)
 	}
 }
+
+// GetStats must count what was captured since Start also while the capture
+// runs, whether or not the packets have left the ring buffer.
+func TestGetStatsWhileActive(t *testing.T) {
+	pc, err := NewPacketCapture(CaptureConfig{
+		OutputFile:     filepath.Join(t.TempDir(), "active.pcap"),
+		RingBufferSize: 2000,
+		MaxFileSize:    10 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 5500; i++ {
+		if err := pc.CapturePacket(make([]byte, 64), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		// The buffer is written out and emptied every 1000 packets.
+		if i%250 == 0 {
+			if got, _ := pc.GetStats(); got != i {
+				t.Errorf("GetStats after %d packets counts %d", i, got)
+			}
+		}
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := pc.GetStats(); got != 5500 {
+		t.Errorf("GetStats after Stop counts %d packets, want 5500", got)
+	}
+}

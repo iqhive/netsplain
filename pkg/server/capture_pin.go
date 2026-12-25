@@ -27,7 +27,7 @@ func (s *Server) pinConnCapture(d *connDiag, trial bool) {
 	if class == pcap.PinNone {
 		return
 	}
-	capture.Pin(d.start, time.Now(), class, fmt.Sprintf("%s from %s", why, d.clientAddr))
+	capture.Pin(d.start, time.Now(), class, fmt.Sprintf("%s from %s", why, d.clientAddr), "")
 }
 
 // captureInterest decides whether a connection's capture is worth keeping

@@ -4,6 +4,7 @@ package pcap
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -81,8 +82,8 @@ func TestFilterNeedsLoopback(t *testing.T) {
 		{"port 1271", false},
 	}
 	for _, tc := range cases {
-		if got := filterNeedsLoopback(tc.filter); got != tc.want {
-			t.Errorf("filterNeedsLoopback(%q) = %v, want %v", tc.filter, got, tc.want)
+		if got := FilterNeedsLoopback(tc.filter); got != tc.want {
+			t.Errorf("FilterNeedsLoopback(%q) = %v, want %v", tc.filter, got, tc.want)
 		}
 	}
 }
@@ -112,6 +113,10 @@ func TestLiveCaptureStopWithoutStart(t *testing.T) {
 	if lc.IsActive() {
 		t.Error("capture reported active after StopLiveCapture")
 	}
+	// Nothing would stop it a second time.
+	if err := lc.StartLiveCapture(); err == nil || !strings.Contains(err.Error(), "stopped") {
+		t.Errorf("starting a stopped capture: %v, want a refusal", err)
+	}
 }
 
 // Sync waits for the kernel to hand over packets that arrived before it
@@ -119,27 +124,29 @@ func TestLiveCaptureStopWithoutStart(t *testing.T) {
 // a read timeout on a quiet link. Without the wait the post-run analysis
 // missed the last datagrams of a UDP download.
 func TestLiveCaptureSyncAwaitsDelivery(t *testing.T) {
-	lc := &LiveCapture{loopDone: make(chan struct{})}
+	busy, quiet := &tap{done: make(chan struct{})}, &tap{done: make(chan struct{})}
+	lc := &LiveCapture{taps: []*tap{busy, quiet}}
 
 	since := time.Now()
+	busy.lastPacketNs.Store(since.Add(time.Millisecond).UnixNano())
+	start := time.Now()
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		lc.lastPacketNs.Store(since.Add(time.Millisecond).UnixNano())
+		quiet.lastPacketNs.Store(since.Add(time.Millisecond).UnixNano())
 	}()
-	start := time.Now()
 	lc.awaitDelivery(since, time.Minute)
-	if waited := time.Since(start); waited > 10*time.Second {
-		t.Fatalf("awaitDelivery waited %v after a newer packet was recorded", waited)
+	if waited := time.Since(start); waited < 20*time.Millisecond || waited > 10*time.Second {
+		t.Fatalf("awaitDelivery returned after %v, want once both interfaces recorded a newer packet", waited)
 	}
 
-	lc.lastPacketNs.Store(since.Add(-time.Millisecond).UnixNano())
+	quiet.lastPacketNs.Store(since.Add(-time.Millisecond).UnixNano())
 	start = time.Now()
 	lc.awaitDelivery(since, 60*time.Millisecond)
 	if waited := time.Since(start); waited < 60*time.Millisecond {
 		t.Fatalf("awaitDelivery returned after %v with no packet newer than the call", waited)
 	}
 
-	close(lc.loopDone)
+	close(quiet.done)
 	start = time.Now()
 	lc.awaitDelivery(since, time.Minute)
 	if waited := time.Since(start); waited > 10*time.Second {

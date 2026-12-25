@@ -178,3 +178,31 @@ func filterHost(addr string) string {
 	}
 	return ip.String()
 }
+
+// FilterNeedsLoopback reports whether a BPF filter targets the loopback
+// interface: it names "localhost" or has a "host <addr>" clause whose address
+// is a loopback address (127.0.0.0/8 or ::1). Matching is done on parsed
+// addresses, not substrings, so an IPv6 host such as 2001:db8::1 (which
+// contains "::1") is not mistaken for loopback.
+func FilterNeedsLoopback(filter string) bool {
+	if filter == "" {
+		return false
+	}
+	tokens := strings.FieldsFunc(filter, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '(' || r == ')'
+	})
+	for i, tok := range tokens {
+		switch strings.ToLower(tok) {
+		case "localhost":
+			return true
+		case "host":
+			if i+1 >= len(tokens) {
+				continue
+			}
+			if ip := net.ParseIP(tokens[i+1]); ip != nil && ip.IsLoopback() {
+				return true
+			}
+		}
+	}
+	return false
+}

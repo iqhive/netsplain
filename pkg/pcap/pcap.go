@@ -1,7 +1,9 @@
 package pcap
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	"github.com/iqhive/iqlog"
 )
 
 type CaptureConfig struct {
@@ -18,8 +21,13 @@ type CaptureConfig struct {
 	MaxFileSize    int64
 	// Peer is the host or IP the captured traffic flows to. When set, the
 	// live capture opens the interface the kernel routes that peer through
-	// (loopback for a local peer) instead of the first interface it finds.
+	// (loopback for one of this host's own addresses) instead of the first
+	// interface it finds.
 	Peer string
+	// Listen is the address a server listens on, 0.0.0.0 or :: for all of
+	// them. When set, the live capture reads every interface its clients can
+	// come in by (see listensEverywhere), as an Ethernet capture.
+	Listen string
 	// Rotation, when set, writes a ring of segment files in Rotation.Dir
 	// instead of OutputFile, and MaxFileSize does not apply (see rotate.go).
 	Rotation *RotationConfig
@@ -53,7 +61,6 @@ type PacketCapture struct {
 	ringBuffer []CapturedPacket
 	bufferIdx  int
 	mutex      sync.RWMutex
-	startTime  time.Time
 	active     bool
 	// linkType is written into the file header; the live capture sets it
 	// from the device it opened (a raw-IP tunnel or PPP device is not
@@ -68,7 +75,19 @@ type PacketCapture struct {
 	// capturedPackets counts packets written to the output file independently
 	// of ring slots, which are cleared during Stop.
 	capturedPackets int64
+	outage          outage
 }
+
+// outage is a time in which packets could not be written, as on a full disk.
+type outage struct {
+	// failed is when a write last failed, zero when none has.
+	failed time.Time
+	lost   int64
+}
+
+// outageEnd is how long writes have to work until an outage is over. A disk
+// that is about full takes some of them.
+const outageEnd = time.Minute
 
 // FullSnapLen is the default snapshot length, written into the pcap file
 // header by Start and used by the live capture to open its device, so
@@ -126,7 +145,6 @@ func NewPacketCapture(config CaptureConfig) (*PacketCapture, error) {
 	pc := &PacketCapture{
 		config:     config,
 		ringBuffer: make([]CapturedPacket, config.RingBufferSize),
-		startTime:  time.Now(),
 		linkType:   layers.LinkTypeEthernet,
 	}
 
@@ -175,9 +193,9 @@ func (pc *PacketCapture) Start() error {
 	}
 
 	pc.active = true
-	pc.startTime = time.Now()
 	pc.fileFull = false
 	pc.capturedPackets = 0
+	pc.outage = outage{}
 	if pc.ring != nil {
 		pc.ring.startMaintenance(pc.syncRing)
 		pc.maintained = true
@@ -207,13 +225,73 @@ func (pc *PacketCapture) endFile() error {
 	if pc.file == nil {
 		return nil
 	}
-	err := pc.batch.commit(pc.file)
+	err := pc.commitBatch()
 	if cerr := pc.file.Close(); cerr != nil && err == nil {
 		err = fmt.Errorf("failed to close capture file: %w", cerr)
+		pc.writeFailed(err, 0)
+		// Over NFS it can take until now that the volume turns out to be full.
+		// The next segment needs as much as this one. Full ones differ by less
+		// than an eighth.
+		if pc.ring != nil && pc.active && isDiskFull(cerr) {
+			pc.ring.makeRoom(pc.ring.cur.bytes * 7 / 8)
+		}
 	}
 	pc.file = nil
 	pc.writer = nil
 	return err
+}
+
+// commitBatch writes the batched records to the output file (mutex held).
+// Records that could not be written are lost, so they leave the totals too.
+// A rotating capture first deletes old segments when the volume is full. With
+// none left it tries once more, because its maintenance deletes some too.
+func (pc *PacketCapture) commitBatch() error {
+	packets, size := pc.batch.packets, int64(pc.batch.size())
+	err := pc.batch.commit(pc.file)
+	for more := pc.ring != nil; more && isDiskFull(err); {
+		more = pc.ring.makeRoom(size)
+		err = pc.batch.commit(pc.file)
+	}
+	switch {
+	case err != nil:
+		pc.batch.empty()
+		pc.capturedPackets -= packets
+		pc.writtenBytes -= size
+		pc.writeFailed(err, packets)
+	case size > 0 && time.Since(pc.outage.failed) > outageEnd:
+		pc.endOutage()
+	}
+	if pc.ring == nil {
+		return err
+	}
+	if err != nil {
+		pc.ring.cur = pc.ring.onDisk
+		pc.ring.full = isDiskFull(err)
+		pc.ring.publish(false)
+		return err
+	}
+	pc.ring.onDisk = pc.ring.cur
+	pc.ring.wrote.Add(size)
+	return nil
+}
+
+// writeFailed counts packets that are lost because the output cannot be
+// written, and says so when it begins (mutex held).
+func (pc *PacketCapture) writeFailed(err error, lost int64) {
+	if pc.outage.failed.IsZero() {
+		iqlog.Warnf("Packet capture: cannot write, so packets are lost: %v", err)
+	}
+	pc.outage.failed = time.Now()
+	pc.outage.lost += lost
+}
+
+// endOutage says how many packets an outage took, if there was one (mutex
+// held).
+func (pc *PacketCapture) endOutage() {
+	if !pc.outage.failed.IsZero() {
+		iqlog.Warnf("Packet capture: lost %d packets while it could not write", pc.outage.lost)
+		pc.outage = outage{}
+	}
 }
 
 // Stop stops recording and closes the capture output.
@@ -232,6 +310,7 @@ func (pc *PacketCapture) Stop() error {
 	}
 
 	flushErr := pc.flushRingBuffer()
+	pc.active = false
 	var closeErr error
 	switch {
 	case pc.ring != nil:
@@ -240,21 +319,27 @@ func (pc *PacketCapture) Stop() error {
 	default:
 		closeErr = pc.endFile()
 	}
+	if flushErr != nil {
+		pc.outage.lost += pc.buffered()
+	}
+	pc.endOutage()
 	pc.file = nil
 	pc.writer = nil
-	pc.active = false
 	pc.maintained = false
 	pc.mutex.Unlock()
 
+	var indexErr error
 	if ring != nil {
-		ring.maintain(true)
+		indexErr = ring.maintain(true)
 	}
 
-	if flushErr != nil {
+	switch {
+	case flushErr != nil:
 		return fmt.Errorf("failed to flush ring buffer: %w", flushErr)
-	}
-	if closeErr != nil {
+	case closeErr != nil:
 		return closeErr
+	case indexErr != nil:
+		return fmt.Errorf("failed to write capture index: %w", indexErr)
 	}
 	return nil
 }
@@ -269,24 +354,45 @@ func (pc *PacketCapture) closeSegment() error {
 	return err
 }
 
-// openSegment creates the next segment of a rotating capture for a packet
-// stamped ts (mutex held). O_EXCL refuses a name that exists, a planted
-// symlink included.
+// openSegment opens the next segment of a rotating capture for a packet
+// stamped ts (mutex held). A name that is taken is passed over, and a full volume
+// is treated as in commitBatch.
 func (pc *PacketCapture) openSegment(ts time.Time) error {
-	r := pc.ring
-	r.seq++
-	path := r.segmentPath(r.seq)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+	r, more := pc.ring, true
+	for {
+		err := pc.createSegment(r.segmentPath(r.seq + 1))
+		switch {
+		case err == nil:
+			r.seq++
+			r.opened(&segment{path: pc.file.Name(), seq: r.seq, first: ts, last: ts, bytes: pcapFileHeaderSize, open: true}, ts)
+			pc.writtenBytes += pcapFileHeaderSize
+			return nil
+		case errors.Is(err, os.ErrExist):
+			r.seq++
+		case more && isDiskFull(err):
+			more = r.makeRoom(pcapFileHeaderSize)
+		default:
+			err = fmt.Errorf("failed to create capture segment: %w", err)
+			pc.writeFailed(err, 0)
+			return err
+		}
+	}
+}
+
+// createSegment creates a segment file and makes it the output (mutex held).
+// O_EXCL refuses a name that exists, a planted symlink included. It is not
+// opened for appending: Windows would then refuse to cut a torn record off it
+// (see recordBatch.commit).
+func (pc *PacketCapture) createSegment(path string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("failed to create capture segment: %w", err)
+		return err
 	}
 	if err := pc.beginFile(file); err != nil {
 		file.Close()
 		os.Remove(path)
 		return err
 	}
-	r.opened(&segment{path: path, seq: r.seq, first: ts, last: ts, bytes: pcapFileHeaderSize, open: true}, ts)
-	pc.writtenBytes += pcapFileHeaderSize
 	return nil
 }
 
@@ -302,7 +408,7 @@ func (pc *PacketCapture) syncRing(now time.Time) {
 	}
 	_ = pc.flushRingBuffer()
 	if pc.file != nil {
-		_ = pc.batch.commit(pc.file)
+		_ = pc.commitBatch()
 	}
 	if c := pc.ring.cur; c.seg != nil && c.packets > 0 && now.Sub(c.first) >= pc.ring.cfg.RotateInterval {
 		_ = pc.closeSegment()
@@ -310,16 +416,18 @@ func (pc *PacketCapture) syncRing(now time.Time) {
 }
 
 // Pin keeps the segments of a rotating capture that hold packets between
-// from and to out of the ring's eviction (see rotate.go). It reports
-// whether the capture rotates; on a single-file capture it does nothing.
-func (pc *PacketCapture) Pin(from, to time.Time, class PinClass, reason string) bool {
+// from and to out of the ring's eviction (see rotate.go). source says whom the
+// reason concerns, such as a client: when there are too many pins, whoever has
+// the most loses the first. It is "" when nobody else can ask for pins. Pin
+// reports whether the capture rotates; on a single-file capture it does nothing.
+func (pc *PacketCapture) Pin(from, to time.Time, class PinClass, reason, source string) bool {
 	pc.mutex.RLock()
 	ring := pc.ring
 	pc.mutex.RUnlock()
 	if ring == nil {
 		return false
 	}
-	ring.pin(from, to, class, reason)
+	ring.pin(from, to, class, pinned{reason: reason, source: source})
 	return true
 }
 
@@ -337,7 +445,7 @@ func (pc *PacketCapture) Sync() ([]string, error) {
 	}
 	err := pc.flushRingBuffer()
 	if pc.file != nil {
-		if cerr := pc.batch.commit(pc.file); cerr != nil && err == nil {
+		if cerr := pc.commitBatch(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}
@@ -388,8 +496,13 @@ func (pc *PacketCapture) capturePacketOwned(data []byte, timestamp time.Time, or
 	if origLen < len(data) {
 		origLen = len(data)
 	}
+	if pc.ringBuffer[pc.bufferIdx].Length > 0 {
+		pc.outage.lost++ // it waited until now for a file to go to
+	}
 	pc.ringBuffer[pc.bufferIdx] = CapturedPacket{
-		Timestamp:  pc.alignTimestamp(timestamp),
+		// Of time.Now, only the wall clock's reading can be compared with
+		// the kernel's timestamps.
+		Timestamp:  timestamp.Round(0),
 		Data:       data,
 		Length:     len(data),
 		OrigLength: origLen,
@@ -408,11 +521,6 @@ func (pc *PacketCapture) FileFull() bool {
 	pc.mutex.RLock()
 	defer pc.mutex.RUnlock()
 	return pc.fileFull
-}
-
-func (pc *PacketCapture) alignTimestamp(timestamp time.Time) time.Time {
-	testPhaseOffset := timestamp.Sub(pc.startTime)
-	return pc.startTime.Add(testPhaseOffset)
 }
 
 func (pc *PacketCapture) flushRingBuffer() error {
@@ -467,6 +575,7 @@ func (pc *PacketCapture) flushRingBuffer() error {
 		if err := pc.writer.WritePacket(captureInfo, packet.Data); err != nil {
 			return fmt.Errorf("failed to write packet: %w", err)
 		}
+		pc.batch.packets++
 		pc.writtenBytes += recordSize
 		pc.capturedPackets++
 		if pc.ring != nil {
@@ -476,7 +585,7 @@ func (pc *PacketCapture) flushRingBuffer() error {
 		pc.ringBuffer[idx] = CapturedPacket{}
 
 		if pc.batch.size() >= pcapWriteBufferSize {
-			if err := pc.batch.commit(pc.file); err != nil {
+			if err := pc.commitBatch(); err != nil {
 				return fmt.Errorf("failed to write packet: %w", err)
 			}
 		}
@@ -492,31 +601,38 @@ func (pc *PacketCapture) IsActive() bool {
 	return pc.active
 }
 
-// GetStats reports packet and byte totals. After Stop it returns cumulative
-// counters. While active it includes unflushed ring contents and uses the
-// logical file size, since buffered writes can lag on disk.
+// GetStats reports packet and byte totals. The bytes are the logical file
+// size, since buffered writes can lag on disk. While the capture is active
+// the packets include those still in the ring buffer, which are not in the
+// file size yet.
 func (pc *PacketCapture) GetStats() (int, int64) {
 	pc.mutex.RLock()
 	defer pc.mutex.RUnlock()
 
-	if !pc.active {
-		return int(pc.capturedPackets), pc.writtenBytes
+	packets := pc.capturedPackets
+	if pc.active {
+		packets += pc.buffered()
 	}
+	return int(packets), pc.writtenBytes
+}
 
-	packetCount := 0
+// buffered returns how many packets wait to be written (mutex held).
+func (pc *PacketCapture) buffered() int64 {
+	var waiting int64
 	for _, packet := range pc.ringBuffer {
 		if packet.Length > 0 {
-			packetCount++
+			waiting++
 		}
 	}
-
-	return packetCount, pc.writtenBytes
+	return waiting
 }
 
 // recordBatch holds complete pcap records until they can be written together.
 // A failed partial write is truncated to the previous batch boundary.
 type recordBatch struct {
 	buf []byte
+	// packets is how many records buf holds.
+	packets int64
 	// committed is how much of the current file is on disk.
 	committed int64
 }
@@ -530,37 +646,37 @@ func (b *recordBatch) size() int { return len(b.buf) }
 
 // reset starts a new file.
 func (b *recordBatch) reset() {
-	b.buf = b.buf[:0]
+	b.empty()
 	b.committed = 0
 }
 
-// commit writes the batch to f. On a write error the batch is dropped and
-// f is truncated back to the last whole record (f is opened O_APPEND, so
-// later commits continue from there).
+// empty forgets the batched records.
+func (b *recordBatch) empty() {
+	b.buf = b.buf[:0]
+	b.packets = 0
+}
+
+// commit writes the batch to f. On a write error f is cut back to the last
+// whole record, where the next commit continues, and the batch stays.
 func (b *recordBatch) commit(f *os.File) error {
 	if len(b.buf) == 0 {
 		return nil
 	}
 	if f == nil {
-		b.buf = b.buf[:0]
 		return fmt.Errorf("capture file not open")
 	}
 	n, err := f.Write(b.buf)
 	if err != nil {
 		if n > 0 {
 			_ = f.Truncate(b.committed)
+			_, _ = f.Seek(b.committed, io.SeekStart)
 		}
-		b.buf = b.buf[:0]
 		return err
 	}
 	b.committed += int64(n)
-	switch {
-	case cap(b.buf) > 4*pcapWriteBufferSize:
-
+	b.empty()
+	if cap(b.buf) > 4*pcapWriteBufferSize {
 		b.buf = nil
-
-	default:
-		b.buf = b.buf[:0]
 	}
 	return nil
 }

@@ -3801,7 +3801,7 @@ func (c *Client) pcapSnapLen() int {
 // rotating capture.
 func (c *Client) PinPCAPCapture(from, to time.Time, class pcap.PinClass, reason string) {
 	if c.pcapCapture != nil {
-		c.pcapCapture.Pin(from, to, class, reason)
+		c.pcapCapture.Pin(from, to, class, reason, "")
 	}
 }
 

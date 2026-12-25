@@ -130,9 +130,8 @@ func (lc *LiveCapture) CaptureLoad(from, to time.Time) (common.CaptureLoad, bool
 func (lc *LiveCapture) pressureSample() pressureSample {
 	s := pressureSample{at: time.Now()}
 	s.procCPU, s.cpuOK = processCPU()
-	if tid := lc.loopTID.Load(); tid != 0 {
-		s.capCPU, s.capCPUOK = threadCPU(tid)
-	}
-	s.recv, s.drop, s.statsOK = lc.kernelStats()
+	load := lc.load()
+	s.recv, s.drop, s.statsOK = load.recv, load.drop, load.statsOK
+	s.capCPU, s.capCPUOK = load.cpu, load.cpuOK
 	return s
 }
