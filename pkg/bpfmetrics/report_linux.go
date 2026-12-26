@@ -68,6 +68,10 @@ func portsSeen(m *ebpf.Map) (map[probesPortKey]probesPortSeen, error) {
 // another one, and their zeros would read as a measurement.
 func withdrawUnseen(r *common.BPFMetrics, ports map[probesPortKey]probesPortSeen) {
 	nothing := sawNothingSent(r)
+	nothingReason := "no test packet to the server's address was seen: the tests sent none, or this host translates the address"
+	if r.QueueDelay == nil {
+		nothingReason = "it counted nothing, and without " + common.BPFProbeQueueDelay + " nothing shows that it could have: this host may translate the server's address"
+	}
 	var unsent, unreceived []uint16
 	for key, seen := range ports {
 		if seen.Answered == 0 {
@@ -90,7 +94,7 @@ func withdrawUnseen(r *common.BPFMetrics, ports map[probesPortKey]probesPortSeen
 	}
 	if nothing {
 		for _, name := range packetProbes {
-			withdraw(r, name, "no test packet to the server's address was seen: the tests sent none, or this host translates the address")
+			withdraw(r, name, nothingReason)
 		}
 	}
 }
@@ -99,13 +103,21 @@ func withdrawUnseen(r *common.BPFMetrics, ports map[probesPortKey]probesPortSeen
 // to the server, nor a frame coming back. A dropped reply proves nothing: a
 // host that translates the server's address translates replies back before
 // it drops them.
+//
+// Only the queue delay collector sees every packet leave. Without it, that
+// none was seen leaving says nothing, and the drops that were counted, in
+// either direction, are test packets like any others.
 func sawNothingSent(r *common.BPFMetrics) bool {
+	if r.XDPIngress != nil && r.XDPIngress.Packets > 0 {
+		return false
+	}
+	if r.QueueDelay == nil {
+		return r.Drops == nil || r.Drops.Packets == 0
+	}
 	droppedSending := r.Drops != nil && slices.ContainsFunc(r.Drops.Reasons, func(d common.BPFDropReason) bool {
 		return d.Direction == "to_server"
 	})
-	return !droppedSending &&
-		(r.QueueDelay == nil || len(r.QueueDelay.Interfaces) == 0) &&
-		(r.XDPIngress == nil || r.XDPIngress.Packets == 0)
+	return !droppedSending && len(r.QueueDelay.Interfaces) == 0
 }
 
 func portList(ports []uint16) string {

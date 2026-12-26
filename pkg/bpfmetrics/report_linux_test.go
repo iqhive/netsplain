@@ -132,6 +132,45 @@ func TestWithdrawUnseen(t *testing.T) {
 		}
 	}
 
+	// The queue delay collector needs three programs, so a kernel can refuse
+	// it alone. What the others counted then stands; a zero does not, since
+	// nothing shows that the packets could be followed.
+	for _, tt := range []struct {
+		name           string
+		drops, ingress uint64
+		xdp            bool
+		dropsKept      bool
+	}{
+		{"replies dropped", 40, 0, false, true},
+		{"replies dropped, none at XDP", 40, 0, true, true},
+		{"none dropped, but seen at XDP", 0, 9, true, true},
+		{"nothing counted", 0, 0, false, false},
+		{"nothing counted, XDP included", 0, 0, true, false},
+	} {
+		const refused = "the verifier refused netsplain_dequeue"
+		r := common.BPFMetrics{
+			Probes: []common.BPFProbe{{Name: common.BPFProbeQueueDelay, Reason: refused}, {Name: common.BPFProbeDrops, Attached: true}},
+			Drops:  &common.BPFDrops{Packets: tt.drops},
+		}
+		if tt.drops > 0 {
+			r.Drops.Reasons = []common.BPFDropReason{{Reason: "SOCKET_RCVBUFF", Protocol: "udp", Direction: "from_server", Packets: tt.drops}}
+		}
+		if tt.xdp {
+			r.Probes = append(r.Probes, common.BPFProbe{Name: common.BPFProbeXDP, Attached: true})
+			r.XDPIngress = &common.BPFXDPIngress{Interface: "eth0", Packets: tt.ingress}
+		}
+		withdrawUnseen(&r, map[probesPortKey]probesPortSeen{udp: {}})
+		if (r.Drops != nil) != tt.dropsKept || r.Probes[1].Attached != tt.dropsKept {
+			t.Errorf("without queue_delay, %s: drops %+v, probe %+v; want them kept: %v", tt.name, r.Drops, r.Probes[1], tt.dropsKept)
+		}
+		if !tt.dropsKept && !strings.Contains(r.Probes[1].Reason, "without queue_delay") {
+			t.Errorf("without queue_delay, %s: reason %q does not name the missing collector", tt.name, r.Probes[1].Reason)
+		}
+		if r.Probes[0].Reason != refused {
+			t.Errorf("without queue_delay, %s: its own reason became %q", tt.name, r.Probes[0].Reason)
+		}
+	}
+
 	// A collector that never attached keeps its own reason.
 	r := common.BPFMetrics{Probes: []common.BPFProbe{{Name: common.BPFProbeXDP, Reason: "eth0 has LRO on"}}}
 	withdrawUnseen(&r, nil)
