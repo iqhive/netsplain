@@ -3,6 +3,7 @@ package udpseq_test
 import (
 	"math/rand/v2"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -269,5 +270,97 @@ func TestUDPSeq(t *testing.T) {
 			analyzetest.Detail(t, rep, udpseq.Name, &det)
 			tc.checks(t, rep, det)
 		})
+	}
+}
+
+// Anyone can send a captured port datagrams with the stamp's flags and any
+// sequence number. What the analyzer holds must follow the datagrams it was
+// given, not the numbers written in them.
+func TestForgedSequenceNumbersCostNoMemory(t *testing.T) {
+	const (
+		pairs   = 300
+		farAway = 1<<24 - 1
+		// Two datagrams' worth of numbers this far apart would fill a 2 MB
+		// bitmap, 600 MB for all of them.
+		limit = 32 << 20
+	)
+	for _, tc := range []struct {
+		name  string
+		build func(c *analyzetest.Capture)
+	}{
+		{"one flow that restarts", func(c *analyzetest.Capture) {
+			for range pairs {
+				stream(c, client4, server4, []uint32{0, farAway}, nil)
+			}
+		}},
+		{"a source port each", func(c *analyzetest.Capture) {
+			for i := range pairs {
+				stream(c, netip.AddrPortFrom(client4.Addr(), uint16(20000+i)), server4, []uint32{0, farAway}, nil)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := analyzetest.New(t)
+			tc.build(c)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			rep := analyzetest.Run(t, c, analyze.Options{LocalAddrs: []netip.Addr{server4.Addr()}}, udpseq.Factory)
+			runtime.ReadMemStats(&after)
+			if used := after.TotalAlloc - before.TotalAlloc; used > limit {
+				t.Errorf("analyzing %d datagrams allocated %d MB, want at most %d MB", 2*pairs, used>>20, limit>>20)
+			}
+			var det udpseq.Detail
+			analyzetest.Detail(t, rep, udpseq.Name, &det)
+			if det.Short != pairs || len(det.Streams) != 0 {
+				t.Errorf("%d short streams and %d judged, want %d and none", det.Short, len(det.Streams), pairs)
+			}
+		})
+	}
+}
+
+// Streams too short to judge still count: as short streams, and in the
+// numbering of the ones that follow on the same flow.
+func TestShortStreamsKeepTheirPlace(t *testing.T) {
+	c := analyzetest.New(t)
+	stream(c, server4, client4, []uint32{0, 2000}, nil)
+	stream(c, server4, client4, seqs(1100, func(i int) bool { return i < 5 }), nil)
+	stream(c, server4, client4, []uint32{0, 2000}, nil)
+	stream(c, server4, client4, seqs(500, nil), nil)
+	rep := analyzetest.Run(t, c, analyze.Options{LocalAddrs: []netip.Addr{client4.Addr()}}, udpseq.Factory)
+	var det udpseq.Detail
+	analyzetest.Detail(t, rep, udpseq.Name, &det)
+	if det.Short != 2 || len(det.Streams) != 2 {
+		t.Fatalf("%d short streams and %d judged, want 2 and 2", det.Short, len(det.Streams))
+	}
+	// A restarted stream began in view, so its missing first numbers were
+	// lost.
+	if a := det.Streams[0]; a.Instance != 2 || a.FirstSeq != 0 || a.Missing != 5 || a.Received != 1095 {
+		t.Errorf("first judged stream %+v, want instance 2 with 5 of 1100 missing", a)
+	}
+	if b := det.Streams[1]; b.Instance != 4 || b.Expected != 500 || b.Missing != 0 {
+		t.Errorf("second judged stream %+v, want instance 4 with 500 of 500", b)
+	}
+}
+
+// Numbers far apart are still told apart, repeats of them still found, and
+// one beyond the span a stream may cover is left out and marks the stream.
+func TestSequenceNumbersFarApart(t *testing.T) {
+	const span = 1 << 24
+	order := []uint32{1 << 20}
+	for i := range uint32(30) {
+		order = append(order, 1<<20+i*400_000+1)
+	}
+	order = append(order, 1<<20+400_001, 1<<20-64, 1<<20-64, 1<<20+span)
+	c := analyzetest.New(t)
+	stream(c, server4, client4, order, nil)
+	rep := analyzetest.Run(t, c, analyze.Options{LocalAddrs: []netip.Addr{client4.Addr()}}, udpseq.Factory)
+	var det udpseq.Detail
+	analyzetest.Detail(t, rep, udpseq.Name, &det)
+	if len(det.Streams) != 1 {
+		t.Fatalf("%d streams, want 1", len(det.Streams))
+	}
+	s := det.Streams[0]
+	if s.Received != 32 || s.Duplicates != 2 || s.Reordered != 1 || s.FirstSeq != 1<<20-64 || s.LastSeq != 1<<20+29*400_000+1 || !s.Lossy {
+		t.Errorf("stream %+v, want 32 received, 2 duplicates, 1 reordered, and the number past the span left out", s)
 	}
 }

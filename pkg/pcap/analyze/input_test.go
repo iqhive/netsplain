@@ -1,7 +1,9 @@
 package analyze_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -64,6 +66,34 @@ func writeSet(t *testing.T, dir, set string, start time.Time, segments, listed i
 		t.Fatal(err)
 	}
 	return path, firsts
+}
+
+// The index of a capture that is running says little about its open segment,
+// which grows on. A window after the packets it lists still selects it.
+func TestResolveIndexWindowInTheOpenSegment(t *testing.T) {
+	dir := t.TempDir()
+	set := "netsplain_server_20250101T070000Z-1"
+	path, firsts := writeSet(t, dir, set, analyzetest.DefaultStart, 3, 3, 0)
+	idx, err := pcap.ReadRingIndex(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.Closed, idx.Segments[2].Open = false, true
+	data, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	from := firsts[2].Add(time.Minute)
+	inputs, err := analyze.ResolveInputs(path, from, from.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filesOf(inputs[0]); len(got) != 1 || got[0] != segmentName(set, 3) {
+		t.Errorf("files %v, want the open segment", got)
+	}
 }
 
 func segmentName(set string, seq int) string { return fmt.Sprintf("%s_%06d.pcap", set, seq) }
@@ -339,5 +369,43 @@ func TestReadLimits(t *testing.T) {
 	}
 	if !rep.Incomplete || !strings.Contains(strings.Join(rep.Notes, "\n"), "interrupted") {
 		t.Fatalf("cancelled: incomplete %v, notes %q", rep.Incomplete, rep.Notes)
+	}
+}
+
+// The upper half of a pcap header's link type field says whether packets
+// end with a frame check sequence and how long it is. Such a file reads
+// like any other, and the check sequence is not payload.
+func TestReadPcapWithFrameCheckSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []analyzetest.Option
+	}{
+		{"ethernet", nil},
+		{"linux sll2", []analyzetest.Option{analyzetest.WithSLL2()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := analyzetest.New(t, append(tc.opts, wholePackets...)...)
+			for _, payload := range []int{10, 1200} {
+				data, wire := c.Frame(analyzetest.Segment{Src: client4, Dst: server4, PayloadLen: payload})
+				c.WriteRaw(append(data, 0xde, 0xad, 0xbe, 0xef), wire+4)
+			}
+			file := bytes.Clone(c.Bytes())
+			// Present, and two 16-bit words long.
+			link := binary.LittleEndian.Uint32(file[20:24])
+			binary.LittleEndian.PutUint32(file[20:24], link|1<<26|2<<28)
+			path := filepath.Join(t.TempDir(), "fcs.pcap")
+			if err := os.WriteFile(path, file, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			f, rec := analyzetest.Recorder()
+			rep, err := analyze.Analyze(context.Background(), analyze.FileInput("capture", path), analyze.Options{Analyzers: []analyze.Factory{f}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Decoded != 2 || len(rec.Packets) != 2 || rec.Packets[0].PayloadLen != 10 || rec.Packets[1].PayloadLen != 1200 {
+				t.Fatalf("decoded %d of 2 packets: %+v; notes %q", rep.Decoded, rec.Packets, rep.Notes)
+			}
+		})
 	}
 }

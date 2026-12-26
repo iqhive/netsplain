@@ -543,6 +543,23 @@ func TestTCPLoss(t *testing.T) {
 			},
 		},
 		{
+			name: "BIG TCP super-segments leave no gaps",
+			opts: []analyzetest.Option{analyzetest.WithSnapLen(262144)},
+			build: func(c *analyzetest.Capture) {
+				conn := analyzetest.NewTCP(c, c, client4, server4)
+				handshake(c, conn, 0)
+				for range 10 {
+					conn.Data(false, 100_000)
+					conn.ACK(true)
+				}
+			},
+			checks: func(t *testing.T, rep *common.PCAPAnalysis, det tcploss.Detail) {
+				if down := dir(t, det.Flows[0], "server"); down.DataBytes != 1_000_000 || down.CaptureMissedBytes != 0 {
+					t.Errorf("download %+v, want 1000000 bytes and none missed", down)
+				}
+			},
+		},
+		{
 			name: "zero-window episode",
 			build: func(c *analyzetest.Capture) {
 				conn := analyzetest.NewTCP(c, c, client4, server4)

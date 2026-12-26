@@ -156,17 +156,26 @@ func (d *decoder) ipv4(p *Packet, b []byte) (layers.IPProtocol, []byte, int, dec
 	if len(b) < 20 {
 		return 0, nil, 0, undecodedTruncated
 	}
-	// The raw total length, read before gopacket replaces a 0 (a TSO
-	// super-segment) with the captured length.
 	rawLen := int(binary.BigEndian.Uint16(b[2:4]))
 	ihl := int(b[0]&0x0f) * 4
 	if ihl > len(b) {
 		return 0, nil, 0, undecodedTruncated
 	}
-	if d.ip4.DecodeFromBytes(b, gopacket.NilDecodeFeedback) != nil {
+	// A total length of 0 is a super-segment's (TSO, or IPv4 BIG TCP above
+	// 64 KB): the packet is all that was captured. gopacket would put that
+	// length into 16 bits and cut the payload to what is left of it, so it
+	// is given the header alone.
+	packet := b
+	if rawLen == 0 {
+		packet = b[:ihl]
+	}
+	if d.ip4.DecodeFromBytes(packet, gopacket.NilDecodeFeedback) != nil {
 		return 0, nil, 0, undecodedMalformed
 	}
 	ip := &d.ip4
+	if rawLen == 0 {
+		ip.Length, ip.Payload = 0, b[ihl:]
+	}
 	p.IPv4 = ip
 	p.IPVersion = 4
 	p.Src = netip.AddrFrom4([4]byte(b[12:16]))

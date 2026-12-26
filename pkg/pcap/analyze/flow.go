@@ -103,7 +103,8 @@ var trialPrefix = []byte(common.TrialRequestPrefix)
 
 // assign finds or creates p's flow, updates it and sets p.Flow and
 // p.FromClient. It returns nil when the table is full and p belongs to a
-// flow it does not hold.
+// flow it does not hold, which can be a later one on the 4-tuple of one it
+// holds.
 func (t *flowTable) assign(p *Packet) *Flow {
 	proto := uint8(6)
 	if p.UDP != nil {
@@ -118,18 +119,15 @@ func (t *flowTable) assign(p *Packet) *Flow {
 		if f != nil {
 			gen = f.Gen + 1
 		}
-		nf := t.newFlow(p, proto, src, dst, gen)
-		switch {
-		case nf == nil:
-			if f == nil {
-				t.untracked++
-				return nil
-			}
-
-		default:
-			f = nf
-			t.cur[key] = f
+		f = t.newFlow(p, proto, src, dst, gen)
+		if f == nil {
+			// The packets to come on this 4-tuple are not the earlier
+			// flow's either.
+			delete(t.cur, key)
+			t.untracked++
+			return nil
 		}
+		t.cur[key] = f
 	}
 	t.update(f, p, src)
 	return f

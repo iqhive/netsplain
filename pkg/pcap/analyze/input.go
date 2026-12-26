@@ -224,7 +224,11 @@ func indexInput(path string, idx *pcap.RingIndex, from, to time.Time) (Input, er
 	for _, s := range idx.Segments {
 		name := filepath.Base(s.File)
 		listed[name] = true
-		if !overlaps(s.FirstPacket, s.LastPacket, from, to) {
+		last := s.LastPacket
+		if s.Open {
+			last = time.Time{} // it can have grown since the index was written
+		}
+		if !overlaps(s.FirstPacket, last, from, to) {
 			continue
 		}
 		p := filepath.Join(dir, name)
@@ -401,6 +405,7 @@ func (p *pass) readFile(path string) error {
 
 	var src packetSource
 	var link func(ci gopacket.CaptureInfo) uint32
+	severalInterfaces := func() bool { return false }
 	switch {
 	case magic[0] == 0x0a && magic[1] == 0x0d && magic[2] == 0x0d && magic[3] == 0x0a:
 		ng, err := pcapgo.NewNgReader(br, pcapgo.NgReaderOptions{WantMixedLinkType: true})
@@ -421,6 +426,7 @@ func (p *pass) readFile(path string) error {
 			}
 			return uint32(lt)
 		}
+		severalInterfaces = func() bool { return ng.NInterfaces() > 1 }
 		defer func() {
 			for i := 0; i < ng.NInterfaces(); i++ {
 				if ifc, err := ng.Interface(i); err == nil {
@@ -430,7 +436,8 @@ func (p *pass) readFile(path string) error {
 		}()
 	case isPcapMagic(magic):
 		// The link type is read from the header here: pcapgo keeps only
-		// its low 8 bits.
+		// its low 8 bits. It has 16; the field's upper half can say how
+		// long a frame check sequence each packet ends with.
 		var lt uint32
 		var rawLink bool
 		if hdr, err := br.Peek(24); err == nil && magic[0] != 0x1f {
@@ -443,6 +450,7 @@ func (p *pass) readFile(path string) error {
 			default:
 				lt = binary.LittleEndian.Uint32(hdr[20:24])
 			}
+			lt &= 0xffff
 		}
 		r, err := pcapgo.NewReader(br)
 		if err != nil {
@@ -495,6 +503,11 @@ func (p *pass) readFile(path string) error {
 		if !p.opts.To.IsZero() && ci.Timestamp.After(p.opts.To) {
 			continue
 		}
+		if severalInterfaces() {
+			p.order.add(data, ci, link(ci))
+			continue
+		}
+		p.order.flush()
 		p.packet(data, ci, link(ci))
 	}
 }

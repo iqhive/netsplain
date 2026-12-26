@@ -189,6 +189,7 @@ type pass struct {
 
 	dec   decoder
 	pkt   Packet
+	order reorder
 	flows *flowTable
 	ttl   *ttlStats
 
@@ -210,6 +211,7 @@ type pass struct {
 func newPass(ctx context.Context, in Input, opts Options, side Side, pairs []*pairRun) *pass {
 	p := &pass{ctx: ctx, in: in, opts: opts, side: side, pairs: pairs,
 		flows: newFlowTable(opts.Labels), ttl: newTTLStats()}
+	p.order.emit = p.packet
 	for _, f := range opts.Analyzers {
 		p.single = append(p.single, &analyzerRun{name: f.Name, a: f.New()})
 	}
@@ -260,6 +262,7 @@ func (p *pass) run() error {
 			break
 		}
 	}
+	p.order.flush()
 	if p.denied {
 		p.note("%s.", permissionHint)
 	}

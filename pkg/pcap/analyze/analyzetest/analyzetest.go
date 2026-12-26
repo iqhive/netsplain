@@ -132,7 +132,8 @@ type Segment struct {
 	// nil for UDP. Ports come from Src and Dst.
 	TCP *layers.TCP
 	// PayloadLen is the payload's wire length; only the part the
-	// snapshot length keeps is materialised.
+	// snapshot length keeps is materialised. A TCP segment of more than
+	// 64 KB over IPv4 is a BIG TCP super-segment, with a total length of 0.
 	PayloadLen int
 	// Payload is the payload's leading bytes (a UDP stamp, a trial
 	// request); the rest is zero-filled.
@@ -285,10 +286,15 @@ func (c *Capture) Frame(s Segment) (data []byte, wireLen int) {
 	total := ipHdr + l4Hdr + payloadLen
 	switch {
 	case v4:
+		length := uint16(total)
 		if total > 0xffff {
-			c.t.Fatalf("analyzetest: IPv4 packet of %d bytes", total)
+			if s.TCP == nil {
+				c.t.Fatalf("analyzetest: IPv4 packet of %d bytes", total)
+			}
+			// As Linux writes an IPv4 BIG TCP super-segment.
+			length = 0
 		}
-		binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+		binary.BigEndian.PutUint16(pkt[2:4], length)
 
 	default:
 		if total-40 > 0xffff {

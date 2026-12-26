@@ -36,8 +36,8 @@ const (
 	// minStream: fewer datagrams than this are a handshake or a probe, too
 	// few for a loss or delay figure.
 	minStream = 20
-	// maxSeqSpan bounds a stream's bitmap (2 MB): a span beyond it is
-	// either a stream longer than any test sends or not netsplain's.
+	// maxSeqSpan bounds the sequence numbers one stream may span: beyond
+	// it is either a stream longer than any test sends or not netsplain's.
 	maxSeqSpan = 1 << 24
 	// A sequence number below restartBelow after the stream reached
 	// restartAfter starts a new stream on the same socket (the next leg
@@ -87,12 +87,18 @@ type dirKey struct {
 }
 
 // dirStreams are the stream instances one direction of a flow carried, in
-// order.
-type dirStreams struct{ gens []*stream }
+// order. One too short to judge is dropped when the next begins, so a flow
+// that keeps restarting does not pile them up; short and started count them.
+type dirStreams struct {
+	gens           []*stream
+	started, short int
+}
 
 // stream is one stamped stream: its sequence numbers seen, duplicates,
 // reordering and delays.
 type stream struct {
+	// instance numbers the direction's streams from 1.
+	instance                int
 	first                   time.Time
 	min, max                uint32
 	seen                    seqSet
@@ -137,7 +143,12 @@ func (a *Analyzer) data(key dirKey, seq uint32, ts, sent time.Time) {
 		cur = ds.gens[n-1]
 	}
 	if cur == nil || (seq < restartBelow && cur.max >= restartAfter) {
-		cur = &stream{first: ts, min: seq, max: seq, seen: seqSet{base: seq &^ 63}}
+		if cur != nil && cur.tooShort() {
+			ds.gens = ds.gens[:len(ds.gens)-1]
+			ds.short++
+		}
+		ds.started++
+		cur = &stream{instance: ds.started, first: ts, min: seq, max: seq, seen: seqSet{}}
 		ds.gens = append(ds.gens, cur)
 	}
 	cur.add(seq, ts, sent)
@@ -156,13 +167,16 @@ func (a *Analyzer) bound(key dirKey, n uint32, by string) {
 	}
 }
 
+// tooShort reports whether the stream has too few datagrams to judge.
+func (s *stream) tooShort() bool { return s.unique+s.dups < minStream }
+
 func (s *stream) add(seq uint32, ts, sent time.Time) {
-	dup, ok := s.seen.add(seq)
-	if !ok {
+	lo, hi := min(s.min, seq), max(s.max, seq)
+	if hi-lo >= maxSeqSpan {
 		s.lossy = true
 		return
 	}
-	if dup {
+	if !s.seen.add(seq) {
 		s.dups++
 		return
 	}
@@ -171,43 +185,23 @@ func (s *stream) add(seq uint32, ts, sent time.Time) {
 		s.reordered++
 		s.maxDisp = max(s.maxDisp, s.max-seq)
 	}
-	s.min, s.max = min(s.min, seq), max(s.max, seq)
+	s.min, s.max = lo, hi
 	s.delay.Add(float64(ts.Sub(sent)) / float64(time.Millisecond))
 }
 
-// seqSet is a bitmap of sequence numbers from base (a multiple of 64),
-// spanning at most maxSeqSpan.
-type seqSet struct {
-	base  uint32
-	words []uint64
-}
+// seqSet is a bitmap of sequence numbers that holds only the words with a
+// bit set, by sequence number / 64. Its size follows the datagrams seen,
+// not the numbers in them, which anyone can forge.
+type seqSet map[uint32]uint64
 
-// add marks seq and reports whether it was already marked; ok is false
-// when seq lies beyond the span the set may cover.
-func (s *seqSet) add(seq uint32) (dup, ok bool) {
-	if seq < s.base {
-		nb := seq &^ 63
-		shift := int((s.base - nb) / 64)
-		if (len(s.words)+shift)*64 > maxSeqSpan {
-			return false, false
-		}
-		s.words = append(make([]uint64, shift, shift+len(s.words)), s.words...)
-		s.base = nb
+// add marks seq and reports whether it was new.
+func (s seqSet) add(seq uint32) bool {
+	word, bit := s[seq/64], uint64(1)<<(seq%64)
+	if word&bit != 0 {
+		return false
 	}
-	off := seq - s.base
-	if off >= maxSeqSpan {
-		return false, false
-	}
-	w := int(off / 64)
-	if w >= len(s.words) {
-		s.words = append(s.words, make([]uint64, w-len(s.words)+1)...)
-	}
-	bit := uint64(1) << (off % 64)
-	if s.words[w]&bit != 0 {
-		return true, true
-	}
-	s.words[w] |= bit
-	return false, true
+	s[seq/64] = word | bit
+	return true
 }
 
 // Detail is the analyzer's JSON detail.
@@ -309,12 +303,13 @@ func (a *Analyzer) Finish(env *analyze.Env) analyze.Result {
 			}
 			fromClient := d == 0
 			sender := env.SenderLocality(f, fromClient)
-			for gi, s := range ds.gens {
-				if s.unique+s.dups < minStream {
+			det.Short += ds.short
+			for _, s := range ds.gens {
+				if s.tooShort() {
 					det.Short++
 					continue
 				}
-				sd := streamDetail(env, f, s, gi, len(ds.gens), fromClient, sender, excl)
+				sd := streamDetail(env, f, s, ds.started, fromClient, sender, excl)
 				det.Streams = append(det.Streams, sd)
 				if excl != "" {
 					det.Excluded[excl]++
@@ -388,10 +383,11 @@ func (a *Analyzer) Finish(env *analyze.Env) analyze.Result {
 }
 
 // streamDetail judges one stream: the range of sequence numbers the sender
-// is known to have sent, and how many of them arrived.
-func streamDetail(env *analyze.Env, f *analyze.Flow, s *stream, gi, gens int, fromClient bool, sender analyze.Locality, excl string) StreamDetail {
+// is known to have sent, and how many of them arrived. started is how many
+// streams the flow direction carried.
+func streamDetail(env *analyze.Env, f *analyze.Flow, s *stream, started int, fromClient bool, sender analyze.Locality, excl string) StreamDetail {
 	lo, hi := s.min, s.max
-	if lo > 0 && (gi > 0 || s.first.Sub(env.First) >= startSlack) {
+	if lo > 0 && (s.instance > 1 || s.first.Sub(env.First) >= startSlack) {
 		lo = 0
 	}
 	by := "seq"
@@ -411,8 +407,8 @@ func streamDetail(env *analyze.Env, f *analyze.Flow, s *stream, gi, gens int, fr
 	if !fromClient {
 		sd.From = "server"
 	}
-	if gens > 1 {
-		sd.Instance = gi + 1
+	if started > 1 {
+		sd.Instance = s.instance
 	}
 	if s.delay.N() > 0 {
 		m := s.delay.Min()

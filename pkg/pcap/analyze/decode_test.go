@@ -65,6 +65,9 @@ func dataSegment(c *analyzetest.Capture, client, server netip.AddrPort) analyzet
 		TCP: &layers.TCP{ACK: true, PSH: true, Seq: 1001, Ack: 5001, Window: 2048}}
 }
 
+// wholePackets keeps packets as tcpdump does by default.
+var wholePackets = []analyzetest.Option{analyzetest.WithSnapLen(262144)}
+
 // Every link type the captures use, VLAN tags, IPv6 extension headers,
 // fragments and the length quirks of host-side captures decode to the
 // packet the analyzers expect, with the payload length the wire carried.
@@ -135,6 +138,27 @@ func TestDecode(t *testing.T) {
 			binary.BigEndian.PutUint16(data[14+2:14+4], 0)
 			c.WriteRaw(data, wire)
 		}, want{decoded: 1, version: 4, payloadLen: 1448, src: "192.0.2.5"}},
+		{"ipv4 BIG TCP", wholePackets, func(t *testing.T, c *analyzetest.Capture) {
+			s := dataSegment(c, client4, server4)
+			s.PayloadLen = 100_000
+			c.Write(s)
+		}, want{decoded: 1, version: 4, payloadLen: 100_000, src: "192.0.2.5"}},
+		{"ipv4 BIG TCP of exactly 64 KB", wholePackets, func(t *testing.T, c *analyzetest.Capture) {
+			s := dataSegment(c, client4, server4)
+			s.PayloadLen = 1<<16 - 40
+			c.Write(s)
+		}, want{decoded: 1, version: 4, payloadLen: 1<<16 - 40, src: "192.0.2.5"}},
+		{"ipv4 BIG TCP, headers only", nil, func(t *testing.T, c *analyzetest.Capture) {
+			s := dataSegment(c, client4, server4)
+			s.PayloadLen = 100_000
+			c.Write(s)
+		}, want{decoded: 1, version: 4, payloadLen: 100_000, src: "192.0.2.5"}},
+		{"ipv4 BIG TCP with IP options", wholePackets, func(t *testing.T, c *analyzetest.Capture) {
+			ip := append(ipv4Header(6, 0, 0x4000, client4.Addr(), server4.Addr()), 0x94, 4, 0, 0) // router alert
+			ip[0] = 0x46
+			frame := append(append(append(ethHeader(0x0800), ip...), tcpHeader(t, 51234, 5201, 1001)...), make([]byte, 70_000)...)
+			c.WriteRaw(frame, len(frame))
+		}, want{decoded: 1, version: 4, payloadLen: 70_000, src: "192.0.2.5"}},
 		{"padded 60-byte ack", nil, func(t *testing.T, c *analyzetest.Capture) {
 			ack := analyzetest.Segment{Src: client4, Dst: server4, TCP: &layers.TCP{ACK: true, Seq: 1001, Ack: 5001, Window: 2048}}
 			data, _ := c.Frame(ack)
