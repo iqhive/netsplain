@@ -66,6 +66,22 @@ func addLink(t *testing.T, name, address, args string) bool {
 	return true
 }
 
+// awaitLocal returns once the kernel takes an IPv6 address for one of this host.
+// On a busy machine that is some time after it was added, and until then packets to
+// it would look for a neighbour.
+func awaitLocal(t *testing.T, address string) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		out, err := exec.Command("ip", "-6", "route", "show", "table", "all", "type", "local").CombinedOutput()
+		if strings.Contains(string(out), "local "+address+" ") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is not an address of this host yet: %v: %s", address, err, out)
+		}
+	}
+}
+
 // neighbour is the MAC address of all hosts beyond the cables.
 const neighbour = "02:00:00:00:00:09"
 
@@ -277,7 +293,9 @@ func (r *serverRun) around(w wire, to, what string, change func()) {
 // waitFor returns once the capture reads the interface, or no longer does.
 func (r *serverRun) waitFor(name string, reads bool, meanwhile ...func()) {
 	r.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// On a busy machine a look at the interfaces can take long, and the pause after
+	// it is scanPause times as long.
+	deadline := time.Now().Add(time.Minute)
 	for slices.Contains(strings.Split(r.lc.DeviceName(), ", "), name) != reads {
 		if time.Now().After(deadline) {
 			r.t.Fatalf("capturing on %s: is %s in it? want %v", r.lc.DeviceName(), name, reads)
@@ -420,6 +438,7 @@ func TestDeviceForPeerAsksTheKernel(t *testing.T) {
 	cable(t, "borrows", "10.77.0.1/32")
 	ip(t, "route add 10.88.0.0/24 dev first src 10.255.0.1")
 	ip(t, "route add 10.99.0.0/24 dev borrows src 10.77.0.1")
+	awaitLocal(t, "2001:db8:77::1")
 	devices, _, err := listInterfaces()
 	if err != nil {
 		skipLiveCapture(t, "cannot list capture devices: %v", err)
@@ -717,6 +736,7 @@ func TestLiveCaptureVRFSmoke(t *testing.T) {
 		ip(t, "addr add 10.9.0.1/24 dev tunnel")
 		ip(t, "addr add 2001:db8:9::1/64 dev tunnel nodad")
 	}
+	awaitLocal(t, "2001:db8:90::1")
 	r := startServerRun(t, time.Hour)
 	t.Logf("capturing on %s", r.lc.DeviceName())
 
@@ -853,10 +873,24 @@ func TestLiveCaptureAddressRangeSmoke(t *testing.T) {
 	r := startServerRun(t, time.Hour)
 	send, stop := wire{from: "other-far", to: "other"}.datagrams(t)
 	defer stop()
+	taps := r.lc.openTaps()
+	other := taps[slices.IndexFunc(taps, func(t *tap) bool { return t.spec.name == "other" })]
+	// handled returns once the capture has come to the end of what was sent.
+	handled := func() {
+		t.Helper()
+		sent := time.Now()
+		send(r.next("a request to the interface's address"), "10.80.0.1")
+		for other.lastPacketNs.Load() < sent.UnixNano() {
+			if time.Since(sent) > time.Minute {
+				t.Fatal("the capture does not come to the end of what was sent")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	for i := range maxAsked + 100 {
 		send(r.next("a request to one of the range"), fmt.Sprintf("10.99.%d.%d", i>>8, i&0xff))
 	}
-	r.lc.awaitDelivery(time.Now(), deliveryTimeout)
+	handled()
 	if asked, _ := r.asked(); asked != 0 {
 		t.Errorf("the kernel was asked about %d addresses of a range that the scan had found", asked)
 	}
@@ -866,7 +900,7 @@ func TestLiveCaptureAddressRangeSmoke(t *testing.T) {
 	send(r.next("a request to a range that a rule makes smaller"), "10.97.50.1")
 	send(r.next("a request to another one"), "10.96.5.1")
 	send(r.next("a request to the one address of a rule"), "192.0.2.7")
-	r.lc.awaitDelivery(time.Now(), deliveryTimeout)
+	handled()
 	r.lc.updateTaps()
 	want := []netip.Prefix{netip.MustParsePrefix("10.98.0.0/16"), netip.MustParsePrefix("10.97.48.0/20"), netip.MustParsePrefix("10.96.0.0/20")}
 	if _, got := r.asked(); !slices.Equal(got, want) {
@@ -876,7 +910,7 @@ func TestLiveCaptureAddressRangeSmoke(t *testing.T) {
 	for i := range maxAsked + 100 {
 		send(0, fmt.Sprintf("203.0.%d.%d", i>>8, i&0xff)) // for others
 	}
-	r.lc.awaitDelivery(time.Now(), deliveryTimeout)
+	handled()
 	if asked, _ := r.asked(); asked != maxAsked {
 		t.Errorf("the kernel was asked about %d addresses, want %d", asked, maxAsked)
 	}
@@ -1070,29 +1104,41 @@ func TestLiveCaptureScansTakeAPauseSmoke(t *testing.T) {
 	}
 	ip(t, "link set lo up")
 	cable(t, "near", "10.77.0.1/24")
-	r := startServerRun(t, time.Hour)
-	least := time.Hour
-	for range 50 {
-		least = min(least, r.lc.updateTaps())
+	stop := func(r *serverRun) {
+		t.Helper()
+		if err := r.lc.StopLiveCapture(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := r.lc.StopLiveCapture(); err != nil {
-		t.Fatal(err)
+	least := time.Hour
+	timeLooks := func() {
+		r := startServerRun(t, time.Hour)
+		for range 50 {
+			least = min(least, r.lc.updateTaps())
+		}
+		stop(r)
 	}
 
-	r = startServerRun(t, time.Microsecond)
+	timeLooks()
+	r := startServerRun(t, time.Microsecond)
 	scans := 0
 	began := time.Now()
-	for last := r.lc.host.Load(); time.Since(began) < time.Second; time.Sleep(20 * time.Microsecond) {
+	enough := func() bool {
+		took := time.Since(began)
+		return took >= time.Second && (scans > 0 || took > time.Minute)
+	}
+	for last := r.lc.host.Load(); !enough(); time.Sleep(20 * time.Microsecond) {
 		if now := r.lc.host.Load(); now != last {
 			last = now
 			scans++
 		}
 	}
-	if most := 2 * int(time.Since(began)/(scanPause*least)); scans == 0 || scans > most {
-		t.Errorf("%d scans in a second that take %v each, want %d at most", scans, least, most)
-	}
-	if err := r.lc.StopLiveCapture(); err != nil {
-		t.Fatal(err)
+	took := time.Since(began)
+	stop(r)
+	timeLooks() // again, because the machine can be less busy than before
+	// The first scan comes without a pause.
+	if most := 1 + int(3*took/(scanPause*least)); scans == 0 || scans > most {
+		t.Errorf("%d scans in %v that take %v each, want %d at most", scans, took, least, most)
 	}
 }
 

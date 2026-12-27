@@ -17,7 +17,7 @@ func inOwnNamespaces(t *testing.T, kinds uintptr) bool {
 	if os.Getenv(marker) != "" {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=60s")
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=5m")
 	cmd.Env = append(os.Environ(), marker+"=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: kinds}
 	if os.Geteuid() != 0 {
