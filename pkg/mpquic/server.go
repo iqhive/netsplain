@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,6 +87,7 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	}
 	sock.tagSink = !cfg.noPathTags
 	l := &Listener{sock: sock, scheduler: scheduler, maxPaths: maxPaths, conns: map[*ServerConn]struct{}{}}
+	sock.clients = l.clients
 	l.tr = &mpq.Transport{Conn: sock, ConnContext: connContext}
 	qc := baseConfig(maxPaths)
 	qc.MultipathControllerFactory = func() mpq.MultipathController { return newCtrl() }
@@ -138,6 +141,25 @@ func (l *Listener) Accept(ctx context.Context) (*ServerConn, error) {
 	l.conns[c] = struct{}{}
 	l.mu.Unlock()
 	return c, nil
+}
+
+// clients returns the tuples of the accepted connections, the address each
+// came from and those of its paths, with the connection's tag token.
+func (l *Listener) clients() []tagKey {
+	l.mu.Lock()
+	conns := slices.Collect(maps.Keys(l.conns))
+	l.mu.Unlock()
+	var out []tagKey
+	for _, c := range conns {
+		c.mu.Lock()
+		token := c.token
+		c.mu.Unlock()
+		out = append(out, tagKey{token: token, remote: addrPortOf(c.conn.RemoteAddr())})
+		for _, p := range c.conn.Paths() {
+			out = append(out, tagKey{token: token, remote: addrPortOf(p.RemoteAddr)})
+		}
+	}
+	return out
 }
 
 // Close closes every live connection with an error (the fork's

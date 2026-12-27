@@ -190,7 +190,7 @@ func TestMultiAddrPlatformLimitIsTheCommonOne(t *testing.T) {
 	}
 }
 
-// Idle tuples are swept; a full table stops counting new tuples rather
+// Idle tuples are swept; a full table makes room for new tuples rather
 // than growing.
 func TestSocketSweepAndCap(t *testing.T) {
 	s, err := listenSocket("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -201,13 +201,23 @@ func TestSocketSweepAndCap(t *testing.T) {
 	local := netip.MustParseAddr("127.0.0.1")
 	for i := 0; i < maxFlows+10; i++ {
 		s.countRx(local, netip.AddrPortFrom(local, uint16(1000+i)), 10)
+		if n := s.nflows.Load(); n > maxFlows {
+			t.Fatalf("%d tuples tracked, over the cap %d", n, maxFlows)
+		}
 	}
-	if n := s.nflows.Load(); n != maxFlows {
-		t.Fatalf("%d tuples tracked, want the cap %d", n, maxFlows)
+	flows := s.snapshot(nil)
+	for i := maxFlows; i < maxFlows+10; i++ {
+		if f := flows[flowKey{local: local, remote: netip.AddrPortFrom(local, uint16(1000+i))}]; f.rxPackets != 1 || f.rxBytes != 10 {
+			t.Fatalf("tuple %d, new to a full table, counts %+v", i, f)
+		}
+	}
+	tracked := s.nflows.Load()
+	if int(tracked) != len(flows) || tracked < maxFlows/2 {
+		t.Fatalf("nflows %d with %d tuples in the table, want the same and half the table kept", tracked, len(flows))
 	}
 	s.sweepIdle(time.Now())
-	if n := s.nflows.Load(); n != maxFlows {
-		t.Fatalf("fresh tuples swept: %d left", n)
+	if n := s.nflows.Load(); n != tracked {
+		t.Fatalf("fresh tuples swept: %d of %d left", n, tracked)
 	}
 	s.sweepIdle(time.Now().Add(2 * flowIdleTimeout))
 	if n := s.nflows.Load(); n != 0 || len(s.snapshot(nil)) != 0 {

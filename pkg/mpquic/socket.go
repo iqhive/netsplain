@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,12 +40,13 @@ type socket struct {
 
 	reader batchReader
 
-	// flows maps a flowKey to its *flowCounters; nflows counts its entries
-	// so a listener flooded with tuples stops creating more (maxFlows).
+	// flows maps a flowKey to its *flowCounters; nflows counts its entries,
+	// which maxFlows bounds.
 	flows  sync.Map
 	nflows atomic.Int64
 	// lastLocal maps a remote tuple to the local address its latest
-	// datagram arrived on (pinning listener only).
+	// datagram arrived on (pinning listener only). Each entry goes with the
+	// counters of that pair of addresses.
 	lastLocal sync.Map // netip.AddrPort -> netip.Addr
 
 	// tagSink makes the socket take path tags (pathtag.go) out of the read
@@ -53,11 +55,18 @@ type socket struct {
 	tagSink bool
 	tags    sync.Map // tagKey -> *tagEntry
 	ntags   atomic.Int64
+
+	// clients lists the tuples of a listener's accepted connections, each
+	// with the connection's tag token, which keep their entries in a full
+	// table. room admits one makeRoom at a time.
+	clients func() []tagKey
+	room    sync.Mutex
 }
 
-// maxFlows bounds the tuples a socket keeps counters for. A listener sweeps
-// idle tuples when a session ends (sweepIdle); the cap only matters under a
-// flood of spoofed sources, which then simply go uncounted.
+// maxFlows bounds the tuples a socket keeps counters for, and the path tags
+// a listener remembers. A listener forgets idle ones when a session ends
+// (sweepIdle). Anyone can fill the tables with datagrams from made-up
+// sources, so a full one makes room for the next entry (makeRoom).
 const maxFlows = 4096
 
 // flowIdleTimeout is how long a tuple's counters survive without a packet:
@@ -215,6 +224,8 @@ func listenSocket(network string, laddr *net.UDPAddr) (*socket, error) {
 }
 
 func newSocket(udp *net.UDPConn) *socket {
+	// quic-go asks for 7 MB itself, which FreeBSD refuses.
+	_ = common.SetUDPBuffers(udp)
 	bound := udp.LocalAddr().(*net.UDPAddr)
 	ap := bound.AddrPort()
 	return &socket{
@@ -223,6 +234,7 @@ func newSocket(udp *net.UDPConn) *socket {
 		port:    ap.Port(),
 		bound:   ap.Addr().Unmap(),
 		reader:  newBatchReader(udp),
+		clients: func() []tagKey { return nil },
 	}
 }
 
@@ -230,51 +242,105 @@ func newSocket(udp *net.UDPConn) *socket {
 // or the bound address.
 func (s *socket) LocalAddr() net.Addr { return s.local }
 
-// counters returns the tuple's counters, creating them unless the socket
-// already tracks maxFlows tuples (then nil: the datagram goes uncounted).
-func (s *socket) counters(local netip.Addr, remote netip.AddrPort) *flowCounters {
+// counters returns the tuple's counters, creating them for a new tuple.
+func (s *socket) counters(local netip.Addr, remote netip.AddrPort, now int64) *flowCounters {
 	k := flowKey{local: local.Unmap().WithZone(""), remote: unmapAP(remote)}
 	if v, ok := s.flows.Load(k); ok {
 		return v.(*flowCounters)
 	}
 	if s.nflows.Load() >= maxFlows {
-		return nil
+		s.makeFlowRoom()
 	}
-	v, loaded := s.flows.LoadOrStore(k, &flowCounters{})
+	f := &flowCounters{}
+	f.last.Store(now)
+	v, loaded := s.flows.LoadOrStore(k, f)
 	if !loaded {
 		s.nflows.Add(1)
 	}
 	return v.(*flowCounters)
 }
 
-func (s *socket) countTx(local netip.Addr, remote netip.AddrPort, packets, bytes int) {
-	f := s.counters(local, remote)
-	if f == nil {
-		return
+// makeFlowRoom makes room in a full table of counters.
+func (s *socket) makeFlowRoom() {
+	clients := map[netip.AddrPort]bool{}
+	for _, c := range s.clients() {
+		clients[c.remote] = true
 	}
+	s.makeRoom(&s.flows, &s.nflows,
+		func(k any) bool { return clients[k.(flowKey).remote] },
+		func(v any) int64 { return v.(*flowCounters).last.Load() })
+	s.dropUnusedPins()
+}
+
+// makeRoom drops entries from a full table, n being its size: of those that
+// belong to no accepted connection (client), the half that has been quiet
+// for longest (last). A flood of made-up sources thus displaces itself, for
+// one pass over the table per couple of thousand new entries. When accepted
+// connections fill most of the table, theirs are dropped by age too, or
+// every new entry would cost a pass.
+func (s *socket) makeRoom(table *sync.Map, n *atomic.Int64, client func(k any) bool, last func(v any) int64) {
+	s.room.Lock()
+	defer s.room.Unlock()
+	if n.Load() < maxFlows {
+		return // another goroutine made room meanwhile
+	}
+	var all, others []int64
+	table.Range(func(k, v any) bool {
+		at := last(v)
+		all = append(all, at)
+		if !client(k) {
+			others = append(others, at)
+		}
+		return true
+	})
+	if len(others) < maxFlows/4 {
+		others, client = all, func(any) bool { return false }
+	}
+	if len(others) == 0 {
+		return // swept meanwhile
+	}
+	slices.Sort(others)
+	cutoff := others[len(others)/2]
+	table.Range(func(k, v any) bool {
+		if last(v) <= cutoff && !client(k) && table.CompareAndDelete(k, v) {
+			n.Add(-1)
+		}
+		return true
+	})
+}
+
+// dropUnusedPins forgets the pinned sources whose tuples are no longer
+// counted.
+func (s *socket) dropUnusedPins() {
+	s.lastLocal.Range(func(r, local any) bool {
+		if _, ok := s.flows.Load(flowKey{local: local.(netip.Addr), remote: r.(netip.AddrPort)}); !ok {
+			s.lastLocal.CompareAndDelete(r, local)
+		}
+		return true
+	})
+}
+
+func (s *socket) countTx(local netip.Addr, remote netip.AddrPort, packets, bytes int) *flowCounters {
 	now := time.Now().UnixNano()
+	f := s.counters(local, remote, now)
 	f.txPackets.Add(uint64(packets))
 	f.txBytes.Add(uint64(bytes))
 	if f.firstTx.Load() == 0 {
 		f.firstTx.CompareAndSwap(0, now)
 	}
 	f.last.Store(now)
+	return f
 }
 
 // uncountTx takes back a countTx whose send failed.
-func (s *socket) uncountTx(local netip.Addr, remote netip.AddrPort, packets, bytes int) {
-	if f := s.counters(local, remote); f != nil {
-		f.txPackets.Add(^uint64(packets - 1))
-		f.txBytes.Add(^uint64(bytes - 1))
-	}
+func (f *flowCounters) uncountTx(packets, bytes int) {
+	f.txPackets.Add(^uint64(packets - 1))
+	f.txBytes.Add(^uint64(bytes - 1))
 }
 
 func (s *socket) countRx(local netip.Addr, remote netip.AddrPort, bytes int) {
-	f := s.counters(local, remote)
-	if f == nil {
-		return
-	}
 	now := time.Now().UnixNano()
+	f := s.counters(local, remote, now)
 	f.rxPackets.Add(1)
 	f.rxBytes.Add(uint64(bytes))
 	if f.firstRx.Load() == 0 {
@@ -320,7 +386,7 @@ func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error)
 	if seg > 0 && len(b) > seg {
 		packets = (len(b) + seg - 1) / seg
 	}
-	s.countTx(src, remote, packets, len(b))
+	counted := s.countTx(src, remote, packets, len(b))
 	var n, oobn int
 	var err error
 	switch {
@@ -331,7 +397,7 @@ func (s *socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error)
 		n, oobn, err = s.UDPConn.WriteMsgUDP(b, oob, addr)
 	}
 	if err != nil {
-		s.uncountTx(src, remote, packets, len(b))
+		counted.uncountTx(packets, len(b))
 	}
 	if err != nil && s.primary.IsValid() && !src.IsUnspecified() {
 		// The fork closes the connection on any send error, and the error
@@ -383,19 +449,18 @@ func (s *socket) countRxOOB(oob []byte, addr net.Addr, n int) {
 	}
 	remote := ua.AddrPort()
 	dst := oobDest(oob)
-	switch {
-	case !dst.IsValid():
-		dst = s.bound
-
-	case s.pin:
+	if !dst.IsValid() {
+		s.countRx(s.bound, remote, n)
+		return
+	}
+	// Counted first: a pin without counters is dropped (dropUnusedPins).
+	s.countRx(dst, remote, n)
+	if s.pin {
 		r := unmapAP(remote)
 		if v, ok := s.lastLocal.Load(r); !ok || v.(netip.Addr) != dst {
-			if ok || s.nflows.Load() < maxFlows {
-				s.lastLocal.Store(r, dst)
-			}
+			s.lastLocal.Store(r, dst)
 		}
 	}
-	s.countRx(dst, remote, n)
 }
 
 // snapshot returns the counters of every tuple whose remote satisfies keep
@@ -423,31 +488,17 @@ func (s *socket) snapshot(keep func(netip.AddrPort) bool) map[flowKey]flowCount 
 func (s *socket) sweepIdle(now time.Time) {
 	s.sweepTags(now)
 	cutoff := now.Add(-flowIdleTimeout).UnixNano()
-	idle := map[netip.AddrPort]bool{}
-	live := map[netip.AddrPort]bool{}
 	s.flows.Range(func(k, v any) bool {
-		key, f := k.(flowKey), v.(*flowCounters)
-		switch {
-		case f.last.Load() < cutoff:
-			// Sessions ending together sweep concurrently and visit the
-			// same keys: only the sweep that removes the entry may count it,
-			// or nflows drifts below the real count and maxFlows stops
-			// bounding the maps.
-			if s.flows.CompareAndDelete(k, v) {
-				s.nflows.Add(-1)
-			}
-			idle[key.remote] = true
-
-		default:
-			live[key.remote] = true
+		// Sessions ending together sweep concurrently and visit the
+		// same keys: only the sweep that removes the entry may count it,
+		// or nflows drifts below the real count and maxFlows stops
+		// bounding the maps.
+		if v.(*flowCounters).last.Load() < cutoff && s.flows.CompareAndDelete(k, v) {
+			s.nflows.Add(-1)
 		}
 		return true
 	})
-	for r := range idle {
-		if !live[r] {
-			s.lastLocal.Delete(r)
-		}
-	}
+	s.dropUnusedPins()
 }
 
 // localString formats a local address of this socket as ip:port.

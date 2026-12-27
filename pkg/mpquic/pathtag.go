@@ -125,12 +125,24 @@ func (s *socket) takeTag(b []byte, addr net.Addr) bool {
 		return true
 	}
 	if s.ntags.Load() >= maxFlows {
-		return true
+		s.makeTagRoom()
 	}
 	if _, loaded := s.tags.LoadOrStore(k, e); !loaded {
 		s.ntags.Add(1)
 	}
 	return true
+}
+
+// makeTagRoom makes room in a full table of tags. A tag is a client's when
+// its token is too: one with a made-up token can come from any address.
+func (s *socket) makeTagRoom() {
+	clients := map[tagKey]bool{}
+	for _, c := range s.clients() {
+		clients[c] = true
+	}
+	s.makeRoom(&s.tags, &s.ntags,
+		func(k any) bool { return clients[k.(tagKey)] },
+		func(v any) int64 { return v.(*tagEntry).at })
 }
 
 // tagged returns the client tuples the tags of token named, by the remote
