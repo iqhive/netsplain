@@ -39,7 +39,8 @@ type pcapAnalysisDocument struct {
 // runAnalyzePCAP is the offline mode (--analyze-pcap): it analyzes the
 // captures the flag names, prints the report (only the JSON document with
 // --json), writes --export-results, and returns the exit status: 1 when
-// nothing could be analyzed, else 0. Findings never change it.
+// nothing could be analyzed or the report could not be written, else 0.
+// Findings never change it.
 func runAnalyzePCAP(cfg *config.Config) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -54,32 +55,39 @@ func runAnalyzePCAP(cfg *config.Config) int {
 		iqlog.Errorf("PCAP analysis: encoding the report: %v", err)
 		return 1
 	}
+	var lost error
 	switch {
 	case cfg.JSONOutput():
-		fmt.Fprintln(analysisOut, string(data))
+		_, lost = fmt.Fprintln(analysisOut, string(data))
 
 	default:
 		printBanner()
 		if s := common.FormatPCAPAnalysis(analyses, true); s != "" {
-			fmt.Fprint(analysisOut, s)
+			_, lost = fmt.Fprint(analysisOut, s)
 		}
+	}
+	status := 0
+	if lost != nil {
+		iqlog.Errorf("Failed to write the PCAP analysis: %v", lost)
+		status = exitNoResult
 	}
 	if path := cfg.ExportResults(); path != "" {
 		if dir := filepath.Dir(path); dir != "." {
 			if err := os.MkdirAll(dir, 0o750); err != nil {
 				iqlog.Errorf("Failed to export the PCAP analysis to %s: %v", path, err)
-				return 0
+				return exitNoResult
 			}
 		}
 		switch err := os.WriteFile(path, append(data, '\n'), 0o600); {
 		case err != nil:
 			iqlog.Errorf("Failed to export the PCAP analysis to %s: %v", path, err)
+			return exitNoResult
 
 		case !cfg.JSONOutput():
 			fmt.Fprintf(analysisOut, "\nPCAP analysis exported to %s\n", path)
 		}
 	}
-	return 0
+	return status
 }
 
 // analyzeCaptures resolves --analyze-pcap (and --analyze-pcap-peer) and

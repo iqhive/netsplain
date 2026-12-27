@@ -52,35 +52,43 @@ func mockLookupIP(f lookupIPFunc) func() {
 	return func() { lookupIP = origLookupIP }
 }
 
-func TestGetClientPort(t *testing.T) {
-	tests := []struct {
-		name       string
-		client     string
-		serverPort int
-		wantPort   int
-		wantErr    bool
+// A port in the server address stands for TCP and UDP, each unless its own
+// flag moved it off the default. The two are looked at separately, so one
+// flag that names the address's port does not leave the other at 5201.
+func TestPortsFor(t *testing.T) {
+	for _, tt := range []struct {
+		address          string
+		tcpFlag, udpFlag int
+		tcp, udp         int
 	}{
-		{"valid host:port", "127.0.0.1:1234", 5201, 1234, false},
-		{"missing port, use default", "127.0.0.1", 5201, 5201, false},
-		{"invalid port", "127.0.0.1:abc", 5201, 0, true},
-		{"empty client, use default", "", 5201, 5201, false},
-		{"ipv6 with port", "[::1]:5678", 5201, 5678, false},
-		{"ipv6 without port", "::1", 5201, 5201, false},
+		{"127.0.0.1", 5201, 5201, 5201, 5201},
+		{"127.0.0.1", 6000, 7000, 6000, 7000},
+		{"", 5201, 5201, 5201, 5201},
+		{"::1", 5201, 5201, 5201, 5201},
+		{"[::1]", 5201, 5201, 5201, 5201},
+		{"127.0.0.1:6000", 5201, 5201, 6000, 6000},
+		{"[::1]:6000", 5201, 5201, 6000, 6000},
+		{"example.com:5201", 5201, 5201, 5201, 5201},
+		// One flag names the same port as the address.
+		{"example.com:6000", 6000, 5201, 6000, 6000},
+		{"example.com:6000", 5201, 6000, 6000, 6000},
+		// A flag that names another port wins.
+		{"example.com:6000", 7000, 5201, 7000, 6000},
+		{"example.com:6000", 5201, 7000, 6000, 7000},
+		{"example.com:6000", 7000, 8000, 7000, 8000},
+		{"example.com:5201", 6000, 5201, 6000, 5201},
+	} {
+		cfg := &Config{TCPPort: func() int { return tt.tcpFlag }, UDPPort: func() int { return tt.udpFlag }}
+		tcp, udp, err := cfg.PortsFor(tt.address)
+		if err != nil || tcp != tt.tcp || udp != tt.udp {
+			t.Errorf("PortsFor(%q) with --tcp-port %d --udp-port %d = %d, %d, %v; want %d, %d", tt.address, tt.tcpFlag, tt.udpFlag, tcp, udp, err, tt.tcp, tt.udp)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := makeConfig(tt.client, tt.serverPort)
-			if tt.name == "ipv6 without port" {
-				t.Logf("DEBUG: serverPort = %v", tt.serverPort)
-			}
-			got, err := cfg.GetClientPort()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GetClientPort() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if got != tt.wantPort {
-				t.Errorf("GetClientPort() = %v, want %v", got, tt.wantPort)
-			}
-		})
+	cfg := &Config{TCPPort: func() int { return 5201 }, UDPPort: func() int { return 5201 }}
+	for _, address := range []string{"127.0.0.1:abc", "example.com:65536", "example.com:-1"} {
+		if tcp, udp, err := cfg.PortsFor(address); err == nil {
+			t.Errorf("PortsFor(%q) = %d, %d; want an error", address, tcp, udp)
+		}
 	}
 }
 

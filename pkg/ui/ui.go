@@ -76,7 +76,7 @@ type model struct {
 	apiEndpoint string
 	apiKey      string
 	inputBuffer string
-	inputMode   string // "endpoint" or "key"
+	inputMode   string // "endpoint", "key" or "target"
 
 	currentTest    string
 	totalTests     int
@@ -412,6 +412,13 @@ func (m model) updateRemoteConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		case m.inputMode == "key":
 			m.apiKey = m.inputBuffer
+			m.inputMode = "target"
+			m.inputBuffer = m.serverAddr
+
+		case m.inputMode == "target":
+			if target := strings.TrimSpace(m.inputBuffer); target != "" {
+				m.serverAddr = target
+			}
 			m.currentScreen = mainMenuScreen
 			m.cursor = 0
 			m.inputBuffer = ""
@@ -546,15 +553,10 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 		return
 	}
 
-	tcpPort, udpPort := m.cfg.TCPPort(), m.cfg.UDPPort()
-	if port, err := m.cfg.GetPortFor(target); err == nil && port > 0 && port != tcpPort {
-		const defaultPort = 5201
-		if tcpPort == defaultPort {
-			tcpPort = port
-		}
-		if udpPort == defaultPort {
-			udpPort = port
-		}
+	tcpPort, udpPort, err := m.cfg.PortsFor(target)
+	if err != nil {
+		ch <- testCompleteMsg{err: err}
+		return
 	}
 
 	addresses := []struct {
@@ -576,8 +578,15 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 		}{"IPv6", ipv6.String()})
 	}
 
+	// The DNS test queries --dns-server-ip, not the server under test, so it
+	// runs once whatever the number of addresses, and belongs to none.
+	_, dnsPending := m.selected[testDNS]
+
 	completedTests := 0
 	totalTests := len(addresses) * countSelectedGroups(m.selected)
+	if dnsPending && len(addresses) > 1 {
+		totalTests -= len(addresses) - 1
+	}
 
 	report := func(label string, p common.TestProgress) {
 		ch <- testProgressMsg{
@@ -729,21 +738,21 @@ func (m model) runLocalTestsWithProgress(ch chan tea.Msg) {
 			completedTests++
 		}
 
-		if _, ok := m.selected[testDNS]; ok {
-			label := fmt.Sprintf("DNS (%s)", a.label)
+		if dnsPending {
+			dnsPending = false
 			result, err := c.RunDNSTestWithProgress(common.DNSTestParams{
 				Queries:    m.cfg.DNSQueries(),
 				Serial:     m.cfg.DNSSerial(),
 				Parallel:   m.cfg.DNSParallel(),
 				RecordType: m.cfg.DNSRecordType(),
 				RecordName: m.cfg.DNSRecordName(),
-			}, func(p common.TestProgress) { report(label, p) })
+			}, func(p common.TestProgress) { report("DNS", p) })
 			switch {
 			case err != nil:
-				errs = append(errs, fmt.Sprintf("DNS (%s): %v", a.label, err))
+				errs = append(errs, fmt.Sprintf("DNS: %v", err))
 
 			default:
-				results = append(results, withAddress(*result, a.addr))
+				results = append(results, *result)
 			}
 			completedTests++
 		}
@@ -784,6 +793,12 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 	var results []common.TestResult
 	var errs []string
 
+	target, err := remoteTargetFor(m.cfg, m.serverAddr)
+	if err != nil {
+		ch <- testCompleteMsg{err: err}
+		return
+	}
+
 	record := func(name string, result *common.TestResult, err error) {
 		switch {
 		case err != nil:
@@ -816,7 +831,7 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 
 	if _, ok := m.selected[testTCP]; ok {
 		runGroup("TCP", func() {
-			result, err := m.callRemoteAPI("/api/test/tcp", tcpAPIParams(m.cfg, serverHost(m.serverAddr)))
+			result, err := m.callRemoteAPI("/api/test/tcp", tcpAPIParams(m.cfg, target))
 			record("TCP", result, err)
 		})
 	}
@@ -824,11 +839,12 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 	if _, ok := m.selected[testUDP]; ok {
 		runGroup("UDP", func() {
 			result, err := m.callRemoteAPI("/api/test/udp", map[string]interface{}{
-				"server-addr":     serverHost(m.serverAddr),
-				"server-udp-port": m.cfg.UDPPort(),
+				"server-addr":     target.host,
+				"server-udp-port": target.udpPort,
 				"size":            common.SmallTest,
 				"duration":        m.cfg.Duration(),
 				"bandwidth":       m.cfg.UDPBandwidth(),
+				"one-way":         m.cfg.RequestOneWay(),
 				"verbose":         m.cfg.Verbose(),
 				"use-tls":         m.cfg.UseTLS(),
 				"use-ipv6":        m.cfg.UseIPv6(),
@@ -839,7 +855,7 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 
 	if _, ok := m.selected[testBufferbloat]; ok {
 		runGroup("Bufferbloat", func() {
-			result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, serverHost(m.serverAddr)))
+			result, err := m.callRemoteAPI("/api/test/bufferbloat", bufferbloatAPIParams(m.cfg, target))
 			record("Bufferbloat", result, err)
 		})
 	}
@@ -847,10 +863,11 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 	if _, ok := m.selected[testQUIC]; ok {
 		runGroup("QUIC", func() {
 			result, err := m.callRemoteAPI("/api/test/quic", map[string]interface{}{
-				"server_addr":      serverHost(m.serverAddr),
+				"server_addr":      target.host,
 				"server_quic_port": m.cfg.QUICPort(),
 				"size":             common.SmallTest,
 				"duration":         m.cfg.Duration(),
+				"one_way":          m.cfg.RequestOneWay(),
 				"verbose":          m.cfg.Verbose(),
 				"use_tls":          m.cfg.UseTLS(),
 				"use_ipv6":         m.cfg.UseIPv6(),
@@ -861,7 +878,7 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 
 	if _, ok := m.selected[testMPQUIC]; ok {
 		runGroup("MP-QUIC", func() {
-			result, err := m.callRemoteAPI("/api/test/mp_quic", mpquicAPIParams(m.cfg, serverHost(m.serverAddr)))
+			result, err := m.callRemoteAPI("/api/test/mp_quic", mpquicAPIParams(m.cfg, target.host))
 			record("MP-QUIC", result, err)
 		})
 	}
@@ -869,8 +886,8 @@ func (m model) runRemoteTests(ch chan tea.Msg) {
 	if _, ok := m.selected[testMTU]; ok {
 		runGroup("MTU Discovery", func() {
 			mtuResult, err := m.callRemoteMTU("/api/test/mtu", map[string]interface{}{
-				"server_addr": serverHost(m.serverAddr),
-				"server_port": m.cfg.UDPPort(),
+				"server_addr": target.host,
+				"server_port": target.udpPort,
 				"verbose":     m.cfg.Verbose(),
 				"use_tls":     m.cfg.UseTLS(),
 				"use_ipv6":    m.cfg.UseIPv6(),
@@ -1219,6 +1236,11 @@ func (m model) viewRemoteConfig() string {
 		s += fmt.Sprintf("API Endpoint: %s\n", m.apiEndpoint)
 		s += fmt.Sprintf("API Key: %s\n\n", strings.Repeat("*", utf8.RuneCountInString(m.inputBuffer)))
 		s += helpStyle.Render("Enter the API key, then press Enter")
+
+	case m.inputMode == "target":
+		s += fmt.Sprintf("API Endpoint: %s\n", m.apiEndpoint)
+		s += fmt.Sprintf("Target Server: %s\n\n", m.inputBuffer)
+		s += helpStyle.Render("Enter the NetSplain server the API host tests against (host:port, as that host reaches it), then press Enter")
 	}
 
 	s += "\n\n" + helpStyle.Render("Type to input, Enter to confirm, Esc to go back")
@@ -1798,7 +1820,7 @@ func (m model) formatBufferbloatTableFor(results []common.TestResult) string {
 		s.WriteString(fmt.Sprintf("%-20s %-12s %-12.2f %-12s\n", "Bufferbloat (ms)", "-", result.BufferbloatMs, "-"))
 	}
 
-	if result.LoadedThroughputUplinkMbps > 0 {
+	if result.LoadedThroughputUplinkMbps > 0 || result.BytesSent > 0 {
 		delta := result.LoadedThroughputUplinkMbps - 0
 		s.WriteString(fmt.Sprintf("%-20s %-12.2f %-12.2f %-12.2f\n", "Uplink throughput", 0.0, delta, result.LoadedThroughputUplinkMbps))
 	}
@@ -1920,19 +1942,35 @@ func progressPhase(status string) string {
 	return status
 }
 
+// remoteTarget is the server a remote API is asked to test, with the ports
+// a port typed into its address stands for, as in local mode.
+type remoteTarget struct {
+	host             string
+	tcpPort, udpPort int
+}
+
+func remoteTargetFor(cfg *config.Config, serverAddr string) (remoteTarget, error) {
+	tcp, udp, err := cfg.PortsFor(serverAddr)
+	if err != nil {
+		return remoteTarget{}, fmt.Errorf("target server %q: %w", serverAddr, err)
+	}
+	return remoteTarget{host: serverHost(serverAddr), tcpPort: tcp, udpPort: udp}, nil
+}
+
 // tcpAPIParams builds the request body for /api/test/tcp. The API server
 // dials every stream with TCP Fast Open unless told otherwise, so
 // --use-tcp-fast-open=false travels as no-fast-open (the handler folds
 // '-' to '_'), as it is honoured in local mode.
-func tcpAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} {
+func tcpAPIParams(cfg *config.Config, target remoteTarget) map[string]interface{} {
 	return map[string]interface{}{
-		"server-addr":     serverAddr,
-		"server-tcp-port": cfg.TCPPort(),
+		"server-addr":     target.host,
+		"server-tcp-port": target.tcpPort,
 		"server-tls-port": cfg.TLSPort(),
 		"size":            common.SmallTest,
 		"parallel":        cfg.Parallel(),
 		"duration":        cfg.Duration(),
 		"buffer-size":     cfg.TCPBufferSize(),
+		"one-way":         cfg.RequestOneWay(),
 		"verbose":         cfg.Verbose(),
 		"use-tls":         cfg.UseTLS(),
 		"use-ipv6":        cfg.UseIPv6(),
@@ -1942,12 +1980,12 @@ func tcpAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} 
 
 // bufferbloatAPIParams builds the /api/test/bufferbloat body using the
 // handler's snake_case JSON tags.
-func bufferbloatAPIParams(cfg *config.Config, serverAddr string) map[string]interface{} {
+func bufferbloatAPIParams(cfg *config.Config, target remoteTarget) map[string]interface{} {
 	return map[string]interface{}{
-		"server_addr":      serverAddr,
-		"server_tcp_port":  cfg.TCPPort(),
+		"server_addr":      target.host,
+		"server_tcp_port":  target.tcpPort,
 		"server_tls_port":  cfg.TLSPort(),
-		"server_udp_port":  cfg.UDPPort(),
+		"server_udp_port":  target.udpPort,
 		"server_quic_port": cfg.QUICPort(),
 		"duration":         cfg.BBDuration(),
 		"probe_hz":         cfg.BBProbeHz(),

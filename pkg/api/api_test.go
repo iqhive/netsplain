@@ -283,7 +283,11 @@ func TestAPIKeyAuthentication(t *testing.T) {
 
 func TestStartHTTPServerWithoutAPIKey(t *testing.T) {
 	a := NewAPI(nil)
-	err := a.StartHTTPServer("127.0.0.1:0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.StartHTTPServer(l)
 
 	if err == nil {
 		t.Error("StartHTTPServer should return error when auth manager is not set")

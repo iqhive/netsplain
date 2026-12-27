@@ -512,7 +512,7 @@ func TestCursorResetsWhenReturningToMenu(t *testing.T) {
 		{name: "server config esc", screen: serverConfigScreen, cursor: 3, key: tea.KeyMsg{Type: tea.KeyEsc}, wantScreen: mainMenuScreen},
 		{name: "server config enter", screen: serverConfigScreen, cursor: 3, key: tea.KeyMsg{Type: tea.KeyEnter}, wantScreen: mainMenuScreen},
 		{name: "remote config esc", screen: remoteConfigScreen, inputMode: "endpoint", cursor: 3, key: tea.KeyMsg{Type: tea.KeyEsc}, wantScreen: connectionModeScreen},
-		{name: "remote config key enter", screen: remoteConfigScreen, inputMode: "key", cursor: 3, key: tea.KeyMsg{Type: tea.KeyEnter}, wantScreen: mainMenuScreen},
+		{name: "remote config target enter", screen: remoteConfigScreen, inputMode: "target", cursor: 3, key: tea.KeyMsg{Type: tea.KeyEnter}, wantScreen: mainMenuScreen},
 		{name: "main menu esc", screen: mainMenuScreen, cursor: 2, key: tea.KeyMsg{Type: tea.KeyEsc}, wantScreen: connectionModeScreen},
 	}
 
@@ -645,4 +645,13 @@ func TestBufferbloatLoadedLatencyFallback(t *testing.T) {
 			t.Errorf("unexpected latency row:\n%s", table)
 		}
 	})
+}
+
+// An uplink load of which nothing arrived is a measurement, so its 0 is
+// shown.
+func TestFormatBufferbloatShowsZeroUplinkThroughput(t *testing.T) {
+	r := common.TestResult{Type: common.BufferbloatTest, BaselineLatencyMs: 10, LoadedLatencyMs: 40, BytesSent: 1 << 20, PacketLoss: 100}
+	if out := bareModel().formatBufferbloatTable([]common.TestResult{r}); !strings.Contains(out, "Uplink throughput") {
+		t.Errorf("no uplink throughput row for a load that was all lost:\n%s", out)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"slices"
@@ -1666,14 +1667,16 @@ func (a *API) logAuditEvent(r *http.Request, statusCode int, duration time.Durat
 	a.authManager.LogAudit(event)
 }
 
-// StartHTTPServer serves the API on addr and blocks until the HTTP server stops or fails.
-func (a *API) StartHTTPServer(addr string) error {
+// StartHTTPServer serves the API on l, which it closes, and blocks until the
+// HTTP server stops or fails. The caller listens, so it knows that the
+// address was free before it goes on.
+func (a *API) StartHTTPServer(l net.Listener) error {
+	defer l.Close()
 	if a.authManager == nil {
 		return fmt.Errorf("authentication manager not configured. Please set API authentication parameters to enable the API server")
 	}
 
 	server := &http.Server{
-		Addr:              addr,
 		Handler:           a.HTTPHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -1687,7 +1690,7 @@ func (a *API) StartHTTPServer(addr string) error {
 	a.httpServer = server
 	a.httpMu.Unlock()
 
-	return server.ListenAndServe()
+	return server.Serve(l)
 }
 
 // httpShutdownGrace bounds how long StopHTTPServer waits for in-flight API

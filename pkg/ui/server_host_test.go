@@ -26,7 +26,11 @@ func TestServerHost(t *testing.T) {
 	if err := cfg.Init(cfg); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if got := bufferbloatAPIParams(cfg, serverHost("localhost:5201"))["server_addr"]; got != "localhost" {
+	target, err := remoteTargetFor(cfg, "localhost:5201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bufferbloatAPIParams(cfg, target)["server_addr"]; got != "localhost" {
 		t.Errorf("bufferbloat params server_addr = %v, want localhost", got)
 	}
 }
@@ -38,11 +42,12 @@ func TestTCPAPIParamsFastOpen(t *testing.T) {
 	if err := cfg.Init(cfg); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if got := tcpAPIParams(cfg, "localhost")["no-fast-open"]; got != false {
+	target := remoteTarget{host: "localhost", tcpPort: 5201, udpPort: 5201}
+	if got := tcpAPIParams(cfg, target)["no-fast-open"]; got != false {
 		t.Errorf("default no-fast-open = %v, want false", got)
 	}
 	cfg.UseTCPFastOpen = func() bool { return false }
-	params := tcpAPIParams(cfg, "localhost")
+	params := tcpAPIParams(cfg, target)
 	if got := params["no-fast-open"]; got != true {
 		t.Errorf("--use-tcp-fast-open=false sends no-fast-open = %v, want true", got)
 	}

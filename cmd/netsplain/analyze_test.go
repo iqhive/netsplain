@@ -148,6 +148,32 @@ func TestRunAnalyzePCAP(t *testing.T) {
 	if code := runAnalyzePCAP(newTestConfig(t, map[string]interface{}{"analyze-pcap": filepath.Join(dir, "missing.pcap")})); code != 1 {
 		t.Fatalf("a missing capture exits %d, want 1", code)
 	}
+
+	// Below a file, and in place of a directory.
+	for _, lost := range []string{filepath.Join(path, "analysis.json"), filepath.Join(path, "dir", "analysis.json"), dir} {
+		if code := runAnalyzePCAP(newTestConfig(t, map[string]interface{}{"analyze-pcap": path, "export-results": lost})); code != 1 {
+			t.Errorf("an export to %s that cannot be written exits %d, want 1", lost, code)
+		}
+	}
+
+	// Output that goes nowhere, as to a full disk; the export still works.
+	readOnly, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	analysisOut = readOnly
+	for _, asJSON := range []bool{true, false} {
+		if err := os.Remove(export); err != nil {
+			t.Fatal(err)
+		}
+		if code := runAnalyzePCAP(newTestConfig(t, map[string]interface{}{"analyze-pcap": path, "json": asJSON, "export-results": export})); code != 1 {
+			t.Errorf("a report that cannot be written (--json=%v) exits %d, want 1", asJSON, code)
+		}
+		if _, err := os.Stat(export); err != nil {
+			t.Errorf("the export is missing as well: %v", err)
+		}
+	}
 }
 
 // A pair analysis needs exactly one capture on each side.

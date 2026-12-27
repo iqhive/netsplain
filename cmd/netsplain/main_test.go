@@ -287,20 +287,41 @@ func TestNoteFastOpenStall(t *testing.T) {
 	}
 }
 
-// The summary's test duration leaves out investigations: an earlier
-// address's investigation that ran before the last address's tests ended
-// is subtracted (the last address's own come after the end time).
-func TestTestDuration(t *testing.T) {
-	start := time.Unix(0, 0).UTC()
-	end := start.Add(30 * time.Second)
-	if got := testDuration(start, end, 0); got != 30*time.Second {
-		t.Errorf("no investigation: %v", got)
+// The summary's test duration is the time the tests took. What follows an
+// address's tests, such as its investigations and the analysis of its
+// capture, is not part of it even when another address's tests come after.
+func TestTestDurationLeavesOutTheGaps(t *testing.T) {
+	at := func(s int) time.Time { return time.Unix(int64(s), 0) }
+	var w stopwatch
+	w.start(at(0))
+	w.stop(at(10))
+	// 8 s of PCAP analysis, 12 s of investigations.
+	w.start(at(30))
+	w.stop(at(45))
+	if w.total != 25*time.Second {
+		t.Errorf("10 s and 15 s of tests with 20 s in between: %v, want 25s", w.total)
 	}
-	if got := testDuration(start, end, 12*time.Second); got != 18*time.Second {
-		t.Errorf("12 s of investigation in between: %v", got)
-	}
-	if got := testDuration(start, end, time.Minute); got != 0 {
-		t.Errorf("clamped: %v", got)
+}
+
+func TestClientExitStatus(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		interrupted     bool
+		results, failed int
+		outputLost      bool
+		want            int
+	}{
+		{"every test produced a result", false, 3, 0, false, 0},
+		{"some failed", false, 2, 1, false, 2},
+		{"no result", false, 0, 3, false, 1},
+		{"results not exported", false, 3, 0, true, 1},
+		{"some failed and results not exported", false, 2, 1, true, 1},
+		{"interrupted", true, 2, 1, false, 130},
+		{"interrupted before any result", true, 0, 1, false, 130},
+	} {
+		if got := clientExitStatus(tt.interrupted, tt.results, tt.failed, tt.outputLost); got != tt.want {
+			t.Errorf("%s: exit status %d, want %d", tt.name, got, tt.want)
+		}
 	}
 }
 
@@ -352,6 +373,32 @@ func TestServerMPQUICWiring(t *testing.T) {
 	}
 	if got := mpquicListenerLine(o, false, 0); got != "MP-QUIC listener: off (see warning above)" {
 		t.Errorf("failed listener line %q", got)
+	}
+}
+
+// The port in --client reaches the UDP tests also when --tcp-port already
+// names it.
+func TestApplyClientPort(t *testing.T) {
+	for _, tt := range []struct {
+		overrides map[string]interface{}
+		tcp, udp  int
+	}{
+		{map[string]interface{}{"client": "192.0.2.1:6000"}, 6000, 6000},
+		{map[string]interface{}{"client": "192.0.2.1:6000", "tcp-port": 6000}, 6000, 6000},
+		{map[string]interface{}{"client": "192.0.2.1:6000", "udp-port": 6000}, 6000, 6000},
+		{map[string]interface{}{"client": "192.0.2.1:6000", "tcp-port": 7000}, 7000, 6000},
+		{map[string]interface{}{"client": "192.0.2.1"}, 5201, 5201},
+	} {
+		cfg := newTestConfig(t, tt.overrides)
+		if err := applyClientPort(cfg); err != nil {
+			t.Errorf("%v: %v", tt.overrides, err)
+		}
+		if cfg.TCPPort() != tt.tcp || cfg.UDPPort() != tt.udp {
+			t.Errorf("%v: TCP port %d, UDP port %d; want %d, %d", tt.overrides, cfg.TCPPort(), cfg.UDPPort(), tt.tcp, tt.udp)
+		}
+	}
+	if err := applyClientPort(newTestConfig(t, map[string]interface{}{"client": "192.0.2.1:70000"})); err == nil {
+		t.Error("port 70000 accepted")
 	}
 }
 

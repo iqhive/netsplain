@@ -19,10 +19,9 @@ func TestStopHTTPServerEndsListener(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	addr := l.Addr().String()
-	l.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- a.StartHTTPServer(addr) }()
+	go func() { done <- a.StartHTTPServer(l) }()
 
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(5 * time.Second)
@@ -72,7 +71,15 @@ func TestStopHTTPServerBeforeStart(t *testing.T) {
 	if err := a.StopHTTPServer(); err != nil {
 		t.Fatalf("StopHTTPServer: %v", err)
 	}
-	if err := a.StartHTTPServer("127.0.0.1:0"); !errors.Is(err, http.ErrServerClosed) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	if err := a.StartHTTPServer(l); !errors.Is(err, http.ErrServerClosed) {
 		t.Fatalf("StartHTTPServer after StopHTTPServer returned %v, want http.ErrServerClosed", err)
+	}
+	if conn, err := net.DialTimeout("tcp", l.Addr().String(), time.Second); err == nil {
+		conn.Close()
+		t.Fatal("the API port is still open though nothing serves it")
 	}
 }

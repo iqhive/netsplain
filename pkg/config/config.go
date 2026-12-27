@@ -4,6 +4,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"runtime"
@@ -137,7 +138,7 @@ type Config struct {
 	MaxTimeToPlateauSeconds func() int    `cfggo:"max-time-to-plateau-seconds" default:"0" help:"Auto mode: force convergence at this many seconds even if throughput has not stabilised, so a link that never settles still ends (0 = disabled, wait for real convergence)"`
 	RunAfterPlateauSeconds  func() int    `cfggo:"run-after-plateau-seconds" default:"0" help:"Auto mode: keep sending for this many extra seconds after convergence is detected, to sample the steady state a little longer before stopping (0 = stop immediately on convergence)"`
 	AllTestSizes            func() bool   `cfggo:"all-test-sizes" default:"false" help:"Run all test sizes including small/medium for TCP/TLS tests"`
-	Impair                  func() string `cfggo:"impair" default:"" help:"Emulate network impairment on client-sent UDP packets (the upload leg), without OS-specific tooling: loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1% (any subset; omit for none)"`
+	Impair                  func() string `cfggo:"impair" default:"" help:"Emulate network impairment on client-sent UDP packets (the upload leg), without OS-specific tooling: loss=0.5%,delay=50ms,jitter=10ms,reorder=0.1% (any subset; delay and jitter up to 10s; omit for none)"`
 
 	PCAPExport         func() string `cfggo:"pcap" default:"" help:"Export packet capture to specified PCAP file"`
 	PCAPFilter         func() string `cfggo:"pcap-filter" default:"" help:"Custom BPF filter for packet capture (auto-generated if empty)"`
@@ -147,7 +148,7 @@ type Config struct {
 	PCAPDir            func() string `cfggo:"pcap-dir" default:"" help:"Automatic capture: directory for the segments and their index (empty = the temp directory)"`
 	PCAPSegmentMB      func() int    `cfggo:"pcap-segment-mb" default:"0" help:"Automatic capture: segment size in MB (0 = 32 on the server, 16 on the client)"`
 	PCAPRingMB         func() int    `cfggo:"pcap-ring-mb" default:"0" help:"Automatic capture: total MB kept per kind, pinned segments included (0 = 256 on the server, 128 on the client)"`
-	PCAPPinnedMB       func() int    `cfggo:"pcap-pinned-mb" default:"0" help:"Automatic capture: MB of pinned segments kept; beyond it the oldest loss pins, then the oldest investigation pins, are dropped (0 = half of --pcap-ring-mb)"`
+	PCAPPinnedMB       func() int    `cfggo:"pcap-pinned-mb" default:"0" help:"Automatic capture: MB of pinned segments kept; beyond it the oldest are no longer pinned, starting with the client that has the most (0 = half of --pcap-ring-mb)"`
 	PCAPRotateSeconds  func() int    `cfggo:"pcap-rotate-seconds" default:"0" help:"Automatic capture: close a segment once its first packet is this many seconds old, even if it is small (0 = 300)"`
 	PCAPFullPackets    func() bool   `cfggo:"pcap-full-packets" default:"false" help:"Capture whole packets instead of headers only (128 bytes). Applies to every client and server capture (automatic, --pcap FILE and bufferbloat). Off by default: headers carry every analysis netsplain does, and whole packets cost CPU and disk that can limit throughput on fast links"`
 	AnalyzePCAP        func() string `cfggo:"analyze-pcap" default:"" help:"Analyze existing captures and exit: a .pcap/.pcapng file, a rotating capture's <set>.index.json (all its segments) or a directory (every capture set and loose capture in it). Reports TCP loss and recovery, handshake options and MSS, ECN/DSCP marking and UDP sequence per flow, with actionable findings; --json prints the JSON report only"`
@@ -273,21 +274,32 @@ func (c *Config) getAddresses(address string) (string, netip.Addr, netip.Addr, e
 	return "", netip.Addr{}, netip.Addr{}, fmt.Errorf("no valid IP addresses found for hostname %s", host)
 }
 
-// GetPortFor returns the explicit port in a host:port address, or the TCP
-// port default when the address carries none.
-func (c *Config) GetPortFor(address string) (int, error) {
-	_, port, err := parseHostPort(address, c.TCPPort())
-	return port, err
-}
+// defaultServerPort is the default of both --tcp-port and --udp-port.
+const defaultServerPort = 5201
 
-// GetClientPort returns the port in the client target, using the configured server port when the target omits it.
-func (c *Config) GetClientPort() (int, error) {
-	_, port, err := parseHostPort(c.Client(), c.TCPPort())
+// PortsFor returns the ports to test the server at address (host or
+// host:port) on. A port in it stands for TCP and UDP, except for the one
+// that --tcp-port or --udp-port sets to something other than the default
+// they share.
+func (c *Config) PortsFor(address string) (tcp, udp int, err error) {
+	_, port, err := parseHostPort(address, 0)
 	if err != nil {
-		iqlog.Errorf("GetClientPort parseHostPort(%s): %v", c.Client(), err)
-		return 0, err
+		return 0, 0, err
 	}
-	return port, nil
+	if port < 0 || port > 65535 {
+		return 0, 0, fmt.Errorf("invalid port %d in %s: must be between 1 and 65535", port, address)
+	}
+	tcp, udp = c.TCPPort(), c.UDPPort()
+	if port == 0 {
+		return tcp, udp, nil
+	}
+	if tcp == defaultServerPort {
+		tcp = port
+	}
+	if udp == defaultServerPort {
+		udp = port
+	}
+	return tcp, udp, nil
 }
 
 func (c *Config) Validate() error {
@@ -462,8 +474,10 @@ func (c *Config) AnomalyThresholdValue() (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if f <= 0 {
-		return 0, fmt.Errorf("must be greater than 0")
+	// Nothing ever reaches a threshold of NaN or infinity, so either would
+	// turn alerting off without a word.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0, fmt.Errorf("must be a number greater than 0")
 	}
 	return f, nil
 }

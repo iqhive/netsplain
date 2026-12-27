@@ -170,3 +170,27 @@ func TestGetAddressesUnmapsIPv4MappedAnswers(t *testing.T) {
 		t.Fatalf("ipv6 = %v, want ::1", ipv6)
 	}
 }
+
+// Nothing reaches a threshold of NaN or infinity, so accepting one would
+// turn alerting off while the server says it is on.
+func TestAnomalyThresholdMustBeReachable(t *testing.T) {
+	for _, v := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "infinity", "0", "-1", "", "three"} {
+		cfg := newInitConfig(t, map[string]interface{}{"anomaly-threshold": v})
+		got, err := cfg.AnomalyThresholdValue()
+		if v == "" {
+			if err != nil || got != 3 {
+				t.Errorf("empty threshold: %v, %v; want the default of 3", got, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("threshold %q accepted as %v", v, got)
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "anomaly-threshold") {
+			t.Errorf("Validate with threshold %q: %v, want an error that names the flag", v, err)
+		}
+	}
+	if got, err := newInitConfig(t, map[string]interface{}{"anomaly-threshold": "2.5"}).AnomalyThresholdValue(); err != nil || got != 2.5 {
+		t.Errorf("threshold 2.5: %v, %v", got, err)
+	}
+}
