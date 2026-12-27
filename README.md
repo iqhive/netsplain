@@ -350,7 +350,7 @@ The keys are the flag names. The file is optional and read from the working dire
 
 Every TCP (plain and TLS), TCP Fast Open, TLS Fast Open, UDP and QUIC test runs its upload, then the server becomes the sender on the same connection for an independently timed download. The client never opens a listener, so the NAT and firewall state the upload created carries the download, and a run takes about twice `--duration`. Each leg is measured by its receiver, and nothing combines the two into one figure: the tables show `Up` and `Down` columns, and the JSON nests the download as `download` inside each result. `--one-way` (API `one_way`) selects upload only.
 
-A server accepts 128 downloads at once and 32 from one source address, so `--parallel` above 32 from one host gets `download refused by server (busy)`.
+A server accepts 128 downloads at once and 32 from one source address, the TCP load of a bufferbloat downlink included, so `--parallel` above 32 from one host gets `download refused by server (busy)`.
 
 ## Bufferbloat
 
@@ -360,13 +360,15 @@ A server accepts 128 downloads at once and 32 from one source address, so `--par
 
 `--qos` sends bursts of UDP datagrams marked with DSCP values, and the server reports the values it received, so you can see which markings survive the path and which are re-marked or cleared. `--qos-mode default` (the default) sends the 21 standard per-hop behaviour values, `specific` only `--qos-dscp`, and `--qos-all-dscp` all 64. The `dscp-map` investigation (`--investigate`) maps all 64 values in one go.
 
+A value this host could not mark its packets with is reported as `not marked`, because what arrives then says nothing about the path. That is the normal result on a Windows client: Windows accepts the DSCP a program asks for and leaves the packets as they are. Run the test from Linux, macOS or FreeBSD, or have a Windows QoS policy mark netsplain's traffic and test that one value with `--qos-mode specific`.
+
 ## DNS and HTTP tests
 
 `--dns` times queries to `--dns-server-ip` for `--dns-record-name`, first `--dns-serial` one at a time, then `--dns-parallel` at once, and reports latency and failures. `--http` does the same for HTTP or HTTPS requests to `--http-url`, with the method and body you give. Neither needs a NetSplain server: they test the resolver and web server you point them at.
 
 ## Impairment injection
 
-`--impair loss=1%,delay=30ms,jitter=5ms,reorder=0.1%` makes the client's UDP upload behave like a bad link (any subset of the four terms), with no `tc`/netem and no special privileges, on every platform. Loss drops datagrams after counting them as sent, delay and jitter go through one ordered queue (so a fixed delay reorders nothing), and reordering holds a share of datagrams back behind later ones. Only the UDP upload is impaired: the download, TCP and QUIC are not.
+`--impair loss=1%,delay=30ms,jitter=5ms,reorder=0.1%` makes the client's UDP upload behave like a bad link (any subset of the four terms), with no `tc`/netem and no special privileges, on every platform. Delay and jitter go up to 10 seconds each. Loss drops datagrams after counting them as sent, delay and jitter go through one ordered queue (so a fixed delay reorders nothing), and reordering holds a share of datagrams back behind later ones. Only the UDP upload is impaired: the download, TCP and QUIC are not.
 
 ## Scheduled testing, trends and alerts
 
@@ -386,11 +388,11 @@ curl -X POST http://localhost:5200/api/schedule/create -H "X-API-Key: your-secre
 
 ## Interactive UI and enhanced display
 
-`--cli-ui` opens a terminal UI: pick tests and settings, run them against a server directly or through a remote NetSplain API, and watch per-leg progress and results. `--enhanced-display` prints everything the tests collected, including per-stream TCP statistics and the TCP Fast Open stream table, retransmissions, per-interval throughput and connection timing. On a terminal, progress is one live line per test.
+`--cli-ui` opens a terminal UI: pick tests and settings, run them against a server directly or through a remote NetSplain API, and watch per-leg progress and results. Remote mode asks for the API endpoint, the API key and the server to test, named as the API host reaches it. `--enhanced-display` prints everything the tests collected, including per-stream TCP statistics and the TCP Fast Open stream table, retransmissions, per-interval throughput and connection timing. On a terminal, progress is one live line per test.
 
 ## REST API
 
-A server started with `--api-key` also serves a REST API on `--api-address` (default `0.0.0.0:5200`). Every request needs the key in `X-API-Key`; `--api-admin-key` adds key management (`/api/admin/keys`, `generate`, `revoke`) and the audit log (`/api/admin/audit`). Requests are rate-limited per client (`--api-rate-limit`), and `--api-audit-log` records every authenticated request with a key fingerprint, never the key itself.
+A server started with `--api-key` also serves a REST API on `--api-address` (default `0.0.0.0:5200`), and exits with an error when it cannot listen there. Every request needs the key in `X-API-Key`; `--api-admin-key` adds key management (`/api/admin/keys`, `generate`, `revoke`) and the audit log (`/api/admin/audit`). Requests are rate-limited per client (`--api-rate-limit`), and `--api-audit-log` records every authenticated request with a key fingerprint, never the key itself.
 
 - Tests: `/api/test/tcp`, `tcp_fastopen`, `tls_fastopen`, `udp`, `quic`, `mp_quic`, `mtu`, `mss_clamp`, `qos`, `dns`, `http`, `bufferbloat`, and `/api/test/full` for a whole run. One test runs at a time; a second gets HTTP 409.
 - Server: `/api/server/start`, `/api/server/stop`, `/api/health` (the only route without a key), `/api/version` (the build, as `--version` gives it).
@@ -602,9 +604,10 @@ Caveats:
 Unless `--pcap-auto=false`, each client run and each server captures the test traffic into a rotating ring of pcap segments with a JSON index, in the temp directory or `--pcap-dir`. The filter is built from the tests' ports, so nothing else is captured.
 
 - **Headers only** (128 bytes per packet) unless `--pcap-full-packets`. Every record keeps the packet's original length, so the analysis loses nothing; whole packets are for reading payloads, and cost CPU and disk on fast links.
-- **Rotation and pins**: the ring keeps `--pcap-ring-mb` per kind (256 MB on a server, 128 MB on a client), deleting the oldest unpinned segment first. Segments around something worth keeping are pinned: on the server, investigation trials and connections whose own counters show loss or a stall; on the client, a pass whose problem detector fired or that ran an investigation.
+- **Rotation and pins**: the ring keeps `--pcap-ring-mb` per kind (256 MB on a server, 128 MB on a client) and at most 4,096 segments, deleting the oldest unpinned segment first. On a volume with less room it makes do with what there is. Segments around something worth keeping are pinned: on the server, investigation trials and connections whose own counters show loss or a stall; on the client, a pass whose problem detector fired or that ran an investigation.
 - **Capture pressure**: each capturing end watches its own CPU and the kernel's dropped-packet counter during every test, and says so under the results when the capture may have limited throughput.
 - **Where it works**: Linux and macOS through libpcap, Windows through Npcap (WinPcap is not supported). Capture needs root or CAP_NET_RAW on Linux, root or read access to `/dev/bpf*` on macOS, and Npcap on Windows; without them the run says what is missing and carries on without a capture.
+- **Which interface**: a client captures where its traffic to the server leaves. MP-QUIC paths that leave by another interface are in the server's capture only. A server captures on every interface its clients can come in by, up to 16: loopback, each one that has an address and, on Linux, those that only have a route, as on a Kubernetes node. It reads a macvlan or ipvlan through its NIC. A warning names any it leaves out. It looks for new ones every 10 seconds, so clients of a VPN that comes up later are in the capture too. Clients that use an interface with only an IPv6 link-local address, and no route to others, are not, unless `--server-address` names that interface. With an IPsec VPN that has no interface of its own, only the clients' packets are recorded, not the server's answers. A test that passes through the server's host to another server is recorded only on the interface with the default route.
 - `--pcap FILE` writes one file instead, capped at `--pcap-max-size`, never rotated.
 
 ## PCAP analysis
@@ -714,9 +717,9 @@ netsplain --client test-server --tcp --udp --qos --qos-mode full --json --export
 ## Exit codes
 
 - `0` - every selected test produced a result
-- `1` - no test produced a result (or a configuration error)
+- `1` - no test produced a result, the `--json` or `--export-results` output could not be written, or there is a configuration error
 - `2` - some selected tests failed; the failures are listed under `errors` in the JSON output and export
-- `130` - the run was interrupted with Ctrl-C; the results collected so far are still printed and exported
+- `130` - the run was interrupted; the results collected so far are still printed and exported. The first Ctrl-C lets the running test finish, a second one stops it, and a third ends the process at once. SIGTERM stops the running test straight away
 
 Detected problems and investigations never change the exit status.
 
@@ -726,7 +729,7 @@ Detected problems and investigations never change the exit status.
 - TCP throughput is reported from the bytes the server received over its receive window (the receiver's view, as iperf reports it). Bytes accepted by the local socket buffer but never delivered are not counted.
 - The QUIC throughput test streams framed data continuously; the server acknowledges each frame and the reported latency/jitter is the per-frame round trip measured while the pipe is full (latency under load). Peers that do not support the streaming protocol are reported as incompatible.
 - UDP data packets carry a send timestamp, from which the server derives RFC 3550 interarrival jitter for the UDP results table. Clock synchronisation is not required.
-- The end-of-test UDP control packet is padded to 512 bytes; the server does not answer smaller control packets from an address it has received no data from, so it cannot be used as a traffic amplifier.
+- The end-of-test UDP control packet is padded to 512 bytes. The server does not answer control packets under 400 bytes, and never sends an address more than 1.5 times the bytes it has received from it (QUIC allows 3 times), so there is little to gain by forging someone else's address to have the replies sent there.
 - Bufferbloat: an API request that sets neither `uplink` nor `downlink` loads the uplink only.
 - The REST API rejects durations above 3600 s and payload sizes above 64 MiB.
 

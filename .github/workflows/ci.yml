@@ -77,13 +77,16 @@ jobs:
           go tool cover "-func=coverage.out"
 
       # Live capture needs root on Linux and macOS. Require it explicitly
-      # in this smoke test; the unprivileged suite can skip unavailable capture.
-      - name: Live capture smoke test (root)
+      # in these tests; the unprivileged suite can skip unavailable capture.
+      # On Linux some run with a network or a volume of their own.
+      - name: Live capture smoke tests (root)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           go test -c -o pcap.test ./pkg/pcap/
-          sudo NETSPLAIN_REQUIRE_LIVE_CAPTURE=1 ./pcap.test -test.run TestLiveCaptureLoopbackSmoke -test.v
+          go test -c -o client.test ./pkg/client/
+          sudo NETSPLAIN_REQUIRE_LIVE_CAPTURE=1 ./pcap.test -test.run 'TestLiveCapture.*Smoke|TestDeviceForPeerAsksTheKernel|TestListInterfaces|TestFullVolume' -test.v
+          sudo NETSPLAIN_REQUIRE_LIVE_CAPTURE=1 ./client.test -test.run TestPacketCaptureFollowsTheConnection -test.v
 
       # The eBPF kernel tests need root and a kernel that allows what the
       # collectors use. tools/bpfcheck asks the kernel first. Where it says
