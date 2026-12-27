@@ -44,3 +44,13 @@ func TestDisplayBufferbloatShowsLossRowWhenZero(t *testing.T) {
 func contains(s, sub string) bool {
 	return bytes.Contains([]byte(s), []byte(sub))
 }
+
+// An uplink load of which nothing arrived is a measurement, so its 0 is
+// shown.
+func TestDisplayBufferbloatShowsZeroUplinkThroughput(t *testing.T) {
+	r := TestResult{Type: BufferbloatTest, BaselineLatencyMs: 10, LoadedUplinkLatencyMs: 40, BytesSent: 1 << 20, PacketLoss: 100}
+	out := captureStdoutOf(t, func() { DisplayBufferbloatResults([]TestResult{r}) })
+	if !contains(out, "Throughput (Mbps)") {
+		t.Errorf("no throughput row for a load that was all lost:\n%s", out)
+	}
+}

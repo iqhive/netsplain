@@ -442,7 +442,7 @@ func TestPlanMPQUIC(t *testing.T) {
 		{"linux", "192.0.2.1", 2, ""},
 		{"linux", "2001:db8::2", 1, "one local address: single path"},
 		{"windows", "192.0.2.1", 1, "Windows: one local address only"},
-		{"freebsd", "192.0.2.1", 1, "FreeBSD cannot select the IPv4 source per packet"},
+		{"freebsd", "192.0.2.1", 1, "FreeBSD: one local address only for IPv4"},
 		{"freebsd", "2001:db8::2", 1, "one local address: single path"},
 	}
 	for _, tc := range cases {
@@ -458,6 +458,17 @@ func TestPlanMPQUIC(t *testing.T) {
 			t.Errorf("%s/%s: server %v", tc.goos, tc.server, plan.server)
 		}
 	}
+
+	// More addresses are no advice where the platform refuses them.
+	one := opts
+	one.LocalAddrs = []string{"10.0.0.1"}
+	for _, goos := range []string{"windows", "freebsd"} {
+		plan, err := planMPQUIC("192.0.2.1", one, goos, nil)
+		if note := strings.Join(plan.notes, "; "); err != nil || !strings.Contains(note, "one local address only") || strings.Contains(note, "two or more") {
+			t.Errorf("%s with one address: note %q, %v", goos, note, err)
+		}
+	}
+
 	ll := opts
 	ll.Scheduler = common.MPQUICSchedulerLowLatency
 	if plan, _ := planMPQUIC("192.0.2.1", ll, "linux", nil); !strings.Contains(strings.Join(plan.notes, "; "), "low-latency scheduler stays on the lowest-RTT path") {

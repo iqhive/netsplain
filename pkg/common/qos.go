@@ -38,6 +38,11 @@ type DSCPMatchStat struct {
 	Matched  int `json:"matched"`
 	Remarked int `json:"remarked"`
 	Unknown  int `json:"unknown"`
+	// NotMarked counts packets that arrived with another DSCP because the
+	// sending host never gave them this one, so they say nothing about the
+	// path. The client moves them here from Remarked; the server cannot
+	// tell, and does not send the count.
+	NotMarked int `json:"not_marked,omitempty"`
 }
 
 // QoS burst reports use a compact wire row to fit the UDP payload budget:

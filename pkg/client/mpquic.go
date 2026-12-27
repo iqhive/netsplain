@@ -27,6 +27,7 @@ const (
 	mpquicNoteNotNego    = "server did not negotiate multipath: ran single-path"
 	mpquicNoteLowLatency = "low-latency scheduler stays on the lowest-RTT path"
 	mpquicNoteWindows    = "Windows: one local address only"
+	mpquicNoteFreeBSD    = "FreeBSD: one local address only for IPv4 (several IPv6 addresses work)"
 )
 
 // RunMPQUICTest runs the MP-QUIC test with the client's configuration
@@ -163,17 +164,15 @@ func planMPQUIC(addr string, opts common.MPQUICOptions, goos string, usable func
 	if opts.MaxPaths > 0 && len(plan.locals) > opts.MaxPaths {
 		plan.locals = plan.locals[:opts.MaxPaths]
 	}
-	if len(plan.locals) > 1 {
-		if err := common.MPQUICMultiAddrSupported(goos, v4); err != nil {
-			plan.locals = plan.locals[:1]
-			if goos != "windows" {
-				plan.notes = append(plan.notes, err.Error())
-			}
-		}
+	oneOnly := common.MPQUICMultiAddrSupported(goos, v4) != nil
+	if oneOnly && len(plan.locals) > 1 {
+		plan.locals = plan.locals[:1]
 	}
 	switch {
 	case goos == "windows":
 		plan.notes = append(plan.notes, mpquicNoteWindows)
+	case oneOnly:
+		plan.notes = append(plan.notes, mpquicNoteFreeBSD)
 	case len(plan.locals) < 2 && len(skipped) == 0:
 
 		plan.notes = append(plan.notes, mpquicNoteOneAddr)

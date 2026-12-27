@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -219,6 +220,9 @@ func (c *Client) runTCPTestWithRequest(testReq *common.TestRequest, progressCall
 		}
 
 		if err != nil {
+			if ctx := c.baseContext(); ctx.Err() != nil {
+				return nil, fmt.Errorf("%v: %w", err, context.Cause(ctx))
+			}
 			lastErr = err
 			if !isExpectedIPv6Failure(addr, err) {
 				iqlog.Errorf("Error testing address %s: %v", addr, err)
@@ -251,6 +255,9 @@ func (c *Client) runTCPTestSingleAddress(testReq *common.TestRequest, progressCa
 	}
 	if testReq.Parallel > maxParallel {
 		return nil, fmt.Errorf("parallel must not exceed %d", maxParallel)
+	}
+	if testReq.Duration < 1 {
+		return nil, fmt.Errorf("duration must be at least 1 second (got %d)", testReq.Duration)
 	}
 
 	var wg sync.WaitGroup
@@ -289,7 +296,10 @@ func (c *Client) runTCPTestSingleAddress(testReq *common.TestRequest, progressCa
 
 	abortCtx, abort := context.WithCancelCause(c.baseContext())
 	defer abort(nil)
-	ctx, cancel := context.WithTimeout(abortCtx, time.Duration(testReq.Duration)*time.Second)
+	// No deadline: each stream times its upload from its own ready ack, so
+	// what it took to connect does not come out of the test. An auto-mode
+	// plateau cancels it early.
+	ctx, cancel := context.WithCancel(abortCtx)
 	defer cancel()
 
 	downloadCtx, downloadAbort := context.WithCancelCause(abortCtx)
@@ -610,6 +620,7 @@ func (c *Client) runSingleTCPFastOpenTest(connID int, testReq *common.TestReques
 		return tcpStreamResult{}, fmt.Errorf("failed to connect to server: %w", err)
 	}
 	defer conn.Close()
+	defer closeOnCancel(c.baseContext(), conn)()
 
 	fastOpenSuccessful := false
 
@@ -837,6 +848,7 @@ func (c *Client) runSingleTLSFastOpenTest(connID int, testReq *common.TestReques
 		sessionResumed = tlsState.DidResume
 	}
 	defer conn.Close()
+	defer closeOnCancel(ctx, conn)()
 
 	iqlog.Debugf("Connection %d: Connected to %s with TLS (Session Resumed: %v, Connect Time: %v)",
 		connID, serverAddr, sessionResumed, connectTime)
@@ -995,6 +1007,7 @@ func (c *Client) runSingleTCPTestWithIntervals(ctx, downloadCtx context.Context,
 		return tcpStreamResult{}, fmt.Errorf("failed to connect to server: %w", err)
 	}
 	defer conn.Close()
+	defer closeOnCancel(c.baseContext(), conn)()
 
 	iqlog.Debugf("Connection %d: Connected to %s (Fast Open: %v, TLS: %v)", connID, conn.RemoteAddr(), tfo, testReq.UseTLS)
 
@@ -1227,7 +1240,6 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 	if testReq.Bandwidth <= 0 {
 		return nil, fmt.Errorf("UDP bandwidth must be greater than 0 Mbps (got %d)", testReq.Bandwidth)
 	}
-	var plateauNotified bool
 
 	serverAddr := joinHostPort(testReq.ServerAddr, testReq.ServerUDPPort)
 	network := udpNetworkFor(testReq.ServerAddr)
@@ -1243,8 +1255,7 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 	}
 	defer conn.Close()
 
-	_ = conn.SetWriteBuffer(udpSocketBufferBytes)
-	_ = conn.SetReadBuffer(udpSocketBufferBytes)
+	_ = common.SetUDPBuffers(conn)
 
 	iqlog.Debugf("UDP: Connected to %s", serverAddr)
 
@@ -1276,74 +1287,63 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 
 	monitoringInterval := effectiveMonitoringInterval(testReq)
 
-	intervalDone := make(chan bool)
-	var intervalDoneOnce sync.Once
-
-	defer intervalDoneOnce.Do(func() { close(intervalDone) })
-	mode := testReq.TestMode
-	// Create context before starting interval goroutine so cancel is in scope
-	var ctx context.Context
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithTimeout(c.baseContext(), time.Duration(testReq.Duration)*time.Second)
+	ctx, cancel := context.WithTimeout(c.baseContext(), time.Duration(testReq.Duration)*time.Second)
 	defer cancel()
 
+	// The sampler runs for as long as the upload sends, past a plateau too:
+	// the interval figures have to cover the time the mean does. It alone
+	// appends to intervalMetrics, which is read once it has been stopped.
+	intervalDone, samplerDone := make(chan struct{}), make(chan struct{})
+	stopSampler := sync.OnceFunc(func() {
+		close(intervalDone)
+		<-samplerDone
+	})
+	defer stopSampler()
+
 	go func() {
+		defer close(samplerDone)
 		intervalTicker := time.NewTicker(monitoringInterval)
 		defer intervalTicker.Stop()
 
+		plateauNotified := testReq.TestMode != "auto" || testReq.MaxTimeToPlateauSeconds <= 0
 		for {
 			select {
 			case <-intervalDone:
 				return
 			case <-intervalTicker.C:
-				intervalMutex.Lock()
-				now := time.Now()
-				intervalDuration := now.Sub(lastIntervalTime).Seconds()
-
-				if intervalDuration > 0 {
-					intervalBytes := bytesSent - lastIntervalBytes
-					intervalPackets := packetsSent - lastIntervalPackets
-					intervalThroughput := common.BytesToMbps(intervalBytes, intervalDuration)
-
-					metric := common.IntervalMetric{
-						Timestamp:   now,
-						Throughput:  intervalThroughput,
-						PacketsSent: int64(intervalPackets),
-						BytesSent:   intervalBytes,
-					}
-					intervalMetrics = append(intervalMetrics, metric)
-
-					lastIntervalTime = now
-					lastIntervalBytes = bytesSent
-					lastIntervalPackets = packetsSent
-				}
-				if mode == "auto" {
-					elapsedSec := time.Since(startTime).Seconds()
-					currentRate := common.BytesToMbps(bytesSent, elapsedSec)
-
-					if testReq.MaxTimeToPlateauSeconds > 0 && elapsedSec >= float64(testReq.MaxTimeToPlateauSeconds) && !plateauNotified {
-						if plateauCallback != nil {
-							plateauCallback(common.PlateauInfo{
-								TestType:    common.UDPTest,
-								TestSize:    testReq.Size,
-								ElapsedTime: elapsedSec,
-								CurrentRate: currentRate,
-								Intervals:   append([]common.IntervalMetric(nil), intervalMetrics...),
-							})
-						}
-						plateauNotified = true
-						go func() {
-							time.Sleep(time.Duration(testReq.RunAfterPlateauSeconds) * time.Second)
-							intervalDoneOnce.Do(func() { close(intervalDone) })
-							cancel()
-						}()
-						intervalMutex.Unlock()
-						return
-					}
-
-				}
-				intervalMutex.Unlock()
 			}
+
+			intervalMutex.Lock()
+			now := time.Now()
+			sentBytes, sentPackets := bytesSent, packetsSent
+			intervalMutex.Unlock()
+
+			if intervalDuration := now.Sub(lastIntervalTime).Seconds(); intervalDuration > 0 {
+				intervalBytes := sentBytes - lastIntervalBytes
+				intervalMetrics = append(intervalMetrics, common.IntervalMetric{
+					Timestamp:   now,
+					Throughput:  common.BytesToMbps(intervalBytes, intervalDuration),
+					PacketsSent: int64(sentPackets - lastIntervalPackets),
+					BytesSent:   intervalBytes,
+				})
+				lastIntervalTime, lastIntervalBytes, lastIntervalPackets = now, sentBytes, sentPackets
+			}
+
+			elapsed := now.Sub(startTime).Seconds()
+			if plateauNotified || elapsed < float64(testReq.MaxTimeToPlateauSeconds) {
+				continue
+			}
+			plateauNotified = true
+			if plateauCallback != nil {
+				plateauCallback(common.PlateauInfo{
+					TestType:    common.UDPTest,
+					TestSize:    testReq.Size,
+					ElapsedTime: elapsed,
+					CurrentRate: common.BytesToMbps(sentBytes, elapsed),
+					Intervals:   append([]common.IntervalMetric(nil), intervalMetrics...),
+				})
+			}
+			time.AfterFunc(time.Duration(testReq.RunAfterPlateauSeconds)*time.Second, cancel)
 		}
 	}()
 
@@ -1364,11 +1364,8 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 		select {
 		case <-ctx.Done():
 
-			intervalDoneOnce.Do(func() { close(intervalDone) })
-			intervalMutex.Lock()
-			totalBytes := bytesSent
-			totalPackets := packetsSent
-			intervalMutex.Unlock()
+			stopSampler()
+			totalBytes, totalPackets := bytesSent, packetsSent
 
 			iqlog.Debugf("UDP: Test completed, sent %d packets (%d bytes)", totalPackets, totalBytes)
 
@@ -1409,9 +1406,7 @@ func (c *Client) runUDPTestSingleAddress(testReq *common.TestRequest, progressCa
 			result.BytesSent = totalBytes
 			result.PacketsSent = int64(totalPackets)
 
-			intervalMutex.Lock()
 			result.IntervalMetrics = intervalMetrics
-			intervalMutex.Unlock()
 
 			receivedMbps := common.BytesToMbps(result.BytesReceived, result.Duration)
 
@@ -2083,13 +2078,6 @@ func maxUDPPayloadForMTU(mtu int, ipv6 bool) int {
 	}
 	return mtu - overhead
 }
-
-// udpSocketBufferBytes is what a UDP test socket asks the kernel for. The
-// kernel clamps this to net.core.wmem_max/rmem_max, so a host left at the
-// default keeps less; that is a host tuning matter, but asking for a
-// realistic size costs nothing and keeps a fast sender off its own
-// back-pressure path.
-const udpSocketBufferBytes = 8 * 1024 * 1024
 
 // udpControlAttempts / udpControlTimeout govern the end-of-test control
 // exchange over the (lossy) UDP path under test.
@@ -3194,11 +3182,12 @@ func (c *Client) runQoSDefaultMode(testReq *common.TestRequest) (*common.TestRes
 			succeeded++
 
 			qosResults[fmt.Sprintf("dscp_%d", dscp)] = map[string]interface{}{
-				"dscp_sent":     testResult.DSCPSent,
-				"dscp_received": testResult.DSCPReceived,
-				"dscp_remarked": testResult.DSCPRemarked,
-				"throughput":    testResult.MeanThroughput,
-				"packet_loss":   testResult.PacketLoss,
+				"dscp_sent":       testResult.DSCPSent,
+				"dscp_received":   testResult.DSCPReceived,
+				"dscp_remarked":   testResult.DSCPRemarked,
+				"dscp_not_marked": testResult.DSCPNotMarked,
+				"throughput":      testResult.MeanThroughput,
+				"packet_loss":     testResult.PacketLoss,
 			}
 
 			result.BytesSent += testResult.BytesSent
@@ -3381,6 +3370,7 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest, dscpValues []int) (map
 	sentPerDSCP := make(map[int]int, len(dscpValues))
 
 	markFailed := 0
+	refused := make(map[int]bool)
 	var totalToSend int = N * len(dscpValues)
 	uniq := uint64(time.Now().UnixNano())
 	var echoedMu sync.Mutex
@@ -3461,9 +3451,10 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest, dscpValues []int) (map
 			binary.BigEndian.PutUint64(header[16:24], uniq)
 			if markErr := c.setDSCP(conn, dv, network); markErr != nil {
 				if markFailed == 0 {
-					iqlog.Warnf("QoS burst: could not mark packets with DSCP %d locally (%v); the server will count them as remarked although the path is not at fault", dv, markErr)
+					iqlog.Warnf("QoS burst: could not mark packets with DSCP %d (%v); values that fail are reported as not marked", dv, markErr)
 				}
 				markFailed++
+				refused[dv] = true
 			}
 			_, err := conn.Write(header)
 			if err != nil {
@@ -3569,6 +3560,9 @@ func (c *Client) runQoSBurst(testReq *common.TestRequest, dscpValues []int) (map
 				for i := range stats {
 					stats[i].Sent = sentPerDSCP[stats[i].DSCP]
 				}
+				if attributeUnmarked(stats, refused, dscpMayBeIgnored) {
+					iqlog.Warnf("QoS burst: none of the DSCP values asked for arrived. This system ignores the DSCP a program sets, so the packets left unmarked and the result says nothing about the path; run the test from Linux, macOS or FreeBSD")
+				}
 				out["dscp_match"] = stats
 				allMatched = computeAllMatched(dscpValues, sentPerDSCP, stats)
 				serverReport = common.ServerReportOK
@@ -3627,13 +3621,14 @@ func (c *Client) runQoSFullMode(testReq *common.TestRequest) (*common.TestResult
 			succeeded++
 
 			qosResults[fmt.Sprintf("dscp_%d", dscp)] = map[string]interface{}{
-				"dscp_sent":     testResult.DSCPSent,
-				"dscp_received": testResult.DSCPReceived,
-				"dscp_remarked": testResult.DSCPRemarked,
-				"throughput":    testResult.MeanThroughput,
-				"packet_loss":   testResult.PacketLoss,
-				"latency":       testResult.MeanLatency,
-				"jitter":        testResult.MeanJitter,
+				"dscp_sent":       testResult.DSCPSent,
+				"dscp_received":   testResult.DSCPReceived,
+				"dscp_remarked":   testResult.DSCPRemarked,
+				"dscp_not_marked": testResult.DSCPNotMarked,
+				"throughput":      testResult.MeanThroughput,
+				"packet_loss":     testResult.PacketLoss,
+				"latency":         testResult.MeanLatency,
+				"jitter":          testResult.MeanJitter,
 			}
 
 			result.BytesSent += testResult.BytesSent
@@ -3689,9 +3684,11 @@ func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*commo
 	}
 	defer conn.Close()
 
-	if err := c.setDSCP(conn, dscp, network); err != nil {
-		iqlog.Warnf("Warning: Failed to set DSCP value %d: %v", dscp, err)
+	markErr := c.setDSCP(conn, dscp, network)
+	if markErr != nil {
+		iqlog.Warnf("QoS: could not mark packets with DSCP %d: %v", dscp, markErr)
 	}
+	marked := markErr == nil && (dscp == 0 || !dscpMayBeIgnored)
 
 	iqlog.Debugf("QoS: Connected to %s with DSCP %d", serverAddr, dscp)
 
@@ -3740,7 +3737,7 @@ func (c *Client) runSingleQoSTest(testReq *common.TestRequest, dscp int) (*commo
 			result.PacketsReceived = serverResult.PacketsReceived
 			result.DSCPReceived = serverResult.DSCPReceived
 
-			result.DSCPRemarked = result.DSCPReceived >= 0 && result.DSCPSent != result.DSCPReceived
+			result.DSCPRemarked, result.DSCPNotMarked = dscpOutcome(dscp, result.DSCPReceived, marked)
 
 			if result.PacketsSent > 0 {
 				result.PacketLoss = float64(result.PacketsSent-result.PacketsReceived) / float64(result.PacketsSent) * 100
@@ -3820,11 +3817,8 @@ func (c *Client) PCAPRingSummary() *pcap.RingSummary {
 	return c.lastPCAPRing
 }
 
-func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledTests []common.TestType, snapLen int) error {
-	if c.pcapCapture != nil {
-		return fmt.Errorf("PCAP capture already active")
-	}
-
+// captureConfig is what startPCAP captures with.
+func (c *Client) captureConfig(outputFile string, rot *pcap.RotationConfig, enabledTests []common.TestType, snapLen int) pcap.CaptureConfig {
 	// The real config exposes these through the Request* adapters (its
 	// cfggo accessors are func-typed fields, not methods); the method-shaped
 	// assertions remain for test doubles. Asserting only the method shape
@@ -3857,14 +3851,37 @@ func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledT
 		filter = c.captureFilter(enabledTests)
 	}
 
-	config := pcap.CaptureConfig{
+	return pcap.CaptureConfig{
 		OutputFile:     outputFile,
 		Filter:         filter,
 		RingBufferSize: bufferSize,
 		MaxFileSize:    maxSize,
+		Peer:           c.capturePeer(customFilter, enabledTests),
 		Rotation:       rot,
 		SnapLen:        snapLen,
 	}
+}
+
+// capturePeer is the host a capture of enabledTests follows: the netsplain
+// server, or the DNS server when that is all that is tested. It is "" for a
+// --pcap-filter that asks for loopback traffic, which then gets it.
+func (c *Client) capturePeer(customFilter string, enabledTests []common.TestType) string {
+	if pcap.FilterNeedsLoopback(customFilter) {
+		return ""
+	}
+	onlyDNS := len(enabledTests) > 0 && !slices.ContainsFunc(enabledTests, func(t common.TestType) bool { return t != common.DNSTest })
+	if onlyDNS && c.dnsServerIP != "" {
+		return c.dnsServerIP
+	}
+	return c.serverAddr
+}
+
+func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledTests []common.TestType, snapLen int) error {
+	if c.pcapCapture != nil {
+		return fmt.Errorf("PCAP capture already active")
+	}
+
+	config := c.captureConfig(outputFile, rot, enabledTests, snapLen)
 	where := outputFile
 	if rot != nil {
 		where = filepath.Join(rot.Dir, rot.Prefix+"*.pcap")
@@ -3886,7 +3903,7 @@ func (c *Client) startPCAP(outputFile string, rot *pcap.RotationConfig, enabledT
 	if deviceName == "" {
 		deviceName = "unknown"
 	}
-	iqlog.Infof("Started PCAP capture to %s on %s (%d bytes per packet) with filter: %s", where, deviceName, snapLen, filter)
+	iqlog.Infof("Started PCAP capture to %s on %s (%d bytes per packet) with filter: %s", where, deviceName, snapLen, config.Filter)
 
 	return nil
 }

@@ -8,6 +8,10 @@ import (
 	"syscall"
 )
 
+// dscpMayBeIgnored: these systems mark packets as asked, or say they will
+// not.
+const dscpMayBeIgnored = false
+
 func (c *Client) setDSCP(conn *net.UDPConn, dscp int, network string) error {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {

@@ -182,12 +182,14 @@ func dscpMapVerdict(r *common.TestResult) string {
 	if !ok || len(stats) == 0 {
 		return "The server did not report which DSCP values arrived (older server or the report was lost); see the QoS table."
 	}
-	unchanged, lost := 0, 0
+	unchanged, lost, notMarked := 0, 0, 0
 	var remarked []string
 	for _, s := range stats {
 		switch {
 		case s.Remarked > 0:
 			remarked = append(remarked, fmt.Sprintf("%d", s.DSCP))
+		case s.NotMarked > 0:
+			notMarked++
 		case s.Sent > 0 && s.Matched >= s.Sent:
 			unchanged++
 		}
@@ -201,6 +203,9 @@ func dscpMapVerdict(r *common.TestResult) string {
 	}
 	if lost > 0 {
 		v += fmt.Sprintf(", %d with packets lost", lost)
+	}
+	if notMarked > 0 {
+		return v + fmt.Sprintf(", %d not marked by this host. Values it did not mark say nothing about the path.", notMarked)
 	}
 	return v + "."
 }

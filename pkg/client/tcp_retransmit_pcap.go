@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	nspcap "github.com/iqhive/netsplain/pkg/pcap"
 )
 
@@ -35,9 +34,9 @@ func (c *Client) tryPacketCapture(conn net.Conn) *TCPRetransmitStats {
 		return nil
 	}
 
-	localAddr := conn.LocalAddr()
-	remoteAddr := conn.RemoteAddr()
-	if localAddr == nil || remoteAddr == nil {
+	localAddr, ok := conn.LocalAddr().(*net.TCPAddr)
+	remoteAddr, ok2 := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok || !ok2 {
 		return nil
 	}
 
@@ -46,41 +45,20 @@ func (c *Client) tryPacketCapture(conn net.Conn) *TCPRetransmitStats {
 		startTime:  time.Now(),
 	}
 
-	devices, err := pcap.FindAllDevs()
-	if err != nil || len(devices) == 0 {
+	device, err := nspcap.DeviceForPath(localAddr.AddrPort().Addr(), remoteAddr.AddrPort().Addr())
+	if err != nil {
 		return nil
 	}
-
-	var handle *pcap.Handle
-	for _, device := range devices {
-		if device.Name == "lo" || device.Name == "any" {
-			continue
-		}
-		handle, err = pcap.OpenLive(device.Name, 1600, true, 100*time.Millisecond)
-		if err == nil {
-			break
-		}
-	}
-
-	if handle == nil {
+	handle, err := openPromptCapture(device, fmt.Sprintf("tcp and host %s and host %s and port %d and port %d",
+		localAddr.IP, remoteAddr.IP, localAddr.Port, remoteAddr.Port))
+	if err != nil {
 		return nil
 	}
 	defer handle.Close()
 
-	localHost, localPortStr, err := net.SplitHostPort(localAddr.String())
-	if err != nil {
-		return nil
-	}
-	remoteHost, remotePortStr, err := net.SplitHostPort(remoteAddr.String())
-	if err != nil {
-		return nil
-	}
-
-	filter := fmt.Sprintf("tcp and host %s and host %s and port %s and port %s",
-		localHost, remoteHost, localPortStr, remotePortStr)
-	if err := handle.SetBPFFilter(filter); err != nil {
-		return nil
-	}
+	// Packets do not say which link a link-local address is on.
+	local := net.TCPAddr{IP: localAddr.IP, Port: localAddr.Port}
+	remote := net.TCPAddr{IP: remoteAddr.IP, Port: remoteAddr.Port}
 
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	packets := packetSource.Packets()
@@ -93,7 +71,7 @@ capture:
 			if !ok {
 				break capture
 			}
-			detector.analyzePacket(packet, localAddr.String(), remoteAddr.String())
+			detector.analyzePacket(packet, local.String(), remote.String())
 		case <-timeout:
 			break capture
 		}

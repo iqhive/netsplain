@@ -11,9 +11,9 @@ import (
 func near(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
 
 // The download leg aggregates the per-stream Download objects on their own:
-// client receive rates are summed, the server's sender-side fields are folded
-// the same way as the client's are for the upload, and the payload unit is
-// the server's frame length rather than the upload chunk size.
+// client receive rates are put together, the server's sender-side fields are
+// folded the same way as the client's are for the upload, and the payload
+// unit is the server's frame length rather than the upload chunk size.
 func TestAggregateTCPStreamsDownloadLeg(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	streams := []common.TestResult{
@@ -40,8 +40,9 @@ func TestAggregateTCPStreamsDownloadLeg(t *testing.T) {
 	if got.BytesReceived != 2_500_000 || got.BytesSent != 4_000_000 {
 		t.Fatalf("bytes: received %d sent %d", got.BytesReceived, got.BytesSent)
 	}
-	if !near(got.MeanThroughput, 10) || !near(got.MinThroughput, 10) || !near(got.MedianThroughput, 10) || !near(got.MaxThroughput, 10) {
-		t.Fatalf("throughput without a series must be the summed mean throughout: %+v", got)
+	// 2.5 MB over the 2.1 s in which either stream ran.
+	if want := common.BytesToMbps(2_500_000, 2.1); !near(got.MeanThroughput, want) || !near(got.MinThroughput, want) || !near(got.MedianThroughput, want) || !near(got.MaxThroughput, want) {
+		t.Fatalf("throughput without a series must be the mean %v throughout: %+v", want, got)
 	}
 	if got.RequestSize != 262128 {
 		t.Fatalf("RequestSize = %d, want the server's frame payload length", got.RequestSize)
@@ -63,9 +64,9 @@ func TestAggregateTCPStreamsDownloadLeg(t *testing.T) {
 	}
 }
 
-// The upload leg keeps its semantics: the sum of delivered rates, falling
-// back to sent bytes over the client window when a server did not report,
-// with Min/Median/Max taken from the interval series when there is one.
+// The upload leg puts the delivered rates together, falling back to sent
+// bytes over the client window when a server did not report, with
+// Min/Median/Max taken from the interval series when there is one.
 func TestAggregateTCPStreamsUploadLeg(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	streams := []common.TestResult{
@@ -92,6 +93,36 @@ func TestAggregateTCPStreamsUploadLeg(t *testing.T) {
 	}
 	if len(got.IntervalMetrics) != 3 {
 		t.Fatalf("IntervalMetrics = %d entries, want the series", len(got.IntervalMetrics))
+	}
+}
+
+// Streams that run side by side add up. One that was late to connect ran on
+// alone, with the link to itself, so the total must not count it as if it
+// had shared the link all along: that reported more than the link carries.
+func TestCombinedRateOfLateStreams(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	stream := func(from, to time.Duration, mbps float64) common.TestResult {
+		return common.TestResult{StartTime: t0.Add(from), EndTime: t0.Add(to), MeanThroughput: mbps}
+	}
+	const s = time.Second
+	for _, tt := range []struct {
+		name    string
+		streams []common.TestResult
+		want    float64
+	}{
+		{"one stream", []common.TestResult{stream(0, 10*s, 90)}, 90},
+		{"side by side", []common.TestResult{stream(0, 10*s, 60), stream(0, 10*s, 30)}, 90},
+		// A 100 Mbps link, all of it in use all the time.
+		{"one after the other", []common.TestResult{stream(0, s, 100), stream(s, 2*s, 100)}, 100},
+		{"half overlapping", []common.TestResult{stream(s, 3*s, 75), stream(0, 2*s, 75)}, 100},
+		{"a pause in between", []common.TestResult{stream(0, s, 100), stream(4*s, 5*s, 100)}, 100},
+		{"one inside the other", []common.TestResult{stream(0, 4*s, 75), stream(s, 3*s, 50)}, 100},
+		{"no times known", []common.TestResult{{MeanThroughput: 60}, {MeanThroughput: 30}}, 90},
+		{"no streams", nil, 0},
+	} {
+		if got := combinedRate(tt.streams); !near(got, tt.want) {
+			t.Errorf("%s: %v Mbps, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 

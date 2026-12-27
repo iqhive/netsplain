@@ -337,9 +337,15 @@ func printEnhancedQoSResults(results []TestResult) {
 					matched, sent := computeDSCPMatchTotals(result.QoSResults)
 					return fmt.Sprintf("All matched (%d/%d)", matched, sent)
 				}
+				if n := dscpNotMarkedCount(result.QoSResults); n > 0 {
+					return fmt.Sprintf("Not all matched, %d not marked by this host", n)
+				}
 				return "Not all matched"
 			}
 			if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+				if result.DSCPNotMarked {
+					return "Not marked by this host"
+				}
 				if result.DSCPRemarked {
 					return fmt.Sprintf("Remarked (%d → %d)", result.DSCPSent, result.DSCPReceived)
 				}
@@ -483,6 +489,9 @@ func printPerDSCPRow(key string, dscpData map[string]interface{}, matchStats map
 	if remarked, ok := dscpData["dscp_remarked"].(bool); ok && remarked {
 		status = "Remarked"
 	}
+	if notMarked, ok := dscpData["dscp_not_marked"].(bool); ok && notMarked {
+		status = "Not marked"
+	}
 
 	if hasMatch {
 		matchCell := "-"
@@ -525,6 +534,7 @@ func printPerDSCPFooter(hasMatch bool, qosResults map[string]interface{}) {
 //	sent == 0                                    → "-"
 //	Matched == sent, no remark, no unknown       → "matched/sent" (clean match)
 //	Remarked > 0                                 → "remarked"
+//	NotMarked > 0                                → "not marked"
 //	Unknown > 0                                  → "unknown"
 //	otherwise (silent partial loss)              → "matched/sent"
 func formatDSCPMatchCell(stat DSCPMatchStat, sent int) string {
@@ -533,6 +543,9 @@ func formatDSCPMatchCell(stat DSCPMatchStat, sent int) string {
 	}
 	if stat.Remarked > 0 {
 		return "remarked"
+	}
+	if stat.NotMarked > 0 {
+		return "not marked"
 	}
 	if stat.Unknown > 0 {
 		return "unknown"
@@ -601,6 +614,18 @@ func extractAllMatched(qosResults map[string]interface{}) (bool, bool) {
 	}
 	allMatched, ok := burst["all_matched"].(bool)
 	return allMatched, ok
+}
+
+// dscpNotMarkedCount is how many DSCP values of a burst run the sending
+// host did not mark packets with.
+func dscpNotMarkedCount(qosResults map[string]interface{}) int {
+	n := 0
+	for _, st := range extractDSCPMatchStats(qosResults) {
+		if st.NotMarked > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // computeDSCPMatchTotals sums the matched and sent packet counts across all

@@ -84,12 +84,10 @@ func IsUDPSendBackpressure(err error) bool {
 }
 
 // NewUDPControlPacket builds the end-of-test control packet claiming sent
-// data packets, with dscp in the per-DSCP QoS field at [12:16]. It
-// is padded to UDPControlPacketLen: the server only answers a control packet
-// from an address it has received no data from when the request is at least
-// as large as its reply, which keeps the reply from being usable as an
-// amplification reflector while still letting a test whose data packets
-// were all lost obtain its 100%-loss result.
+// data packets, with dscp in the per-DSCP QoS field at [12:16]. It is padded
+// to UDPControlPacketLen, so a test whose data packets were all lost still
+// gets its 100%-loss result: the server limits its replies to an address by
+// what came from it (UDPReplyCredit).
 func NewUDPControlPacket(sent uint32, dscp uint32) []byte {
 	control := make([]byte, UDPControlPacketLen)
 	binary.BigEndian.PutUint32(control[0:4], sent)
@@ -215,11 +213,25 @@ type UDPReceiveStats struct {
 	missing []int64
 }
 
-// Observe assigns each packet to a disjoint anomaly bucket. The first
-// seeds the sequence mark; forward gaps count as NeverArrived. A late
-// arrival counts as OutOfOrder and clears its gap entry if retained.
-// The high-water mark is monotonic. Checksum failures take precedence over
-// ordering. Timestamps and checksums require their corresponding flags.
+// Count adds a packet of n bytes to the leg's totals alone. It is for a
+// packet whose sequence number is not its place in the leg, such as a QoS
+// burst's.
+func (s *UDPReceiveStats) Count(n int, now time.Time) {
+	if !s.started {
+		s.started = true
+		s.FirstAt = now
+	}
+	s.Bytes += int64(n)
+	s.Packets++
+	s.LastAt = now
+}
+
+// Observe assigns each packet to a disjoint anomaly bucket. Senders number
+// a leg from 0, so forward gaps, the one before the first arrival included,
+// count as NeverArrived. A late arrival counts as OutOfOrder and clears its
+// gap entry if retained. The high-water mark is monotonic. Checksum
+// failures take precedence over ordering. Timestamps and checksums require
+// their corresponding flags.
 func (s *UDPReceiveStats) Observe(seq, flags uint32, pkt []byte, now time.Time) {
 	n := len(pkt)
 	corrupt := false
@@ -228,24 +240,8 @@ func (s *UDPReceiveStats) Observe(seq, flags uint32, pkt []byte, now time.Time) 
 		corrupt = ChecksumUDPPayload(pkt[UDPDataHeaderLen:n]) != want
 	}
 
-	switch {
-	case !s.started:
-		s.started = true
-		s.FirstAt = now
-		s.ExpectedSeq = seq + 1
-		s.HighestSeq = seq
-		s.Bytes = int64(n)
-		s.Packets = 1
-		if corrupt {
-			s.PayloadCorrupted++
-		}
-
-	default:
-		s.Bytes += int64(n)
-		s.Packets++
-		s.classify(seq, corrupt)
-	}
-	s.LastAt = now
+	s.Count(n, now)
+	s.classify(seq, corrupt)
 
 	if flags&FlagUDPTimestamp != 0 && n >= 16 {
 		sendTime := int64(binary.BigEndian.Uint64(pkt[8:16]))

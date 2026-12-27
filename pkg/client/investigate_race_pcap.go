@@ -34,10 +34,10 @@ type raceFlow struct {
 	syn, synAck, ack, ready time.Time
 }
 
-// openRaceCapture starts capturing the trial flows to dst:port on the
-// interface that owns local. It needs root or CAP_NET_RAW.
+// openRaceCapture starts capturing the trial flows from local to dst:port on
+// the interface they go through. It needs root or CAP_NET_RAW.
 func openRaceCapture(local, dst net.IP, port int) (raceCapture, error) {
-	device, err := pcapDeviceForIP(local)
+	device, err := pcapDeviceForPath(local, dst)
 	if err != nil {
 		return nil, err
 	}

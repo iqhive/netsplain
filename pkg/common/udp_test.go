@@ -108,17 +108,41 @@ func TestUDPReceiveStatsObserve(t *testing.T) {
 		}
 	})
 
-	t.Run("first packet seeds the mark without a gap", func(t *testing.T) {
+	// Senders number from 0, so everything below the first arrival went
+	// missing before it: a policer that starts empty, or a NAT or ARP entry
+	// being set up.
+	t.Run("packets lost before the first arrival", func(t *testing.T) {
 		var s UDPReceiveStats
 		if s.Started() {
 			t.Fatal("Started before any packet")
 		}
 		observe(&s, dataPacket(17, payload, now, false), now)
-		if !s.Started() || s.Packets != 1 || s.ExpectedSeq != 18 || s.HighestSeq != 17 {
+		if !s.Started() || s.Packets != 1 || s.ExpectedSeq != 18 || s.HighestSeq != 17 || s.NeverArrived != 17 {
 			t.Fatalf("after first packet: %+v", s)
 		}
 		if !s.FirstAt.Equal(now) || !s.LastAt.Equal(now) {
 			t.Fatalf("FirstAt/LastAt = %v/%v, want %v", s.FirstAt, s.LastAt, now)
+		}
+		if got := s.LossPct(18); got != 94.44 {
+			t.Fatalf("LossPct(18) = %v, want 94.44 (17 of 18)", got)
+		}
+
+		observe(&s, dataPacket(16, payload, now, false), now)
+		if s.NeverArrived != 16 || s.OutOfOrder != 1 {
+			t.Fatalf("after 16 came late: NeverArrived/OutOfOrder = %d/%d, want 16/1", s.NeverArrived, s.OutOfOrder)
+		}
+	})
+
+	t.Run("counted packets have no place in the sequence", func(t *testing.T) {
+		var s UDPReceiveStats
+		later := now.Add(time.Second)
+		s.Count(24, now)
+		s.Count(24, later)
+		if !s.Started() || s.Packets != 2 || s.Bytes != 48 || !s.FirstAt.Equal(now) || !s.LastAt.Equal(later) {
+			t.Fatalf("totals: %+v", s)
+		}
+		if s.NeverArrived != 0 || s.OutOfOrder != 0 || s.ExpectedSeq != 0 {
+			t.Fatalf("counted packets moved the sequence accounting: %+v", s)
 		}
 	})
 
@@ -525,8 +549,9 @@ func TestUDPReceiveStatsBuckets(t *testing.T) {
 			highestSeq:  3,
 		},
 		{
-			name:        "first packet seeds the marks and buckets nothing",
+			name:        "numbers below the first arrival never arrived",
 			steps:       []step{{17, false}},
+			lost:        17,
 			expectedSeq: 18,
 			highestSeq:  17,
 		},

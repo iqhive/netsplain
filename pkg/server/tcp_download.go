@@ -86,9 +86,10 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 
 	start := time.Now()
 	phaseEnd := start.Add(time.Duration(durationSec) * time.Second)
+	limit := phaseEnd.Add(common.TCPDownloadGrace)
 	for time.Now().Before(phaseEnd) && dlCtx.Err() == nil {
 		common.PutFrameHeader(frame, uint32(payloadLen), 0, time.Now())
-		if ok, part := writeTCPFrame(conn, frame, isTLS); !ok {
+		if ok, part := writeTCPFrame(conn, frame, isTLS, limit); !ok {
 			stalled, partial = true, part
 			break
 		}
@@ -112,7 +113,7 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 	}
 
 	common.PutFrameHeader(hdr, 0, common.FrameFlagEnd, end)
-	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+	_ = conn.SetWriteDeadline(tcpDownloadWriteDeadline(limit))
 	if _, err := conn.Write(hdr); err != nil {
 		iqlog.Debugf("TCP download end-frame write to %s failed: %v", conn.RemoteAddr(), err)
 		return
@@ -162,11 +163,21 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 	result.CongestionControl = common.LocalTCPCongestion(conn, common.CCSideServer)
 
 	result.CapturePressure = s.capturePressure(start, end)
-	_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+	_ = conn.SetWriteDeadline(tcpDownloadWriteDeadline(limit))
 	if err := common.WriteResultFrame(conn, &result); err != nil {
 		iqlog.Debugf("TCP download result-frame write to %s failed: %v", conn.RemoteAddr(), err)
 	}
 	halfCloseConn(conn)
+}
+
+// tcpDownloadWriteDeadline is the deadline of a write that starts now, in a
+// leg whose last byte must be out by limit.
+func tcpDownloadWriteDeadline(limit time.Time) time.Time {
+	deadline := time.Now().Add(tcpDownloadWriteTimeout)
+	if limit.Before(deadline) {
+		return limit
+	}
+	return deadline
 }
 
 // writeTCPFrame writes frame completely under per-write deadlines. ok is
@@ -175,22 +186,24 @@ func (s *Server) tcpDownloadPhase(conn net.Conn, p common.TCPTestParams, testTyp
 // and nothing further may be written on it.
 //
 // A plain TCP write that timed out after making progress is resumed from
-// where it stopped: the peer is slow rather than gone, and because the
-// client parses by length a frame must be finished or abandoned, never
-// followed by a fresh header. crypto/tls makes a write timeout permanent
-// (every later Write fails at once), so there the first timeout ends the
-// leg, as does a timeout with no progress at all.
-func writeTCPFrame(conn net.Conn, frame []byte, isTLS bool) (ok, partial bool) {
+// where it stopped, until limit: the peer is slow rather than gone, and
+// because the client parses by length a frame must be finished or abandoned,
+// never followed by a fresh header. Without the limit a peer that takes a
+// few bytes at a time would hold its download slot for as long as it liked.
+// crypto/tls makes a write timeout permanent (every later Write fails at
+// once), so there the first timeout ends the leg, as does a timeout with no
+// progress at all.
+func writeTCPFrame(conn net.Conn, frame []byte, isTLS bool, limit time.Time) (ok, partial bool) {
 	written := 0
 	for written < len(frame) {
-		_ = conn.SetWriteDeadline(time.Now().Add(tcpDownloadWriteTimeout))
+		_ = conn.SetWriteDeadline(tcpDownloadWriteDeadline(limit))
 		n, err := conn.Write(frame[written:])
 		written += n
 		if err == nil {
 			continue
 		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() && !isTLS && n > 0 {
+		ne, isNet := errors.AsType[net.Error](err)
+		if isNet && ne.Timeout() && !isTLS && n > 0 && time.Now().Before(limit) {
 			continue
 		}
 		return false, written > 0 && written < len(frame)

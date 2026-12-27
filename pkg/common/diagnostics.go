@@ -1,6 +1,9 @@
 package common
 
-import "time"
+import (
+	"net"
+	"time"
+)
 
 // FastOpenClientFail mirrors Linux's tcpi_fastopen_client_fail (TCP_INFO
 // byte 7, bits 1-2; x/sys/unix.TCPInfo has no field for it): why the
@@ -174,6 +177,21 @@ type ServerConnInfo struct {
 	// connection ran, separating "reached the server host but dropped by
 	// its own netfilter" from "lost on the path" (nil when unavailable).
 	Host *HostCounterDelta `json:"host,omitempty"`
+}
+
+// OverIPv4 reports whether the server saw the connection over IPv4: from
+// the saved SYN's family, else from the client address it saw (a v4-mapped
+// address counts as IPv4, as the kernel counts it).
+func (i *ServerConnInfo) OverIPv4() bool {
+	if i.SYN != nil && i.SYN.Family != 0 {
+		return i.SYN.Family == 4
+	}
+	host, _, err := net.SplitHostPort(i.ClientAddr)
+	if err != nil {
+		host = i.ClientAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.To4() != nil
 }
 
 // SYNInfo describes one TCP SYN as a receiver (the server, via

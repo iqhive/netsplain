@@ -47,3 +47,15 @@ func TestServerCaptureFilterWithoutOptionalListeners(t *testing.T) {
 		t.Errorf("captureFilter(nil) = %q\n want %q", got, want)
 	}
 }
+
+// Clients arrive at the listen address, so that is what a capture follows.
+func TestCaptureFollowsTheListenAddress(t *testing.T) {
+	for address, want := range map[string]string{
+		"localhost": "localhost", "192.0.2.7": "192.0.2.7", "0.0.0.0": "0.0.0.0", "": "::",
+	} {
+		s := NewServer(address, 5201, 5203, 5201, 5202, false, false, "", "")
+		if got := s.captureConfig(nil); got.Listen != want || got.Peer != "" {
+			t.Errorf("server on %q: Listen %q, want %q; Peer %q", address, got.Listen, want, got.Peer)
+		}
+	}
+}

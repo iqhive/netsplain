@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -120,37 +121,6 @@ func (s *Server) udpListenNetwork() string {
 	default:
 		return "udp4"
 	}
-}
-
-// desiredUDPSocketBuffer is the requested UDP receive queue capacity.
-// High-rate traffic needs enough headroom between reads; the kernel may
-// grant less than requested.
-const desiredUDPSocketBuffer = 8 * 1024 * 1024
-
-// applyUDPSocketBuffers requests UDP buffers and reports the granted sizes.
-// Linux can clamp SO_RCVBUF to net.core.rmem_max without an error. Warn on a
-// shortfall and name the sysctl so receive-queue drops can be distinguished
-// from path loss.
-func applyUDPSocketBuffers(conn *net.UDPConn) {
-	if err := conn.SetReadBuffer(desiredUDPSocketBuffer); err != nil {
-		iqlog.Warnf("Could not set UDP receive buffer to %d bytes: %v", desiredUDPSocketBuffer, err)
-	}
-	if err := conn.SetWriteBuffer(desiredUDPSocketBuffer); err != nil {
-		iqlog.Warnf("Could not set UDP send buffer to %d bytes: %v", desiredUDPSocketBuffer, err)
-	}
-
-	effective, ok := common.UDPReceiveBufferBytes(conn)
-	if !ok {
-		return
-	}
-
-	usable := effective / 2
-	if usable >= desiredUDPSocketBuffer {
-		iqlog.Debugf("UDP receive buffer: %d bytes", usable)
-		return
-	}
-	iqlog.Warnf("UDP receive buffer is %d bytes, well below the %d requested: high-rate UDP tests will report loss that is this host dropping packets in its socket queue, not the network. Raise it with: sysctl -w net.core.rmem_max=%d",
-		usable, desiredUDPSocketBuffer, desiredUDPSocketBuffer)
 }
 
 // enableFastOpen applies TCP Fast Open to a plain TCP listener, logs the
@@ -280,6 +250,12 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server already running")
 	}
 
+	// Before the first listener opens: the QUIC ones accept from then on,
+	// and a server that was stopped before would refuse those clients.
+	s.connsMu.Lock()
+	s.connsClosed = false
+	s.connsMu.Unlock()
+
 	tcpListener, err := listenTCP(s.hostPort(s.tcpPort))
 	if err != nil {
 		return fmt.Errorf("failed to start TCP listener: %w", err)
@@ -321,7 +297,12 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to start UDP listener: %w", err)
 	}
 	s.udpConn = udpConn
-	applyUDPSocketBuffers(udpConn)
+	if err := common.SetUDPBuffers(udpConn); err != nil {
+		iqlog.Warnf("Could not enlarge the UDP socket buffers: %v", err)
+	}
+	if warning := common.SmallUDPBufferWarning(udpConn); warning != "" {
+		iqlog.Warnf("%s", warning)
+	}
 
 	if err := s.enableRecvTOS(udpConn, udpNetwork); err != nil {
 		iqlog.Warnf("Warning: Failed to enable per-packet TOS reception: %v", err)
@@ -343,10 +324,6 @@ func (s *Server) Start() error {
 			iqlog.Warnf("MP-QUIC listener disabled: %v (MP-QUIC tests will fail with a reason on the client)", err)
 		}
 	}
-
-	s.connsMu.Lock()
-	s.connsClosed = false
-	s.connsMu.Unlock()
 
 	s.dlCtx, s.dlCancel = context.WithCancel(context.Background())
 	s.caps.Store(caps)
@@ -456,6 +433,11 @@ func (s *Server) handleTCPConnections(listener net.Listener, isTLS bool) {
 
 // acceptErrorBackoff is the pause after a failed Accept.
 const acceptErrorBackoff = 50 * time.Millisecond
+
+// maxLoadWriteStalls is how many write deadlines in a row a bufferbloat
+// download load may pass without its peer taking a byte. A peer that has
+// stopped reading must not hold a download slot for the rest of its hour.
+const maxLoadWriteStalls = 2
 
 // closeDrainTimeout bounds how long a finished upload handler waits for the
 // client's half-close before closing the socket.
@@ -706,6 +688,13 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 		ack["upload-eof"] = "true"
 	}
 	if testParams.Mode == "download" {
+		release, ok := s.acquireDownloadSlot(remoteIP(conn))
+		if !ok {
+			iqlog.Debugf("Download load for %s refused: no slot", clientAddr)
+			_ = json.NewEncoder(conn).Encode(map[string]string{"status": common.AckStatusBusy})
+			return
+		}
+		defer release()
 		tcpCongestionAck(ack, common.LocalTCPCongestion(conn, common.CCSideServer))
 	}
 	if err := json.NewEncoder(conn).Encode(ack); err != nil {
@@ -727,7 +716,8 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 		buf := make([]byte, 64*1024)
 		_, _ = rand.Read(buf)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tcpParams.Duration)*time.Second)
+		stalls := 0
+		ctx, cancel := context.WithTimeout(s.downloadContext(), time.Duration(tcpParams.Duration)*time.Second)
 		defer cancel()
 		for {
 			select {
@@ -767,9 +757,13 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 				}
 				n, err := conn.Write(buf)
 				bytesSent += int64(n)
+				stalls++
+				if n > 0 {
+					stalls = 0
+				}
 				if err != nil {
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						if _, isTLS := conn.(*tls.Conn); isTLS {
+						if _, isTLS := conn.(*tls.Conn); isTLS || stalls >= maxLoadWriteStalls {
 							return
 						}
 						continue
@@ -983,25 +977,52 @@ type udpSession struct {
 	// burstSeen outlives the burst bookkeeping (cleared once the result is
 	// sent) so a burst session is still refused a download afterwards.
 	burstSeen bool
+	// credit is how many more bytes this source may be sent: what its
+	// datagrams entitle it to (common.UDPReplyCredit), less what was sent
+	// back. The download handshake keeps to a stricter limit message by
+	// message and is not counted here.
+	credit int64
 	// dl is the download leg, once the source has asked for one.
 	dl *udpDownloadState
+}
+
+// touch notes activity from the session's source. A control packet that
+// only repeats the request for a finished session's result is none: the
+// session goes finishedSessionTTL after it finished.
+func (u *udpSession) touch(isControl bool, now time.Time) {
+	if isControl && u.finalResult != nil {
+		return
+	}
+	u.lastPacketTime = now
+}
+
+// sendFinalResult sends the cached result once the source's credit covers
+// it. A client repeats its control packet until it is answered, and each
+// one adds to the credit, so a result that has to wait still arrives.
+func (u *udpSession) sendFinalResult(conn *net.UDPConn) {
+	if u.finalResult == nil {
+		return // it could not be encoded
+	}
+	size := int64(len(u.finalResult))
+	if size > u.credit {
+		iqlog.Debugf("Result for %s held back: %d bytes, and the source may be sent %d", u.addr, size, u.credit)
+		return
+	}
+	u.credit -= size
+	if _, err := conn.WriteToUDPAddrPort(u.finalResult, u.addr); err != nil {
+		iqlog.Errorf("Error sending UDP result: %v", err)
+	}
 }
 
 // observeData accounts one received data packet. A QoS burst packet only
 // adds to the byte and packet totals: its sequence field is a position
 // inside the burst and reordering is the very signal that test measures, so
 // the gap, timestamp and checksum rules would misread it as loss or
-// corruption. The first packet of a session still seeds the sequence mark
-// whichever kind it is, as it always has.
+// corruption.
 func (u *udpSession) observeData(addr netip.AddrPort, seq, flags uint32, pkt []byte, now time.Time) {
 	if flags&common.FlagQoSBurst != 0 {
-		if u.Started() {
-			u.Bytes += int64(len(pkt))
-			u.Packets++
-			u.LastAt = now
-			return
-		}
-		flags = 0
+		u.Count(len(pkt), now)
+		return
 	}
 	mark, gaps, bad := u.ExpectedSeq, u.NeverArrived+u.OutOfOrder, u.PayloadCorrupted
 	u.Observe(seq, flags, pkt, now)
@@ -1088,6 +1109,10 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 		}
 
 		now := time.Now()
+		ancillary := oob[:oobn]
+		if oobTruncated(msgFlags) {
+			ancillary = nil
+		}
 		// The UDP header starts with a sequence number and a flags word.
 		seq := binary.BigEndian.Uint32(buffer[0:4])
 		flags := binary.BigEndian.Uint32(buffer[4:8]) // bit 0 marks the end of a throughput run
@@ -1116,8 +1141,9 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 		case !exists:
 			if isControl {
 				if n >= common.MinUnsolicitedControlLen {
-					empty := &udpSession{addr: addr, startTime: now, lastPacketTime: now}
-					s.sendUDPResult(conn, empty, buffer[:n], now, oob[:oobn], msgFlags, network)
+					empty := &udpSession{addr: addr, startTime: now, lastPacketTime: now, credit: common.UDPReplyCredit(n)}
+					s.buildUDPResult(empty, buffer[:n], now, ancillary, network)
+					empty.sendFinalResult(conn)
 				}
 				sessionsMu.Unlock()
 				continue
@@ -1131,8 +1157,9 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 			iqlog.Debugf("New UDP session from %s", addr)
 
 		default:
-			session.lastPacketTime = now
+			session.touch(isControl, now)
 		}
+		session.credit += common.UDPReplyCredit(n)
 		if !isControl {
 			session.observeData(addr, seq, flags, buffer[:n], now)
 		}
@@ -1165,47 +1192,38 @@ func (s *Server) handleUDPPackets(conn *net.UDPConn, dlCtx context.Context) {
 							if session.dscpMatch == nil {
 								session.dscpMatch = make(map[int]*common.DSCPMatchStat)
 							}
-							parseOOB := oob[:oobn]
-							if oobTruncated(msgFlags) {
-								parseOOB = nil
-							}
-							wireDSCP, wireKnown := parseRecvTOS(parseOOB, network)
+							wireDSCP, wireKnown := parseRecvTOS(ancillary, network)
 							common.UpdateDSCPMatch(session.dscpMatch, dscpVal, wireDSCP, wireKnown)
 						}
 					}
 				}
 			}
+			session.credit -= int64(n)
 			_, _ = conn.WriteToUDPAddrPort(buffer[:n], addr)
 			sessionsMu.Unlock()
 			continue
 		}
 
-		if isControl {
-			switch {
-			case n < common.MinUnsolicitedControlLen:
-
-			case session.finalResult != nil:
-
-				_, _ = conn.WriteToUDPAddrPort(session.finalResult, addr)
-
-			default:
-				s.sendUDPResult(conn, session, buffer[:n], now, oob[:oobn], msgFlags, network)
+		if isControl && n >= common.MinUnsolicitedControlLen {
+			if session.finalResult == nil {
+				s.buildUDPResult(session, buffer[:n], now, ancillary, network)
 
 				session.burstPackets = nil
 				session.burstRecvSeq = nil
 				session.dscpMatch = nil
 			}
+			session.sendFinalResult(conn)
 		}
 
 		sessionsMu.Unlock()
 	}
 }
 
-// sendUDPResult builds the end-of-test result for the control packet pkt,
-// sends it to the session's source and caches it on the session for
-// retransmitted control packets. oobData is the ancillary data received with
-// the control packet.
-func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byte, now time.Time, oobData []byte, msgFlags int, network string) {
+// buildUDPResult builds the end-of-test result for the control packet pkt
+// and caches it on the session, which sends it for this control packet and
+// for every repeat of it. ancillary is the data received with the control
+// packet, nil when it was cut off.
+func (s *Server) buildUDPResult(session *udpSession, pkt []byte, now time.Time, ancillary []byte, network string) {
 	var testType common.TestType = common.UDPTest
 
 	if len(pkt) >= 16 {
@@ -1215,10 +1233,7 @@ func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byt
 			session.dscpSent = dscpSent
 			testType = common.QoSTest
 
-			if oobTruncated(msgFlags) {
-				oobData = nil
-			}
-			switch wireDSCP, known := parseRecvTOS(oobData, network); {
+			switch wireDSCP, known := parseRecvTOS(ancillary, network); {
 			case known:
 				session.dscpReceived = wireDSCP
 
@@ -1282,9 +1297,6 @@ func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byt
 		iqlog.Errorf("Error encoding UDP result: %v", err)
 		return
 	}
-	if _, err := conn.WriteToUDPAddrPort(resultBytes, session.addr); err != nil {
-		iqlog.Errorf("Error sending UDP result: %v", err)
-	}
 	session.finalResult = resultBytes
 
 	packetLossStr := "N/A"
@@ -1313,13 +1325,10 @@ func (s *Server) sendUDPResult(conn *net.UDPConn, session *udpSession, pkt []byt
 // enabledTests, cover every active listener on its bound port: TCP, UDP,
 // QUIC and optional TLS and MP-QUIC. The server has no DNS listener.
 func (s *Server) StartPCAPCapture(outputFile string, enabledTests []common.TestType) error {
-	return s.startPCAP(pcap.CaptureConfig{
-		OutputFile:     outputFile,
-		Filter:         s.captureFilter(enabledTests),
-		RingBufferSize: 10000,
-		MaxFileSize:    100 * 1024 * 1024,
-		SnapLen:        s.pcapSnapLen,
-	}, outputFile)
+	config := s.captureConfig(enabledTests)
+	config.OutputFile = outputFile
+	config.MaxFileSize = 100 * 1024 * 1024
+	return s.startPCAP(config, outputFile)
 }
 
 // SetPCAPFullPackets selects full packets for subsequent captures instead
@@ -1333,12 +1342,19 @@ func (s *Server) SetPCAPFullPackets(full bool) {
 // using the StartPCAPCapture filter. It pins investigation-trial segments
 // and connections with detected loss.
 func (s *Server) StartPCAPRing(rot pcap.RotationConfig, enabledTests []common.TestType) error {
-	return s.startPCAP(pcap.CaptureConfig{
+	config := s.captureConfig(enabledTests)
+	config.Rotation = &rot
+	return s.startPCAP(config, filepath.Join(rot.Dir, rot.Prefix+"*.pcap"))
+}
+
+// captureConfig is what every server capture has in common.
+func (s *Server) captureConfig(enabledTests []common.TestType) pcap.CaptureConfig {
+	return pcap.CaptureConfig{
 		Filter:         s.captureFilter(enabledTests),
 		RingBufferSize: 10000,
-		Rotation:       &rot,
+		Listen:         cmp.Or(s.address, "::"),
 		SnapLen:        s.pcapSnapLen,
-	}, filepath.Join(rot.Dir, rot.Prefix+"*.pcap"))
+	}
 }
 
 func (s *Server) startPCAP(config pcap.CaptureConfig, where string) error {

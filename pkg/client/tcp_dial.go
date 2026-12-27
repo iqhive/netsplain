@@ -124,6 +124,14 @@ func (c *Client) dialTCPTestConnWith(ctx context.Context, testReq *common.TestRe
 	return conn, info, nil
 }
 
+// closeOnCancel closes conn as soon as ctx, the context of whoever asked
+// for the test, is done. That ends any read or write the stream waits in,
+// which a deadline would not: the next step of the test sets its own, and
+// the one for the result is as long as the test.
+func closeOnCancel(ctx context.Context, conn net.Conn) (stop func() bool) {
+	return context.AfterFunc(ctx, func() { _ = conn.Close() })
+}
+
 // isConnectFailure reports the errors a connection attempt that never
 // established gets from the kernel: refused (a RST answering the SYN),
 // reset, or unreachable.

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -19,7 +20,6 @@ import (
 
 	"github.com/iqhive/netsplain/pkg/common"
 	"github.com/iqhive/netsplain/pkg/pcap"
-	"github.com/quic-go/quic-go"
 )
 
 // RunBufferbloatTest compares latency at baseline and under load.
@@ -548,10 +548,15 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		}
 
 		uplinkDuration := loadEnd.Sub(loadStart).Seconds()
+		// A UDP load's loss is known once the server has answered. What it
+		// says was delivered then stands, also when that is nothing.
 		deliveredBytes := bytesSent.Load()
-		if d := udpDelivered.Load(); d > 0 {
-			deliveredBytes = d
+		udpLossMu.Lock()
+		if udpLoss >= 0 {
+			deliveredBytes = udpDelivered.Load()
+			result.PacketLoss = udpLoss
 		}
+		udpLossMu.Unlock()
 		uplinkMean := common.BytesToMbps(deliveredBytes, uplinkDuration)
 		result.MeanThroughput = uplinkMean
 		result.MinThroughput, result.MedianThroughput, result.MaxThroughput = uplinkMean, uplinkMean, uplinkMean
@@ -564,11 +569,6 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		result.LoadedThroughputUplinkMbps = uplinkMean
 		result.AvgThroughputUplinkMbps = uplinkMean
 		result.MaxThroughputUplinkMbps = result.MaxThroughput
-		udpLossMu.Lock()
-		if udpLoss >= 0 {
-			result.PacketLoss = udpLoss
-		}
-		udpLossMu.Unlock()
 
 		if runDownlink {
 			settleQueue(probes, baselineMs, probeInterval)
@@ -585,9 +585,20 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		dlSampler := startBBSampler(&dlBytes, monitoringInterval)
 		var pool bbWorkerPool
 		var downCC bbCongestionNote
+		// The server admits or refuses each load thread, and one that was
+		// started as the phase ended may hear neither.
+		var admitted, refused atomic.Int32
+		onReady := func(ack map[string]string) {
+			admitted.Add(1)
+			downCC.record(func() *common.CongestionControl { return bbDownlinkCongestion(ack) })
+		}
 		addRecv := func(n int64) { dlBytes.Add(n) }
 		pool.start(dlCtx, dlSampler, func() error {
-			return c.tcpDownloadWorker(dlCtx, testReq, addRecv, &downCC)
+			err := c.tcpDownloadWorker(dlCtx, testReq, addRecv, onReady)
+			if errors.Is(err, errDownloadRefused) {
+				refused.Add(1)
+			}
+			return err
 		})
 		if lossAnalyzer != nil {
 			lossAnalyzer.StartDownlink()
@@ -619,6 +630,9 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 			return nil, fmt.Errorf("failed to send downlink probe: %w", err)
 		}
 		if dlBytes.Load() <= 0 {
+			if refused.Load() > 0 {
+				return nil, fmt.Errorf("bufferbloat downlink load: %w", errDownloadRefused)
+			}
 			return nil, fmt.Errorf("bufferbloat downlink load generation received no data")
 		}
 		downlinkMeasured = true
@@ -626,7 +640,7 @@ func (c *Client) runBufferbloatSingleAddress(testReq *common.TestRequest, progre
 		result.BBCongestionDownlink = downCC.value()
 
 		result.BytesReceived = dlBytes.Load()
-		result.BBThreadsDownlink = int(pool.started.Load())
+		result.BBThreadsDownlink = int(admitted.Load())
 		dlDuration := dlEnd.Sub(dlStart).Seconds()
 		dlAvg := common.BytesToMbps(dlBytes.Load(), dlDuration)
 		result.LoadedThroughputDownlinkMbps = dlAvg
@@ -786,7 +800,7 @@ func (c *Client) openBufferbloatProbes(testReq *common.TestRequest) (*probeChann
 
 	serverAddrTest := joinHostPort(testReq.ServerAddr, testReq.ServerQUICPort)
 	dialCtx, dialCancel := context.WithTimeout(c.baseContext(), dialTimeout)
-	session, err := quic.DialAddr(dialCtx, serverAddrTest, c.quicTLSConfig(), nil)
+	session, err := c.dialQUIC(dialCtx, serverAddrTest)
 	dialCancel()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to establish QUIC session for latency testing (%s): %w", serverAddrTest, err)
@@ -971,10 +985,10 @@ func localIPToward(serverAddr string) net.IP {
 }
 
 // tcpDownloadWorker receives downlink load over one TCP/TLS connection in
-// the server's download mode until ctx ends. The first worker whose ready
-// ack decoded records the server's congestion control from it into cc
-// (nil: not collected).
-func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequest, add func(int64), cc *bbCongestionNote) error {
+// the server's download mode until ctx ends, or returns errDownloadRefused
+// when the server has no slot for it. onReady gets the ack of a server that
+// has.
+func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequest, add func(int64), onReady func(ack map[string]string)) error {
 	conn, err := c.dialLoadConn(testReq)
 	if err != nil {
 		return err
@@ -994,7 +1008,10 @@ func (c *Client) tcpDownloadWorker(ctx context.Context, testReq *common.TestRequ
 	var ack map[string]string
 	_ = conn.SetReadDeadline(loadAckDeadline(ctx))
 	if err := json.NewDecoder(conn).Decode(&ack); err == nil && ack["status"] != "" {
-		cc.record(func() *common.CongestionControl { return bbDownlinkCongestion(ack) })
+		if ack["status"] == common.AckStatusBusy {
+			return errDownloadRefused
+		}
+		onReady(ack)
 	}
 
 	buf := make([]byte, 64*1024)
@@ -1086,7 +1103,7 @@ func (c *Client) udpLoadWorker(ctx context.Context, testReq *common.TestRequest,
 
 func (c *Client) quicUploadWorker(ctx context.Context, serverAddr string, buf []byte, add func(int64)) error {
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
-	session, err := quic.DialAddr(dialCtx, serverAddr, c.quicTLSConfig(), nil)
+	session, err := c.dialQUIC(dialCtx, serverAddr)
 	dialCancel()
 	if err != nil {
 		return fmt.Errorf("failed to establish QUIC session for load generation (%s): %w", serverAddr, err)

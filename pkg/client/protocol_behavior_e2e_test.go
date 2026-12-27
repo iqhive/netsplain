@@ -1,8 +1,13 @@
 package client
 
 import (
+	"context"
+	"io"
 	"net"
 	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,12 +147,17 @@ func TestUDPTestAccountingAndPayloadSize(t *testing.T) {
 	}
 }
 
-func TestUDPAndQoSOverIPv6Loopback(t *testing.T) {
+func needIPv6Loopback(t *testing.T) {
+	t.Helper()
 	probe, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
 	if err != nil {
 		t.Skipf("IPv6 loopback unavailable: %v", err)
 	}
 	probe.Close()
+}
+
+func TestUDPAndQoSOverIPv6Loopback(t *testing.T) {
+	needIPv6Loopback(t)
 	_, c := startLocalServer(t, "::1", false)
 
 	runWithTimeout(t, 20*time.Second, func() {
@@ -170,6 +180,67 @@ func TestUDPAndQoSOverIPv6Loopback(t *testing.T) {
 			t.Errorf("QoS burst over ::1 echoed nothing: %+v", result.QoSResults)
 		}
 	})
+}
+
+// The client opens its QUIC sockets itself, for servers of either family.
+func TestQUICOverIPv6Loopback(t *testing.T) {
+	needIPv6Loopback(t)
+	_, c := startLocalServer(t, "::1", false)
+
+	runWithTimeout(t, 20*time.Second, func() {
+		result, err := c.RunQUICTest(common.QUICTestParams{Size: common.SmallTest, Duration: 1})
+		if err != nil {
+			t.Errorf("QUIC over ::1: %v", err)
+			return
+		}
+		if result.BytesReceived == 0 || result.Download == nil || result.Download.BytesReceived == 0 {
+			t.Errorf("QUIC over ::1 moved no bytes: %+v, download %+v", result, result.Download)
+		}
+	})
+	runWithTimeout(t, 30*time.Second, func() {
+		result, err := c.RunBufferbloatTest(common.BufferbloatTestParams{
+			Duration: 1, BaselineProbeHz: 10, LoadBandwidth: 10, ProtoTest: "quic", ProtoLoad: "quic", Uplink: true,
+		})
+		if err != nil {
+			t.Errorf("bufferbloat with QUIC over ::1: %v", err)
+			return
+		}
+		if result.MeanThroughput == 0 {
+			t.Errorf("the QUIC load over ::1 moved no bytes: %+v", result)
+		}
+	})
+}
+
+// The client opens the QUIC socket itself, so it also has to close it: a
+// client that runs scheduled tests would otherwise run out of them.
+func TestQUICSocketGoesWithTheConnection(t *testing.T) {
+	s, c := startLocalServer(t, "127.0.0.1", false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	session, err := c.dialQUIC(ctx, joinHostPort("127.0.0.1", s.GetQUICPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := &net.UDPAddr{Port: session.LocalAddr().(*net.UDPAddr).Port}
+	if again, err := net.ListenUDP("udp4", local); err == nil {
+		again.Close()
+		t.Fatal("the port is free while the connection uses it, so this test shows nothing")
+	}
+	if err := session.CloseWithError(0, "done"); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		again, err := net.ListenUDP("udp4", local)
+		if err == nil {
+			again.Close()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("the socket is still open: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 // Specific QoS mode must test only the requested --qos-dscp value.
@@ -378,5 +449,137 @@ func TestDiscoverMTUOnLoopback(t *testing.T) {
 	want := loopbackMTUWant(ifaceMTU)
 	if mtu != want {
 		t.Fatalf("path MTU %d, want the loopback MTU %d", mtu, want)
+	}
+}
+
+// startSlowSetupProxy forwards TCP connections to a local port, holding the
+// first bytes of each for delay. The client then waits that long for the
+// server to be ready, as it does over a satellite link.
+func startSlowSetupProxy(t *testing.T, port int, delay time.Duration) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { l.Close() })
+	forward := func(client net.Conn) {
+		defer client.Close()
+		srv, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			return
+		}
+		defer srv.Close()
+		go func() {
+			time.Sleep(delay)
+			_, _ = io.Copy(srv, client)
+			_ = srv.(*net.TCPConn).CloseWrite()
+		}()
+		_, _ = io.Copy(client, srv)
+	}
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go forward(conn)
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// The requested duration is the upload's. Time spent connecting must not
+// come out of it: a short test over a slow path sent nothing at all and
+// still reported 0 Mbps as its result.
+func TestTCPUploadLastsItsDurationAfterSlowSetup(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		duration int
+		parallel int
+		setup    time.Duration
+	}{
+		{"setup longer than the test", 1, 1, 1200 * time.Millisecond},
+		{"setup half as long as the test", 2, 2, time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := startLocalServer(t, "127.0.0.1", false)
+			port := startSlowSetupProxy(t, s.GetTCPPort(), tt.setup)
+			c := NewClient("127.0.0.1", port, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+			var result *common.TestResult
+			var err error
+			runWithTimeout(t, 30*time.Second, func() {
+				result, err = c.RunTCPTest(common.TCPTestParams{Size: common.MediumTest, Parallel: tt.parallel, Duration: tt.duration, OneWay: true, NoFastOpen: true})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.BytesSent == 0 || result.MeanThroughput <= 0 {
+				t.Fatalf("sent %d bytes at %.1f Mbps", result.BytesSent, result.MeanThroughput)
+			}
+			if want := float64(tt.duration) - 2*sendStopGrace.Seconds(); result.Duration < want {
+				t.Fatalf("uploaded for %.2f s of the %d s asked for, want at least %.2f", result.Duration, tt.duration, want)
+			}
+		})
+	}
+}
+
+// Nothing else ends an upload with no duration.
+func TestTCPTestNeedsADuration(t *testing.T) {
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	var err error
+	runWithTimeout(t, 10*time.Second, func() {
+		_, err = c.RunTCPTest(common.TCPTestParams{Size: common.SmallTest, Parallel: 1, OneWay: true, NoFastOpen: true})
+	})
+	if err == nil || !strings.Contains(err.Error(), "duration must be at least 1 second") {
+		t.Fatalf("error %v, want one that names the duration", err)
+	}
+}
+
+// Auto mode ends a UDP upload a while after its plateau. The interval
+// figures have to cover that while too, or min, median and max describe
+// less of the test than the mean. And sending must not wait for whoever is
+// told of the plateau.
+func TestUDPAutoModeSamplesPastThePlateau(t *testing.T) {
+	_, c := startLocalServer(t, "127.0.0.1", false)
+	req := common.ConfigToTestRequest("127.0.0.1", c.serverTCPPort, 0, c.serverUDPPort, 0, 53, "", false, false, false, false, true, nil).
+		WithUDPParams(common.UDPTestParams{Size: common.SmallTest, Duration: 10, Bandwidth: 5, MaxTimeToPlateauSeconds: 1, RunAfterPlateauSeconds: 2, OneWay: true})
+	if req.TestMode != "auto" {
+		t.Fatalf("test mode %q, want auto by default", req.TestMode)
+	}
+	var plateaus, reports, during atomic.Int32
+	var inCallback atomic.Bool
+	progress := func(common.TestProgress) {
+		reports.Add(1)
+		if inCallback.Load() {
+			during.Add(1)
+		}
+	}
+	plateau := func(p common.PlateauInfo) {
+		plateaus.Add(1)
+		inCallback.Store(true)
+		time.Sleep(600 * time.Millisecond)
+		inCallback.Store(false)
+	}
+	var result *common.TestResult
+	var err error
+	runWithTimeout(t, 20*time.Second, func() { result, err = c.runUDPTestSingleAddress(req, progress, plateau) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plateaus.Load() != 1 {
+		t.Errorf("told of %d plateaus, want 1", plateaus.Load())
+	}
+	if result.Duration < 2.5 || result.Duration > 5 {
+		t.Errorf("sent for %.1f s, want the 1 s to the plateau and the 2 s after it", result.Duration)
+	}
+	if during.Load() == 0 {
+		t.Error("sending stopped while the plateau was being reported")
+	}
+	if n := len(result.IntervalMetrics); n < 2 {
+		t.Fatalf("%d intervals for %.1f s of sending", n, result.Duration)
+	}
+	if missed := result.EndTime.Sub(result.IntervalMetrics[len(result.IntervalMetrics)-1].Timestamp); missed > 1100*time.Millisecond {
+		t.Errorf("the last %v of the upload is in no interval", missed)
 	}
 }

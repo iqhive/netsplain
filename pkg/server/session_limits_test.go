@@ -66,6 +66,175 @@ func TestUnsolicitedControlPacketIsNotAmplified(t *testing.T) {
 	}
 }
 
+// A UDP source address is unproven: whoever forges it decides who receives
+// the replies. However the datagrams are arranged, an address must never be
+// sent more than half as much again as came from it, or the server amplifies
+// an attack. The session must still get its result.
+func TestControlRepliesStayWithinWhatTheSourceEarned(t *testing.T) {
+	control := func(sent uint32, dscp int) []byte {
+		return controlPacket(sent, dscp)[:common.MinUnsolicitedControlLen]
+	}
+	burst := func(seq int) []byte {
+		b := make([]byte, 24)
+		binary.BigEndian.PutUint32(b[0:4], uint32(seq))
+		binary.BigEndian.PutUint32(b[4:8], common.FlagQoSBurst)
+		binary.BigEndian.PutUint32(b[12:16], uint32(seq))
+		binary.BigEndian.PutUint64(b[16:24], uint64(seq)+1)
+		return b
+	}
+	// Forged send times give the result long jitter figures, so it is larger
+	// than the control packet.
+	data := func(seq int) []byte {
+		b := make([]byte, common.UDPDataHeaderLen)
+		binary.BigEndian.PutUint32(b[0:4], uint32(seq))
+		binary.BigEndian.PutUint32(b[4:8], common.FlagUDPTimestamp)
+		binary.BigEndian.PutUint64(b[8:16], uint64(seq)*1234567890123456789)
+		return b
+	}
+
+	for _, tt := range []struct {
+		name    string
+		packets int
+		packet  func(seq int) []byte
+		dscp    int
+	}{
+		{name: "QoS burst session", packets: 64, packet: burst, dscp: 0},
+		{name: "data session", packets: 2, packet: data, dscp: -1},
+		{name: "no session", packets: 0, dscp: -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := startTestServer(t)
+			conn := dialTestUDP(t, s)
+			sent, got, results := 0, 0, 0
+			send := func(b []byte) {
+				if _, err := conn.Write(b); err != nil {
+					t.Fatal(err)
+				}
+				sent += len(b)
+			}
+			receive := func() {
+				for _, d := range collectDatagrams(t, conn, 100*time.Millisecond) {
+					got += len(d)
+					var r common.TestResult
+					if json.Unmarshal(d, &r) == nil && r.Type != "" {
+						results++
+					}
+				}
+			}
+
+			for i := 0; i < tt.packets; i++ {
+				send(tt.packet(i))
+			}
+			receive()
+			for i := 0; i < 12; i++ {
+				send(control(uint32(tt.packets), tt.dscp))
+				receive()
+				if 2*got > 3*sent {
+					t.Fatalf("after control packet %d the source had sent %d bytes and been sent %d, more than 1.5 times that", i+1, sent, got)
+				}
+			}
+			if results == 0 {
+				t.Fatalf("no result came back for %d bytes of control packets", 12*common.MinUnsolicitedControlLen)
+			}
+		})
+	}
+}
+
+// Whatever the QoS run, its first control packet gets the full report. Every
+// released client ends a burst with a control packet of 512 bytes, waits two
+// seconds for the answer and tries three times, so a server that made it
+// earn the report first would slow the test down and could lose the report.
+func TestFirstControlPacketGetsTheBurstReport(t *testing.T) {
+	s := startTestServer(t)
+	defaults := []int{0, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 46, 48, 56}
+	for _, tt := range []struct {
+		name   string
+		values []int
+		bursts int
+	}{
+		{"every value, one burst", common.AllDSCPValues, 1},
+		{"every value, default bursts", common.AllDSCPValues, 8},
+		{"every value, counts of three digits", common.AllDSCPValues, 100},
+		{"default values and bursts", defaults, 8},
+		{"one value, one burst", []int{46}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := dialTestUDP(t, s)
+			header := make([]byte, 24)
+			echoed := 0
+			for b := range tt.bursts {
+				for i, dscp := range tt.values {
+					binary.BigEndian.PutUint32(header[0:4], uint32(i))
+					binary.BigEndian.PutUint32(header[4:8], common.FlagQoSBurst)
+					binary.BigEndian.PutUint32(header[8:12], uint32(b))
+					binary.BigEndian.PutUint32(header[12:16], uint32(dscp))
+					if _, err := conn.Write(header); err != nil {
+						t.Fatal(err)
+					}
+				}
+				echoed += len(collectDatagrams(t, conn, 5*time.Millisecond))
+			}
+			echoed += len(collectDatagrams(t, conn, 200*time.Millisecond))
+			sent := tt.bursts * len(tt.values)
+			if echoed != sent {
+				t.Fatalf("%d of %d burst packets echoed", echoed, sent)
+			}
+
+			if _, err := conn.Write(common.NewUDPControlPacket(uint32(sent), 0)); err != nil {
+				t.Fatal(err)
+			}
+			r := readResult(t, conn)
+			var rows []common.DSCPMatchCompactRow
+			raw, err := json.Marshal(r.QoSResults["dscp_match"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &rows); err != nil || len(rows) != len(tt.values) {
+				t.Fatalf("report has %d DSCP rows (%v), want %d", len(rows), err, len(tt.values))
+			}
+		})
+	}
+}
+
+// A finished session is kept for finishedSessionTTL so a repeated control
+// packet finds its result. The repeats must not extend that, or one source
+// could hold its session for ever.
+func TestRepeatedControlDoesNotKeepAFinishedSession(t *testing.T) {
+	start := time.Now()
+	later := start.Add(finishedSessionTTL / 2)
+	u := &udpSession{lastPacketTime: start}
+
+	u.touch(true, start)
+	u.finalResult = []byte("{}")
+	u.touch(true, later)
+	if !u.lastPacketTime.Equal(start) {
+		t.Fatalf("a repeated control packet moved the last packet time by %v", u.lastPacketTime.Sub(start))
+	}
+	u.touch(false, later)
+	if !u.lastPacketTime.Equal(later) {
+		t.Fatal("a data packet did not count as activity")
+	}
+}
+
+// A result that could not be encoded is not answered with an empty datagram.
+func TestMissingResultSendsNothing(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpSession{addr: conn.LocalAddr().(*net.UDPAddr).AddrPort(), credit: 1000}
+	u.sendFinalResult(conn)
+	if got := collectDatagrams(t, conn, 50*time.Millisecond); len(got) != 0 {
+		t.Fatalf("%d datagrams sent for a missing result", len(got))
+	}
+	u.finalResult = []byte("{}")
+	u.sendFinalResult(conn)
+	if got := collectDatagrams(t, conn, 50*time.Millisecond); len(got) != 1 {
+		t.Fatalf("%d datagrams sent for a result, want 1", len(got))
+	}
+}
+
 // A negative duration overflowed the context timeout to centuries and kept
 // the handler and connection alive indefinitely; it must be clamped like an
 // oversized one.
@@ -238,6 +407,40 @@ func TestStopEndsQUICSessionsAndFreesPort(t *testing.T) {
 		t.Fatalf("restart on the same ports with a QUIC session in flight failed: %v", err)
 	}
 	_ = again.Stop()
+}
+
+// refuseConns puts the server in the state Stop leaves it in, or takes it
+// out of it.
+func refuseConns(s *Server, refuse bool) {
+	s.connsMu.Lock()
+	s.connsClosed = refuse
+	s.connsMu.Unlock()
+}
+
+// A QUIC connection the server turns away must not end the loop that accepts
+// them, or every later QUIC test times out against a server that says it is
+// running.
+func TestQUICIsServedAfterARefusedConnection(t *testing.T) {
+	s := startTestServer(t)
+
+	refuseConns(s, true)
+	refused, _ := dialQUICStream(t, s)
+	select {
+	case <-refused.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server kept a connection it should have refused")
+	}
+
+	refuseConns(s, false)
+	_, stream := dialQUICStream(t, s)
+	if err := json.NewEncoder(stream).Encode(map[string]any{"type": common.QUICEchoTest}); err != nil {
+		t.Fatal(err)
+	}
+	var ack map[string]string
+	_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := json.NewDecoder(stream).Decode(&ack); err != nil || ack["status"] != "ready" {
+		t.Fatalf("no answer after a refused connection: %v %v", ack, err)
+	}
 }
 
 // After Start/Stop/Start, every packet must be counted once and Stop must
@@ -583,5 +786,50 @@ func TestUDPResultBucketsSumToPacketLoss(t *testing.T) {
 	sum := r.PacketsLost + r.PacketsReordered + r.PayloadCorrupted
 	if want := math.Round(100*float64(sum)/float64(claimedSent)*100) / 100; r.PacketLoss != want {
 		t.Fatalf("PacketLoss = %v, want %v (round2 of 100*%d/%d)", r.PacketLoss, want, sum, claimedSent)
+	}
+}
+
+// Packets lost before the first one arrives are lost like any other. The
+// report used to say 0% when a policer or a NAT ate the start of a test.
+func TestUDPLossBeforeTheFirstArrivalCounts(t *testing.T) {
+	s := startTestServer(t)
+	conn := dialTestUDP(t, s)
+	pkt := make([]byte, 64)
+	for seq := 10; seq < 90; seq++ {
+		common.StampUDPDataPacket(pkt, uint32(seq))
+		if _, err := conn.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write(controlPacket(100, -1)); err != nil {
+		t.Fatal(err)
+	}
+	r := readResult(t, conn)
+	if r.PacketsReceived != 80 || r.PacketsLost != 20 || r.PacketsReordered != 0 || r.PacketLoss != 20 {
+		t.Fatalf("received %d, lost %d, reordered %d, loss %v%%; want 80, 20 (10 at each end), 0, 20%%",
+			r.PacketsReceived, r.PacketsLost, r.PacketsReordered, r.PacketLoss)
+	}
+}
+
+// A burst packet's sequence number is its place in the burst, so a session
+// that opens with the third packet of a burst has lost nothing by that.
+func TestBurstPositionIsNotLoss(t *testing.T) {
+	s := startTestServer(t)
+	conn := dialTestUDP(t, s)
+	hdr := make([]byte, 24)
+	for _, seq := range []uint32{2, 0, 1} {
+		binary.BigEndian.PutUint32(hdr[0:4], seq)
+		binary.BigEndian.PutUint32(hdr[4:8], common.FlagQoSBurst)
+		binary.BigEndian.PutUint32(hdr[12:16], 46)
+		if _, err := conn.Write(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write(common.NewUDPControlPacket(3, 0)); err != nil {
+		t.Fatal(err)
+	}
+	r := readResultSkippingEchoes(t, conn)
+	if r.PacketsReceived != 3 || r.PacketsLost != 0 || r.PacketsReordered != 0 || r.PacketLoss != 0 {
+		t.Fatalf("received %d, lost %d, reordered %d, loss %v%%; want 3 and no loss", r.PacketsReceived, r.PacketsLost, r.PacketsReordered, r.PacketLoss)
 	}
 }

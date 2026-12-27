@@ -1,7 +1,11 @@
 package client
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -86,5 +90,120 @@ func TestUnsetContextDoesNotAffectTest(t *testing.T) {
 	}
 	if result.BytesSent == 0 {
 		t.Fatal("no data sent")
+	}
+}
+
+// startSilentServer is a server that accepts a test and is then of no more
+// use: it never sends a result, and reads what arrives only if reads is
+// set.
+func startSilentServer(t *testing.T, reads bool) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			go func() {
+				r := bufio.NewReader(conn)
+				if _, err := r.ReadBytes('\n'); err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, `{"status":"ready"}`+"\n")
+				if reads {
+					_, _ = io.Copy(io.Discard, r)
+				}
+			}()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// A cancelled TCP test must not wait for a server that has gone silent. It
+// used to wait for the result for as long as the test was meant to take,
+// which can be an hour.
+func TestCancelledTCPTestDoesNotWaitForASilentServer(t *testing.T) {
+	stream := func(run func(c *Client, req *common.TestRequest, data []byte) error) func(*Client, *common.TestRequest) error {
+		return func(c *Client, req *common.TestRequest) error { return run(c, req, make([]byte, 64<<10)) }
+	}
+	for _, tt := range []struct {
+		name  string
+		reads bool
+		run   func(c *Client, req *common.TestRequest) error
+	}{
+		{"server that keeps reading", true, func(c *Client, req *common.TestRequest) error {
+			_, err := c.runTCPTestWithRequest(req, nil, nil)
+			return err
+		}},
+		{"server that stops reading", false, func(c *Client, req *common.TestRequest) error {
+			_, err := c.runTCPTestWithRequest(req, nil, nil)
+			return err
+		}},
+		{"Fast Open stream", true, stream(func(c *Client, req *common.TestRequest, data []byte) error {
+			_, err := c.runSingleTCPFastOpenTest(0, req, data, &tcpRunStats{}, nil)
+			return err
+		})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			port := startSilentServer(t, tt.reads)
+			c := NewClient("127.0.0.1", port, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+			req := common.ConfigToTestRequest("127.0.0.1", port, 0, 0, 0, 53, "", false, false, false, false, true, nil).
+				WithTCPParams(common.TCPTestParams{Size: common.MediumTest, Parallel: 1, Duration: 20, OneWay: true, NoFastOpen: true})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.SetContext(ctx)
+
+			var cancelled time.Time
+			time.AfterFunc(300*time.Millisecond, func() { cancelled = time.Now(); cancel() })
+			done := make(chan error, 1)
+			go func() { done <- tt.run(c, req) }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("a test without a result succeeded")
+				}
+				if waited := time.Since(cancelled); waited > time.Second {
+					t.Fatalf("returned %v after the cancel", waited)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting for the server 5s after a cancel at 300ms")
+			}
+		})
+	}
+}
+
+// The caller is told why its test ended, not that a connection was closed.
+func TestCancelledTCPTestReturnsTheCause(t *testing.T) {
+	port := startSilentServer(t, true)
+	c := NewClient("127.0.0.1", port, 0, 0, 0, 53, "", false, false, false, false, true, nil)
+	stopped := errors.New("stopped by the user")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	c.SetContext(ctx)
+	time.AfterFunc(200*time.Millisecond, func() { cancel(stopped) })
+	var err error
+	runWithTimeout(t, 5*time.Second, func() {
+		_, err = c.RunTCPTest(common.TCPTestParams{Size: common.MediumTest, Parallel: 1, Duration: 20, OneWay: true, NoFastOpen: true})
+	})
+	if !errors.Is(err, stopped) {
+		t.Fatalf("error %v, want %v", err, stopped)
 	}
 }

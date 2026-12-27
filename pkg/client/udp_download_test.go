@@ -455,6 +455,34 @@ func TestAssembleUDPDownloadStatusMarkers(t *testing.T) {
 	}
 }
 
+// Datagrams lost before the first one arrived are part of the leg's loss,
+// with or without the server's End record.
+func TestAssembleUDPDownloadCountsLossBeforeTheFirstArrival(t *testing.T) {
+	req := &common.TestRequest{TestType: common.UDPTest, Size: common.SmallTest}
+	t0 := time.Unix(0, 0).UTC()
+	for _, tc := range []struct {
+		name string
+		end  *common.UDPDownloadEnd
+	}{
+		{"end record", &common.UDPDownloadEnd{PacketsSent: 1000}},
+		{"end record lost", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var recv common.UDPReceiveStats
+			pkt := make([]byte, 64)
+			for seq := uint32(100); seq < 1000; seq++ {
+				common.StampUDPDataPacket(pkt, seq)
+				recv.Observe(seq, binary.BigEndian.Uint32(pkt[4:8]), pkt, t0.Add(time.Duration(seq)*time.Millisecond))
+			}
+			down := assembleUDPDownload(req, 64, &recv, nil, t0, t0.Add(100*time.Millisecond), t0.Add(time.Second), tc.end)
+			if down.PacketsSent != 1000 || down.PacketsReceived != 900 || down.PacketsLost != 100 || down.PacketLoss != 10 {
+				t.Errorf("sent %d, received %d, lost %d, loss %v%%; want 1000, 900, 100, 10%%",
+					down.PacketsSent, down.PacketsReceived, down.PacketsLost, down.PacketLoss)
+			}
+		})
+	}
+}
+
 // --one-way runs the upload leg alone: no Download, no DownloadError, and the
 // server never sees a download request.
 func TestUDPOneWayHasNoDownload(t *testing.T) {

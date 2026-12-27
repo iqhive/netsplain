@@ -3,6 +3,7 @@
 package client
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 
@@ -42,9 +43,15 @@ func setDontFragment(conn *net.UDPConn, network string) error {
 // EMSGSIZE, the same error as a datagram over the path MTU with
 // Don't-Fragment set. 0 when it cannot be read.
 func hostMaxUDPDatagram() int {
-	v, err := unix.SysctlUint32("net.inet.udp.maxdgram")
-	if err != nil {
+	// An int on macOS, a u_long on FreeBSD: eight bytes on a 64-bit kernel.
+	v, err := unix.SysctlRaw("net.inet.udp.maxdgram")
+	switch {
+	case err != nil:
 		return 0
+	case len(v) == 4:
+		return int(binary.NativeEndian.Uint32(v))
+	case len(v) == 8:
+		return int(binary.NativeEndian.Uint64(v))
 	}
-	return int(v)
+	return 0
 }

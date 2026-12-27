@@ -188,8 +188,16 @@ func trialFailed(t common.InvestigationTrial, criterion string) (failed, counted
 // takes every TTL, otherwise only trials with that AckTTL. Pinned trials
 // (flow stickiness) never count: re-using a 4-tuple is an experiment of
 // its own with side effects of its own.
+//
+// Under failCookie a trial without a cookie is no failure if a later one
+// had it: the first connection to a server always goes without, and is how
+// the cookie is asked for.
 func armCounts(trials []trialRun, arm, criterion string, ackTTL int) (failures, n int) {
-	for _, t := range trials {
+	granted := -1
+	if criterion == failCookie {
+		granted = lastTrialWithCookie(trials)
+	}
+	for i, t := range trials {
 		if t.Arm != arm || t.Pinned || (ackTTL >= 0 && t.AckTTL != ackTTL) {
 			continue
 		}
@@ -198,11 +206,26 @@ func armCounts(trials []trialRun, arm, criterion string, ackTTL int) (failures, 
 			continue
 		}
 		n++
-		if f {
+		if f && !(t.Outcome == common.TrialCookieUnavailable && i < granted) {
 			failures++
 		}
 	}
 	return failures, n
+}
+
+// lastTrialWithCookie is the index of the last trial that held a cookie, so
+// its SYN carried data; -1 if none did.
+func lastTrialWithCookie(trials []trialRun) int {
+	for i := len(trials) - 1; i >= 0; i-- {
+		t := trials[i]
+		if t.Arm == common.TFOArmNoCookie || t.Arm == common.TFOArmCookieOnly {
+			continue
+		}
+		if t.SYNData != nil && *t.SYNData || t.Outcome == common.TrialSYNDataNotAcked {
+			return i
+		}
+	}
+	return -1
 }
 
 // abShouldStop is the A/B stop rule for the tfo_early arm: never before

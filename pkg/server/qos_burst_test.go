@@ -216,11 +216,14 @@ func buildCmsg(level, typ int, payload []byte) []byte {
 	lenWidth := int(unsafe.Sizeof(syscall.Cmsghdr{}.Len))
 	buf := make([]byte, cmsgAlignOf(hdrLen)+cmsgAlignOf(len(payload)))
 
+	// The length counts the padding between header and payload: 4 bytes on
+	// the 64-bit BSDs, none on Linux.
+	length := cmsgAlignOf(hdrLen) + len(payload)
 	switch lenWidth {
 	case 4:
-		binary.NativeEndian.PutUint32(buf, uint32(hdrLen+len(payload)))
+		binary.NativeEndian.PutUint32(buf, uint32(length))
 	case 8:
-		binary.NativeEndian.PutUint64(buf, uint64(hdrLen+len(payload)))
+		binary.NativeEndian.PutUint64(buf, uint64(length))
 	}
 	binary.NativeEndian.PutUint32(buf[lenWidth:], uint32(level))
 	binary.NativeEndian.PutUint32(buf[lenWidth+4:], uint32(typ))

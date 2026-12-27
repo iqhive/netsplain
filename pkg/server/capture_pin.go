@@ -3,6 +3,7 @@ package server
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -14,6 +15,10 @@ import (
 // lossPinRatio is the share of retransmitted bytes (download) or
 // out-of-order data segments (upload) from which a connection is pinned.
 const lossPinRatio = 0.01
+
+// maxTrial is more than an investigation trial takes. A client gives up after
+// 3 seconds to connect, 3 to judge the connection and 2 for its result.
+const maxTrial = 15 * time.Second
 
 // pinConnCapture pins the capture segments covering the connection d
 // describes when it was a trial or showed loss. It runs as the handler
@@ -27,7 +32,26 @@ func (s *Server) pinConnCapture(d *connDiag, trial bool) {
 	if class == pcap.PinNone {
 		return
 	}
-	capture.Pin(d.start, time.Now(), class, fmt.Sprintf("%s from %s", why, d.clientAddr), "")
+	to := time.Now()
+	// Any client can call its connection a trial and keep it open for hours.
+	if end := d.start.Add(maxTrial); trial && to.After(end) {
+		to = end
+	}
+	capture.Pin(d.start, to, class, fmt.Sprintf("%s from %s", why, d.clientAddr), clientNetwork(d.clientAddr))
+}
+
+// clientNetwork is the address of a client without its port. For IPv6 it is the
+// /64, in which a client can have any address.
+func clientNetwork(clientAddr string) string {
+	client, err := netip.ParseAddrPort(clientAddr)
+	if err != nil {
+		return clientAddr
+	}
+	addr := client.Addr().Unmap().WithZone("")
+	if network, err := addr.Prefix(64); err == nil && addr.Is6() {
+		return network.String()
+	}
+	return addr.String()
 }
 
 // captureInterest decides whether a connection's capture is worth keeping
@@ -55,7 +79,7 @@ func captureInterest(trial bool, info *common.ServerConnInfo) (pcap.PinClass, st
 		}
 	}
 
-	if h := info.Host; h != nil && h.ConcurrentConns == 0 {
+	if h := info.Host; h != nil && h.ConcurrentConns == 0 && info.OverIPv4() {
 		if dropped := h.HostDroppedPackets(); dropped > 0 {
 			why = append(why, fmt.Sprintf("%d packets dropped on the server host", dropped))
 		}

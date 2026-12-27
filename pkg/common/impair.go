@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ func (c ImpairmentConfig) Enabled() bool {
 // An empty spec returns the zero value (no impairment). "loss" and
 // "reorder" accept a trailing "%" or a bare number, both meaning percent;
 // "delay" and "jitter" accept anything time.ParseDuration understands, or a
-// bare number of milliseconds.
+// bare number of milliseconds, up to MaxImpairDelay.
 func ParseImpairment(spec string) (ImpairmentConfig, error) {
 	var cfg ImpairmentConfig
 	spec = strings.TrimSpace(spec)
@@ -91,25 +92,28 @@ func parseImpairPercent(v string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if f < 0 || f > 100 {
+	if math.IsNaN(f) || f < 0 || f > 100 {
 		return 0, fmt.Errorf("must be between 0 and 100")
 	}
 	return f, nil
 }
 
+// MaxImpairDelay is the longest delay and jitter an impairment may have. A
+// test ends only once its last packets have been held back for that long,
+// so without a limit a slip of the unit makes it run for days.
+const MaxImpairDelay = 10 * time.Second
+
 func parseImpairMillis(v string) (float64, error) {
-	if f, err := strconv.ParseFloat(v, 64); err == nil {
-		if f < 0 {
-			return 0, fmt.Errorf("must not be negative")
-		}
-		return f, nil
-	}
-	d, err := time.ParseDuration(v)
+	ms, err := strconv.ParseFloat(v, 64)
 	if err != nil {
-		return 0, err
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return 0, err
+		}
+		ms = float64(d) / float64(time.Millisecond)
 	}
-	if d < 0 {
-		return 0, fmt.Errorf("must not be negative")
+	if math.IsNaN(ms) || ms < 0 || ms > float64(MaxImpairDelay)/float64(time.Millisecond) {
+		return 0, fmt.Errorf("must be between 0 and %v", MaxImpairDelay)
 	}
-	return float64(d) / float64(time.Millisecond), nil
+	return ms, nil
 }

@@ -1,6 +1,7 @@
 package common
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -58,6 +59,12 @@ func TestFormatDSCPMatchCell(t *testing.T) {
 			stat: DSCPMatchStat{DSCP: 8, Sent: 21, Received: 20, Matched: 10, Remarked: 10},
 			sent: 21,
 			want: "remarked",
+		},
+		{
+			name: "packets this host never marked are not remarked",
+			stat: DSCPMatchStat{DSCP: 46, Sent: 21, Received: 21, NotMarked: 21},
+			sent: 21,
+			want: "not marked",
 		},
 		{
 			name: "unknown wire DSCP shows unknown",
@@ -394,5 +401,39 @@ func TestEnhancedQoSDSCPStatusRow(t *testing.T) {
 				t.Errorf("DSCP Status cell = %q, want %q\ngot output:\n%s", cell, tc.wantStatus, out)
 			}
 		})
+	}
+}
+
+// A value the sending host could not mark packets with is named as that in
+// every QoS view, never as the path's remarking.
+func TestQoSViewsNameUnmarkedPackets(t *testing.T) {
+	noMatch := false
+	burst := burstResult(16, 16, []DSCPMatchStat{
+		{DSCP: 0, Sent: 8, Received: 8, Matched: 8},
+		{DSCP: 46, Sent: 8, Received: 8, NotMarked: 8},
+	}, &noMatch)
+	single := TestResult{Type: QoSTest, DSCPSent: 46, DSCPReceived: 0, DSCPNotMarked: true}
+	perValue := TestResult{Type: QoSTest, DSCPSent: -1, DSCPReceived: -1, QoSResults: map[string]interface{}{
+		"dscp_46": map[string]interface{}{"dscp_sent": 46, "dscp_received": 0, "dscp_remarked": false, "dscp_not_marked": true},
+	}}
+	for _, tt := range []struct {
+		name   string
+		out    string
+		want   string
+		absent string
+	}{
+		{"burst, simple", captureQoSDisplay(t, burst), "no, 1 not marked by this host", "emarked"},
+		{"burst, enhanced", captureEnhancedQoS(t, burst), "Not all matched, 1 not marked by this host", "emarked"},
+		{"burst, match cell", captureEnhancedQoS(t, burst), "not marked ", "emarked"},
+		{"one value, simple", captureQoSDisplay(t, single), "Not marked by this host", "Unchanged"},
+		{"one value, enhanced", captureEnhancedQoS(t, single), "Not marked by this host", "Unchanged"},
+		{"each value, enhanced", captureEnhancedQoS(t, perValue), "Not marked", "OK"},
+	} {
+		if !strings.Contains(tt.out, tt.want) {
+			t.Errorf("%s: no %q in\n%s", tt.name, tt.want, tt.out)
+		}
+		if strings.Contains(tt.out, tt.absent) {
+			t.Errorf("%s: %q in\n%s", tt.name, tt.absent, tt.out)
+		}
 	}
 }

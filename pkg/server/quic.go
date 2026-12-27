@@ -34,6 +34,8 @@ func (s *Server) handleQUICConnections() error {
 	if err != nil {
 		return fmt.Errorf("failed to start QUIC listener: %w", err)
 	}
+	// quic-go asks for 7 MB itself, which FreeBSD refuses.
+	_ = common.SetUDPBuffers(udpConn)
 	transport := &quic.Transport{Conn: udpConn}
 	listener, err := transport.Listen(tlsConfig, nil)
 	if err != nil {
@@ -68,7 +70,7 @@ func (s *Server) handleQUICConnections() error {
 			session := quicGoSession{conn: conn}
 			if !s.trackQUIC(session) {
 				_ = session.CloseWithError(0, "server stopped")
-				return
+				continue
 			}
 			go func() {
 				defer s.untrackQUIC(session)

@@ -66,3 +66,31 @@ func TestClientCaptureFilter(t *testing.T) {
 		})
 	}
 }
+
+// The capture has to say whose traffic it wants, or it opens whichever
+// interface is listed first.
+func TestCaptureFollowsTheTestedHost(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		filter string
+		tests  []common.TestType
+		want   string
+	}{
+		{"netsplain server", "", []common.TestType{common.TCPTest, common.DNSTest}, "203.0.113.5"},
+		{"every test", "", nil, "203.0.113.5"},
+		{"DNS server only", "", []common.TestType{common.DNSTest}, "127.0.0.53"},
+		{"own filter", "tcp port 5201", []common.TestType{common.TCPTest}, "203.0.113.5"},
+		{"own filter for loopback", "host 127.0.0.1", []common.TestType{common.TCPTest}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewClient("203.0.113.5", 5201, 5203, 5201, 5202, 53, "127.0.0.53", false, false, false, false, false, pcapFilterConfig(tt.filter))
+			if got := c.captureConfig("out.pcap", nil, tt.tests, 128); got.Peer != tt.want {
+				t.Errorf("Peer = %q, want %q", got.Peer, tt.want)
+			}
+		})
+	}
+}
+
+type pcapFilterConfig string
+
+func (f pcapFilterConfig) PCAPFilter() string { return string(f) }

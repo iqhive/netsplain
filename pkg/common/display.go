@@ -482,6 +482,9 @@ func printQoSGroupedResults(results []TestResult) {
 
 		printSimpleTableRow("DSCP Status", func() string {
 			if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+				if result.DSCPNotMarked {
+					return "Not marked by this host"
+				}
 				if result.DSCPRemarked {
 					return "Remarked"
 				}
@@ -1320,6 +1323,9 @@ func DisplayQoSResults(results []TestResult) {
 
 				default:
 					allMatched = "no"
+					if n := dscpNotMarkedCount(result.QoSResults); n > 0 {
+						allMatched = fmt.Sprintf("no, %d not marked by this host", n)
+					}
 				}
 			}
 			rows = append(rows, TableRow{
@@ -1355,6 +1361,9 @@ func DisplayQoSResults(results []TestResult) {
 			Metric: "DSCP Status",
 			Data: []string{func() string {
 				if result.DSCPSent >= 0 && result.DSCPReceived >= 0 {
+					if result.DSCPNotMarked {
+						return "Not marked by this host"
+					}
 					if result.DSCPRemarked {
 						return "Remarked"
 					}
@@ -1492,7 +1501,7 @@ func DisplayBufferbloatResults(results []TestResult) {
 		})
 	}
 
-	if result.LoadedThroughputDownlinkMbps > 0 || result.LoadedThroughputUplinkMbps > 0 {
+	if result.LoadedThroughputDownlinkMbps > 0 || result.LoadedThroughputUplinkMbps > 0 || result.BytesSent > 0 {
 		rows = append(rows, TableRow{
 			Metric: "Throughput (Mbps)",
 			Data:   []string{"-", fmt.Sprintf("%.2f", result.LoadedThroughputDownlinkMbps), fmt.Sprintf("%.2f", result.LoadedThroughputUplinkMbps)},

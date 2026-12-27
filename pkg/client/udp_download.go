@@ -51,11 +51,8 @@ func (c *Client) runUDPDownloadLeg(ctx context.Context, conn *net.UDPConn, testR
 		return nil, context.Cause(ctx)
 	}
 
-	if effective, ok := common.UDPReceiveBufferBytes(conn); ok {
-		if usable := effective / 2; usable < udpSocketBufferBytes {
-			iqlog.Warnf("UDP download receive buffer is %d bytes, well below the %d requested: a high-rate download will report loss that is this host dropping packets in its socket queue, not the network. Raise it with: sysctl -w net.core.rmem_max=%d",
-				usable, udpSocketBufferBytes, udpSocketBufferBytes)
-		}
+	if warning := common.SmallUDPBufferWarning(conn); warning != "" {
+		iqlog.Warnf("%s", warning)
 	}
 
 	var nb [8]byte

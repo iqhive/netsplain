@@ -398,6 +398,52 @@ func TestRaceGapThresholdSynthetic(t *testing.T) {
 	}
 }
 
+// The counts on either side of the threshold are the ones it was chosen
+// for. They used to be taken again by comparing with it, which put a trial
+// whose gap equals the threshold on the wrong side.
+func TestRaceGapThresholdCountsFollowTheCut(t *testing.T) {
+	type gap struct {
+		us      float64
+		stalled bool
+	}
+	for _, tt := range []struct {
+		name      string
+		gaps      []gap
+		want      raceThreshold
+		separates bool
+	}{
+		{"every stalled trial below the longest gap", []gap{{10, false}, {20, true}, {30, true}, {40, true}},
+			raceThreshold{ThresholdUs: 40, Explained: 3, N: 4, Stalled: 3, Healthy: 1, Below: 4, BelowStalled: 3}, false},
+		{"every healthy trial above the shortest gap", []gap{{10, false}, {20, false}, {30, true}},
+			raceThreshold{ThresholdUs: 10, Explained: 2, N: 3, Stalled: 1, Healthy: 2, Above: 3, AboveHealthy: 2}, false},
+		{"clean split", []gap{{10, true}, {20, true}, {40, false}, {50, false}},
+			raceThreshold{ThresholdUs: 30, Explained: 4, N: 4, Stalled: 2, Healthy: 2, Below: 2, BelowStalled: 2, Above: 2, AboveHealthy: 2}, true},
+		{"both outcomes at the same gap", []gap{{10, true}, {20, true}, {20, false}, {30, false}},
+			raceThreshold{ThresholdUs: 15, Explained: 3, N: 4, Stalled: 2, Healthy: 2, Below: 1, BelowStalled: 1, Above: 3, AboveHealthy: 2}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var trials []trialRun
+			for _, g := range tt.gaps {
+				outcome := common.TrialHealthy
+				if g.stalled {
+					outcome = common.TrialStalled
+				}
+				trials = append(trials, trialRun{InvestigationTrial: common.InvestigationTrial{Arm: common.TFOArmEarly, Outcome: outcome, RaceGapUs: &g.us}})
+			}
+			r := raceGapThreshold(trials)
+			if r == nil || *r != tt.want {
+				t.Fatalf("got  %+v\nwant %+v", r, tt.want)
+			}
+			if r.BelowStalled+r.AboveHealthy != r.Explained {
+				t.Errorf("%d stalled below and %d healthy above, but %d explained", r.BelowStalled, r.AboveHealthy, r.Explained)
+			}
+			if r.separates() != tt.separates || (raceLocation(r, syntheticHops()) != nil) != tt.separates {
+				t.Errorf("separates %v, location %v; want both %v", r.separates(), raceLocation(r, syntheticHops()), tt.separates)
+			}
+		})
+	}
+}
+
 // (f) The adaptive stop rule.
 func TestABStopRule(t *testing.T) {
 	cases := []struct {
@@ -505,6 +551,31 @@ func TestServerEvidenceSummary(t *testing.T) {
 	}
 }
 
+// The no-cookie arm sends data in a SYN without the TFO option, on purpose.
+// A server that accepts it saw what was sent, not a SYN a middlebox altered.
+func TestServerEvidenceNoCookieArmIsNotAltered(t *testing.T) {
+	view := func(o *common.TCPOptions) func(int, *trialRun) {
+		return func(_ int, tr *trialRun) {
+			tr.Server = &common.ServerConnInfo{SYN: &common.SYNInfo{Family: 4, Options: o, PayloadLen: tr.SYNBytes}, FastOpenAccepted: boolPtr(true)}
+		}
+	}
+	trials := mkTrials(common.TFOArmEarly, 0, 3, view(optsTFO))
+	trials = append(trials, mkTrials(common.TFOArmNoCookie, 0, 4, view(optsPlain))...)
+	s := summarizeServerEvidence(trials, nil, nil)
+	if s.synSeen != 3 || s.synIntact != 3 || s.optionMissing != 0 {
+		t.Errorf("%d of %d TFO SYNs intact, option missing from %d; want 3 of 3 and 0", s.synIntact, s.synSeen, s.optionMissing)
+	}
+	if got := strings.Join(s.findings, " "); strings.Contains(got, "altered") {
+		t.Errorf("findings %q blame the path", got)
+	}
+
+	// The same view of an ordinary TFO SYN is a stripped option.
+	s = summarizeServerEvidence(mkTrials(common.TFOArmEarly, 0, 4, view(optsPlain)), nil, nil)
+	if s.optionMissing != 4 || s.synIntact != 0 {
+		t.Errorf("option missing from %d of 4 TFO SYNs, %d intact; want 4 and 0", s.optionMissing, s.synIntact)
+	}
+}
+
 // A first write longer than the kernel's SYN-data limit leaves in the SYN
 // cut to that limit (cached MSS or path MTU, less 40 B of option space),
 // the rest after the handshake: that SYN is as sent, while a cut below the
@@ -547,5 +618,73 @@ func TestStallFingerprint(t *testing.T) {
 	tr.Delivered = 4096
 	if stallFingerprint(tr) {
 		t.Error("4096 delivered should not match")
+	}
+}
+
+// cookieTrials are the TFO trials of a cookie-never-granted investigation:
+// '-' went without a cookie, 'D' had its SYN data acknowledged, 'x' sent
+// data that was not.
+func cookieTrials(outcomes string) []trialRun {
+	return mkTrials(common.TFOArmEarly, 0, len(outcomes), func(i int, t *trialRun) {
+		switch outcomes[i] {
+		case '-':
+			t.Outcome, t.SYNData, t.SYNBytes = common.TrialCookieUnavailable, boolPtr(false), 0
+			t.FastOpenClientFail = common.FastOpenFailCookieUnavailable
+		case 'x':
+			t.Outcome, t.SYNData = common.TrialSYNDataNotAcked, boolPtr(false)
+			t.FastOpenClientFail = common.FastOpenFailDataNotAcked
+		}
+	})
+}
+
+// The first TFO connection to a server always goes without a cookie: it is
+// how one is asked for. An investigation that then got the cookie has not
+// reproduced the problem, and must not advise turning TFO off.
+func TestVerdictCookieGrantedNow(t *testing.T) {
+	stripped := []common.PathHop{quotingHop(1, "192.0.2.1", 0.2, true), quotingHop(2, "192.0.2.9", 1.1, false)}
+	const (
+		granted    = "The server grants TCP Fast Open cookies now: "
+		never      = "No TCP Fast Open cookie was ever granted"
+		workaround = "tcp_fastopen=0"
+	)
+	for _, tt := range []struct {
+		name, trials string
+		hops         []common.PathHop
+		mechanism    string
+		severity     common.Severity
+		verdict      string
+		failures     int
+		workaround   bool
+	}{
+		{"granted at the first request", "-DDD", nil, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "3 of 4 connections got their SYN data acknowledged. ", 0, false},
+		{"granted at the second request", "--DD", nil, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "2 of 4", 0, false},
+		{"already cached", "DDDD", nil, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "4 of 4", 0, false},
+		{"lost again at the end", "DDD-", nil, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "3 of 4", 1, false},
+		{"one SYN lost", "-DxD", nil, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "2 of 4 connections got their SYN data acknowledged, 1 did not. ", 0, false},
+		{"used, so no hop strips the option", "-DDD", stripped, common.TFOMechanismNotReproduced, common.SeverityInfo, granted + "3 of 4", 0, false},
+		{"granted but the data is lost", "-xxx", nil, common.TFOMechanismUndetermined, common.SeverityWarning, "The server grants TCP Fast Open cookies now, but acknowledged the SYN data of none of the 3 connections that sent any.", 0, true},
+		{"never granted", "----", nil, common.TFOMechanismUndetermined, common.SeverityWarning, never, 4, false},
+		{"never granted, stripped on the way", "----", stripped, common.TFOMechanismOptionStripped, common.SeverityWarning, "the TFO option (TCP option 34) is stripped", 4, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rep := &common.InvestigationReport{}
+			synthesizeTFOVerdict(&tfoEvidence{Address: "203.0.113.50", Criterion: failCookie, Trials: cookieTrials(tt.trials), Hops: tt.hops}, rep)
+			if rep.Mechanism != tt.mechanism || rep.Severity != tt.severity {
+				t.Errorf("mechanism %q, severity %q; want %q, %q", rep.Mechanism, rep.Severity, tt.mechanism, tt.severity)
+			}
+			if !strings.Contains(rep.Verdict, tt.verdict) {
+				t.Errorf("verdict %q, want %q in it", rep.Verdict, tt.verdict)
+			}
+			// No plain control runs, so there is nothing to compare with.
+			if strings.Contains(rep.Verdict, "plain TCP") {
+				t.Errorf("verdict %q compares with a plain control that never ran", rep.Verdict)
+			}
+			if got := rep.Rates[0].Failures; got != tt.failures {
+				t.Errorf("%d of %d trials failed, want %d", got, rep.Rates[0].Trials, tt.failures)
+			}
+			if got := strings.Contains(strings.Join(rep.Fixes, " "), workaround); got != tt.workaround {
+				t.Errorf("advises turning TFO off: %v, want %v (%q)", got, tt.workaround, rep.Fixes)
+			}
+		})
 	}
 }

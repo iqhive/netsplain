@@ -38,10 +38,13 @@ import (
 //
 // Why the handshake is shaped this way (the server enforces every clause):
 //
-//  1. No datagram from an unvalidated source ever elicits more bytes than it
-//     carried: every C->S message that gets a reply is 512 B and is dropped
-//     below MinUnsolicitedControlLen; the replies are R1 (JSON), M2 (32 B)
-//     and M5 (48 B). M3 and M4a elicit no datagram directly.
+//  1. An unvalidated source gains next to nothing by having replies sent
+//     elsewhere. Every C->S message that gets a reply is at least
+//     MinUnsolicitedControlLen; M2 (32 B) and M5 (48 B) are smaller than
+//     the message they answer. R1 (JSON) can be larger than its control
+//     packet, so the server keeps count, and sends an address no more than
+//     half as much again as it has sent (UDPReplyCredit). M3 and M4a elicit
+//     no datagram directly.
 //  2. Bulk data flows only after return-routability proof: the token is
 //     sent solely to the requesting AddrPort and must come back from that
 //     same AddrPort in a Go, compared in constant time together with the
@@ -135,22 +138,36 @@ func ChecksumUDPPayload(payload []byte) uint32 {
 }
 
 // UDPControlPacketLen is the size of the end-of-test control packet. It is
-// padded well beyond the 12-16 bytes of information it carries so that the
-// server's JSON reply is never larger than the request: the server refuses
-// to answer a smaller control packet from an address it has not received
-// data from, which is what stops the reply from being used as an
-// amplification reflector towards a spoofed source.
+// padded well beyond the 12-16 bytes of information it carries because the
+// server limits what it sends an address by what came from it
+// (UDPReplyCredit): a test whose data packets were all lost has only its
+// control packet to pay for the server's JSON reply.
 const UDPControlPacketLen = 512
 
 // MinUnsolicitedControlLen is the smallest control packet the server
-// answers for a session that has not sent any data packets.
+// answers.
 const MinUnsolicitedControlLen = 400
+
+// UDPReplyCredit is how many bytes of replies a datagram of n bytes entitles
+// its source address to: half as much again. The address is unproven, and
+// whoever forges it aims the replies at someone else, so this is all that
+// can be gained by it; QUIC allows three times (RFC 9000, section 8.1). One
+// time would not do. The server echoes each packet of a QoS burst, which
+// uses up what the packets carried, and the report has to be paid for as
+// well: by a control packet of UDPControlPacketLen, smaller than the report,
+// from every client released so far.
+func UDPReplyCredit(n int) int64 { return int64(n) + int64(n)/2 }
 
 // TCPBidirMode is the TCP/QUIC init "mode" that asks for the reverse phase:
 // after the upload result the server sends to the client over the same
 // connection for a second, independently timed leg. It is mutually
 // exclusive with the bufferbloat "download" mode and omitted for --one-way.
 const TCPBidirMode = "bidir"
+
+// AckStatusBusy is the status of the reply to a bufferbloat "download"
+// request the server has no download slot for. The connection then closes
+// without any load.
+const AckStatusBusy = "busy"
 
 // TrialRequestPrefix opens the TCP test request of every client
 // investigation trial (trialRequest in pkg/client). A trial is aborted with
@@ -194,6 +211,11 @@ const (
 	// headers. Bounded writes keep deadlines responsive on slow paths and
 	// interval samples granular while limiting syscall overhead.
 	MaxTCPWriteSlice = 256 * 1024
+	// TCPDownloadGrace is how long after its requested length a TCP download
+	// leg may still take to end: to finish the frame on its way, and to send
+	// the end frame and the result. The client then gives up on it, so the
+	// server has nobody left to send to.
+	TCPDownloadGrace = 15 * time.Second
 	// QUICMaxFrameChunk bounds a single QUIC frame's payload, so the
 	// per-frame ack round trip that latency and jitter are measured from
 	// stays dominated by path RTT rather than by serialising a large payload.

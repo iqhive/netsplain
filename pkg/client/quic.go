@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"sync"
 	"time"
 
@@ -96,6 +97,35 @@ func (c *Client) quicTLSConfig() *tls.Config {
 		InsecureSkipVerify: !c.tlsVerifyCert, //nolint:gosec // configurable; self-signed test servers are the default workflow
 		NextProtos:         []string{"netsplain-quic"},
 	}
+}
+
+// dialQUIC is quic.DialAddr with buffers that suit a throughput test. FreeBSD
+// refuses the 7 MB that quic-go asks for, and the socket it opens would keep
+// receiving into 42 KB.
+func (c *Client) dialQUIC(ctx context.Context, serverAddr string) (*quic.Conn, error) {
+	host, _, err := net.SplitHostPort(serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	remote, err := net.ResolveUDPAddr("udp", serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		return nil, err
+	}
+	_ = common.SetUDPBuffers(udpConn)
+
+	tlsConf := c.quicTLSConfig()
+	tlsConf.ServerName = host
+	session, err := quic.Dial(ctx, udpConn, remote, tlsConf, nil)
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, err
+	}
+	context.AfterFunc(session.Context(), func() { _ = udpConn.Close() })
+	return session, nil
 }
 
 // quicStream is the part of a QUIC stream the framed throughput protocol
@@ -204,9 +234,7 @@ func (c *Client) runQUICTestSingleAddress(testReq *common.TestRequest, progressC
 		return nil, err
 	}
 
-	tlsConf := c.quicTLSConfig()
-
-	session, err := quic.DialAddr(c.baseContext(), serverAddr, tlsConf, nil)
+	session, err := c.dialQUIC(c.baseContext(), serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to establish QUIC session to %s (check that the server is running and UDP port %d is allowed through the firewall): %w", serverAddr, testReq.ServerQUICPort, err)
 	}

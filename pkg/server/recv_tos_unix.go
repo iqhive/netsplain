@@ -90,7 +90,7 @@ func socketIsIPv6(fd int, network string) bool {
 // if cmsgs of both families are present, the one matching the hint is
 // returned; otherwise the first recognized cmsg is used. It reports
 // known=false when the OOB data is empty, malformed, truncated, or carries
-// no matching control message, and never panics on arbitrary bytes.
+// no matching control message.
 func parseRecvTOS(oob []byte, network string) (int, bool) {
 	if len(oob) == 0 {
 		return 0, false

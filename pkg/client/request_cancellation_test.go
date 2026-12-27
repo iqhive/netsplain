@@ -59,9 +59,8 @@ func TestHTTPTestCancellationInterruptsRequest(t *testing.T) {
 					t.Errorf("cancellation cause lost: %v", err)
 				}
 			case <-time.After(time.Second):
-				t.Error("HTTP test ignored cancellation")
 				unblock()
-				<-done
+				t.Errorf("HTTP test ignored cancellation; it ended with %v once the server let go", <-done)
 			}
 			if n := requests.Load(); n != 1 {
 				t.Errorf("sent %d requests; cancelled runs must stop after the in-flight request", n)

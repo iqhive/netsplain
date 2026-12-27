@@ -1,7 +1,12 @@
 package client
 
 import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"io"
 	"math"
+	"net"
 	"runtime"
 	"sync"
 	"testing"
@@ -385,5 +390,134 @@ func TestBufferbloatDownlinkThroughput(t *testing.T) {
 	if result.MaxThroughputDownlinkMbps < result.AvgThroughputDownlinkMbps-1e-6 {
 		t.Fatalf("Expected MaxThroughputDownlinkMbps >= AvgThroughputDownlinkMbps (got max=%.3f avg=%.3f)",
 			result.MaxThroughputDownlinkMbps, result.AvgThroughputDownlinkMbps)
+	}
+}
+
+// startDownloadLoadServer answers bufferbloat download requests as a server
+// with admit download slots does: that many get a stream, the rest are told
+// it is busy. It returns its port.
+func startDownloadLoadServer(t *testing.T, admit int) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { l.Close() })
+	serve := func(conn net.Conn, admitted bool) {
+		defer conn.Close()
+		if _, err := bufio.NewReader(conn).ReadBytes('\n'); err != nil {
+			return
+		}
+		if !admitted {
+			_, _ = io.WriteString(conn, `{"status":"busy"}`+"\n")
+			return
+		}
+		_, _ = io.WriteString(conn, `{"status":"ready"}`+"\n")
+		for buf := make([]byte, 16<<10); ; {
+			if _, err := conn.Write(buf); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for n := 0; ; n++ {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn, n < admit)
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func runDownlinkLoad(t *testing.T, tcpPort int) (*common.TestResult, error) {
+	t.Helper()
+	s, _ := startLocalServer(t, "127.0.0.1", false)
+	c := NewClient("127.0.0.1", tcpPort, 0, s.GetUDPPort(), s.GetQUICPort(), 53, "", false, false, false, false, false, nil)
+	req := common.ConfigToTestRequest("127.0.0.1", tcpPort, 0, s.GetUDPPort(), s.GetQUICPort(), 53, "", false, false, false, false, false, nil).
+		WithBufferbloatParams(common.BufferbloatTestParams{Duration: 1, BaselineProbeHz: 10, ProtoTest: "udp", ProtoLoad: "tcp", Downlink: true})
+	return c.runBufferbloatSingleAddress(req, nil)
+}
+
+// A server with no download slot free must be named as the reason, not "no
+// data received", which reads like a broken network.
+func TestBufferbloatDownlinkSaysTheServerRefusedIt(t *testing.T) {
+	_, err := runDownlinkLoad(t, startDownloadLoadServer(t, 0))
+	if !errors.Is(err, errDownloadRefused) {
+		t.Fatalf("error %v, want %v", err, errDownloadRefused)
+	}
+}
+
+// Refused connections carried no load, so they are no load threads.
+func TestBufferbloatDownlinkCountsOnlyAdmittedThreads(t *testing.T) {
+	result, err := runDownlinkLoad(t, startDownloadLoadServer(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.BBThreadsDownlink != 1 || result.LoadedThroughputDownlinkMbps <= 0 {
+		t.Fatalf("%d threads at %.1f Mbps, want the 1 admitted and its throughput", result.BBThreadsDownlink, result.LoadedThroughputDownlinkMbps)
+	}
+}
+
+// startControlOnlyProxy relays one client's UDP control packets to a local
+// port and the replies back, and drops everything else: a path whose
+// policer or size filter eats the load.
+func startControlOnlyProxy(t *testing.T, port int) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	server := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	go func() {
+		var client *net.UDPAddr
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if from.Port == port {
+				_, _ = conn.WriteToUDP(buf[:n], client)
+				continue
+			}
+			client = from
+			if n >= 8 && binary.BigEndian.Uint32(buf[4:8]) == common.FlagUDPControl {
+				_, _ = conn.WriteToUDP(buf[:n], server)
+			}
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
+// A load the server received nothing of has a throughput of 0, not the rate
+// it was offered at.
+func TestBufferbloatUDPLoadThatNeverArrivesHasNoThroughput(t *testing.T) {
+	s, _ := startLocalServer(t, "127.0.0.1", false)
+	udpPort := startControlOnlyProxy(t, s.GetUDPPort())
+	c := NewClient("127.0.0.1", s.GetTCPPort(), 0, udpPort, s.GetQUICPort(), 53, "", false, false, false, false, false, nil)
+	req := common.ConfigToTestRequest("127.0.0.1", s.GetTCPPort(), 0, udpPort, s.GetQUICPort(), 53, "", false, false, false, false, false, nil).
+		WithBufferbloatParams(common.BufferbloatTestParams{Duration: 1, BaselineProbeHz: 10, LoadBandwidth: 20, LoadPacketSize: 1200, ProtoTest: "udp", ProtoLoad: "udp", Uplink: true})
+	r, err := c.runBufferbloatSingleAddress(req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.BytesSent == 0 || r.PacketLoss != 100 {
+		t.Fatalf("sent %d bytes with %v%% loss, want a load that was all lost", r.BytesSent, r.PacketLoss)
+	}
+	for name, mbps := range map[string]float64{
+		"MeanThroughput":             r.MeanThroughput,
+		"MinThroughput":              r.MinThroughput,
+		"MedianThroughput":           r.MedianThroughput,
+		"MaxThroughput":              r.MaxThroughput,
+		"LoadedThroughputUplinkMbps": r.LoadedThroughputUplinkMbps,
+		"AvgThroughputUplinkMbps":    r.AvgThroughputUplinkMbps,
+		"MaxThroughputUplinkMbps":    r.MaxThroughputUplinkMbps,
+	} {
+		if mbps != 0 {
+			t.Errorf("%s = %.1f Mbps with nothing delivered, want 0", name, mbps)
+		}
 	}
 }

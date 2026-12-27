@@ -192,9 +192,12 @@ type TestResult struct {
 	Investigation *InvestigationReport `json:"investigation,omitempty"`
 	MTUHint       int                  `json:"mtu_hint,omitempty"`
 
-	DSCPSent      int                    `json:"dscp_sent,omitempty"`
-	DSCPReceived  int                    `json:"dscp_received,omitempty"`
-	DSCPRemarked  bool                   `json:"dscp_remarked,omitempty"`
+	DSCPSent     int  `json:"dscp_sent,omitempty"`
+	DSCPReceived int  `json:"dscp_received,omitempty"`
+	DSCPRemarked bool `json:"dscp_remarked,omitempty"`
+	// DSCPNotMarked is set instead of DSCPRemarked when the client could not
+	// give its packets DSCPSent, so what arrived says nothing about the path.
+	DSCPNotMarked bool                   `json:"dscp_not_marked,omitempty"`
 	DSCPHistogram map[int]uint64         `json:"dscp_histogram,omitempty"`
 	QoSResults    map[string]interface{} `json:"qos_results,omitempty"`
 

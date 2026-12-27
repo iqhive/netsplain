@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -109,6 +110,9 @@ func (c *Client) runMSSClampTestImpl(params common.MSSClampTestParams) (*common.
 	results := make([]common.MSSClampHopResult, 0, params.MaxTTL)
 
 	for ttl := 1; ttl <= params.MaxTTL; ttl++ {
+		if ctx := c.baseContext(); ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		probe := &mssProbe{
 			dstIP:       dstIP,
 			srcPort:     baseSrcPort + uint16(ttl),

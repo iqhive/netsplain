@@ -2,7 +2,6 @@ package client
 
 import (
 	"fmt"
-	"net"
 	"sort"
 	"strings"
 	"time"
@@ -70,6 +69,10 @@ type tfoAnalysis struct {
 	ackLevels                    []ackTTLLevel
 	pValue                       *float64
 	serverDisabled               bool
+	// tfoTrials counts the TFO trials that tell whether a cookie was
+	// granted. dataAcked and dataNotAcked are those that had one, by
+	// whether the server acknowledged the data their SYN carried.
+	tfoTrials, dataAcked, dataNotAcked int
 	// noCookieEver: no TFO trial ever carried SYN data, every one for lack
 	// of a cookie.
 	noCookieEver bool
@@ -154,7 +157,7 @@ func analyzeTFOEvidence(ev *tfoEvidence) *tfoAnalysis {
 		s := p.Server
 		a.serverDisabled = (s.FastOpen.ServerEnabled != nil && !*s.FastOpen.ServerEnabled) || !s.FastOpenTCPListener
 	}
-	tfoCounted, noCookie, synData := 0, 0, false
+	noCookie := 0
 	for _, t := range ev.Trials {
 		if !armUsesTFO(t.Arm) || t.Arm == common.TFOArmNoCookie || t.Arm == common.TFOArmCookieOnly {
 			continue
@@ -162,15 +165,18 @@ func analyzeTFOEvidence(ev *tfoEvidence) *tfoAnalysis {
 		if _, counted := trialFailed(t.InvestigationTrial, crit); !counted || t.Outcome == common.TrialConnectFailed {
 			continue
 		}
-		tfoCounted++
-		if t.SYNData != nil && *t.SYNData {
-			synData = true
+		a.tfoTrials++
+		switch {
+		case t.SYNData != nil && *t.SYNData:
+			a.dataAcked++
+		case t.Outcome == common.TrialSYNDataNotAcked:
+			a.dataNotAcked++
 		}
 		if t.FastOpenClientFail == common.FastOpenFailCookieUnavailable && (t.SYNData == nil || !*t.SYNData) {
 			noCookie++
 		}
 	}
-	a.noCookieEver = !synData && tfoCounted > 0 && noCookie == tfoCounted
+	a.noCookieEver = a.dataAcked == 0 && a.tfoTrials > 0 && noCookie == a.tfoTrials
 	for _, k := range ev.Trigger {
 		if k == common.FastOpenProblemKernelBlackhole {
 			a.blackhole = true
@@ -209,6 +215,12 @@ func (a *tfoAnalysis) significant() bool {
 	return a.pValue != nil && *a.pValue < 0.05
 }
 
+// cookieGrantedNow reports whether an investigation into a cookie that was
+// never granted got one.
+func (a *tfoAnalysis) cookieGrantedNow() bool {
+	return a.criterion == failCookie && a.dataAcked+a.dataNotAcked > 0
+}
+
 // raceArms reports the early-response-race signature of the mechanism
 // arms: holding back the handshake ACK makes (nearly) every TFO upload
 // stall, keeping the server from answering early (split request) makes
@@ -236,6 +248,10 @@ func inferTFOMechanism(a *tfoAnalysis) string {
 	}
 	if a.criterion == failCookie || a.noCookieEver {
 		switch {
+		case a.dataAcked > 0:
+			return common.TFOMechanismNotReproduced
+		case a.dataNotAcked > 0:
+			return common.TFOMechanismUndetermined
 		case a.walk.firstStripped > 0:
 			return common.TFOMechanismOptionStripped
 		case a.early.Trials == 0:
@@ -351,7 +367,7 @@ func ackTTLLocation(levels []ackTTLLevel, hops []common.PathHop) *common.PathLoc
 // data-plane round trip, so every hop answering faster than the threshold
 // lies before the box.
 func raceLocation(r *raceThreshold, hops []common.PathHop) *common.PathLocation {
-	if r == nil || r.Stalled == 0 || r.Healthy == 0 {
+	if !r.separates() {
 		return nil
 	}
 	after, upTo := 0, 0
@@ -435,7 +451,7 @@ func tfoConfidence(mech string, a *tfoAnalysis, loc *common.PathLocation) string
 			return "medium"
 		}
 	case common.TFOMechanismNotReproduced:
-		if a.early.Trials >= tfoMinEarlyTrials || a.noCookieEver {
+		if a.early.Trials >= tfoMinEarlyTrials || a.noCookieEver || a.cookieGrantedNow() {
 			return "medium"
 		}
 	case common.TFOMechanismServerDisabled:
@@ -465,7 +481,7 @@ func tfoSeverity(mech string, a *tfoAnalysis) common.Severity {
 			return common.SeverityCritical
 		}
 	case common.TFOMechanismUndetermined:
-		if a.early.Failures == 0 && !a.noCookieEver {
+		if a.early.Failures == 0 && !a.noCookieEver && !a.cookieGrantedNow() {
 			return common.SeverityInfo
 		}
 	}
@@ -485,6 +501,16 @@ func locationPhrase(loc *common.PathLocation) string {
 }
 
 func tfoVerdictText(mech string, a *tfoAnalysis, loc *common.PathLocation) string {
+	if a.cookieGrantedNow() && mech != common.TFOMechanismServerDisabled {
+		if a.dataAcked == 0 {
+			return fmt.Sprintf("The server grants TCP Fast Open cookies now, but acknowledged the SYN data of none of the %d connections that sent any.", a.dataNotAcked)
+		}
+		s := fmt.Sprintf("The server grants TCP Fast Open cookies now: %d of %d connections got their SYN data acknowledged", a.dataAcked, a.tfoTrials)
+		if a.dataNotAcked > 0 {
+			s += fmt.Sprintf(", %d did not", a.dataNotAcked)
+		}
+		return s + ". The first connection to a server always goes without data, to ask for the cookie."
+	}
 	e, p := common.FormatRatePercent(a.early), common.FormatRatePercent(a.plain)
 	switch mech {
 	case common.TFOMechanismEarlyResponseRace:
@@ -672,6 +698,11 @@ type raceThreshold struct {
 	Below, BelowStalled, Above, AboveHealthy int
 }
 
+// separates reports whether there are trials on both sides. With all of
+// them on one, the threshold is only the end of the range that was timed
+// and places nothing.
+func (r *raceThreshold) separates() bool { return r != nil && r.Below > 0 && r.Above > 0 }
+
 func raceGapThreshold(trials []trialRun) *raceThreshold {
 	type pt struct {
 		g       float64
@@ -700,6 +731,9 @@ func raceGapThreshold(trials []trialRun) *raceThreshold {
 
 	best, bestCut := -1, 0
 	for cut := 0; cut <= len(pts); cut++ {
+		if cut > 0 && cut < len(pts) && pts[cut-1].g == pts[cut].g {
+			continue // no threshold lies between equal gaps
+		}
 		ok := 0
 		for i, p := range pts {
 			if (i < cut) == p.stalled {
@@ -719,9 +753,11 @@ func raceGapThreshold(trials []trialRun) *raceThreshold {
 	default:
 		r.ThresholdUs = (pts[bestCut-1].g + pts[bestCut].g) / 2
 	}
-	for _, p := range pts {
+	// By the cut, not by the threshold: at either end of the range that is
+	// the gap of a trial, which lies on the side the cut put it.
+	for i, p := range pts {
 		switch {
-		case p.g < r.ThresholdUs:
+		case i < bestCut:
 			r.Below++
 			if p.stalled {
 				r.BelowStalled++
@@ -773,7 +809,8 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop, metrics *
 				s.acceptedMismatch++
 			}
 		}
-		if syn := sv.SYN; syn != nil && armUsesTFO(t.Arm) && tfoData {
+		// The no-cookie arm's SYN has data and, on purpose, no TFO option.
+		if syn := sv.SYN; syn != nil && armUsesTFO(t.Arm) && t.Arm != common.TFOArmNoCookie && tfoData {
 			s.synSeen++
 			ok := true
 			switch {
@@ -804,7 +841,7 @@ func summarizeServerEvidence(trials []trialRun, hops []common.PathHop, metrics *
 				s.missingSegs += miss
 			}
 
-			if sv.Host != nil && serverConnIPv4(sv) {
+			if sv.Host != nil && sv.OverIPv4() {
 				s.hostDroppedKnown++
 				if d := sv.Host.HostDroppedPackets(); d > 0 {
 					s.hostDropped += d
@@ -892,7 +929,7 @@ func synDataAsSent(got int, t trialRun, sv *common.ServerConnInfo, m *tcpMetrics
 	caps := []int{clamp - linuxMaxTCPOptionSpace}
 	if t.Final != nil && t.Final.PMTU > 0 {
 		hdr := ipv4HeaderLen + tcpHeaderLen
-		if !serverConnIPv4(sv) {
+		if !sv.OverIPv4() {
 			hdr = ipv6HeaderLen + tcpHeaderLen
 		}
 		caps = append(caps, min(clamp, int(t.Final.PMTU)-hdr)-linuxMaxTCPOptionSpace)
@@ -903,21 +940,6 @@ func synDataAsSent(got int, t trialRun, sv *common.ServerConnInfo, m *tcpMetrics
 		}
 	}
 	return false
-}
-
-// serverConnIPv4 reports whether the server saw the connection over IPv4:
-// from the saved SYN's family, else from the client address it saw (a
-// v4-mapped address counts as IPv4, as the kernel counts it).
-func serverConnIPv4(sv *common.ServerConnInfo) bool {
-	if sv.SYN != nil && sv.SYN.Family != 0 {
-		return sv.SYN.Family == 4
-	}
-	host, _, err := net.SplitHostPort(sv.ClientAddr)
-	if err != nil {
-		host = sv.ClientAddr
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.To4() != nil
 }
 
 func lastAnsweringHop(hops []common.PathHop) int {
@@ -1029,8 +1051,11 @@ func annotateTechniques(ts []common.TechniqueResult, a *tfoAnalysis) []common.Te
 		case "server-evidence":
 			t.Summary = a.server.summary
 		case "pcap-race-timing":
-			if a.race != nil {
+			switch {
+			case a.race.separates():
 				t.Summary = fmt.Sprintf("threshold %.0f us explains %d of %d timed trials", a.race.ThresholdUs, a.race.Explained, a.race.N)
+			case a.race != nil:
+				t.Summary = fmt.Sprintf("no threshold separates the %d timed trials", a.race.N)
 			}
 		case "flow-stickiness":
 			t.Summary = fmt.Sprintf("%d ports: %d mixed, %d always failing", a.flows.ports, a.flows.mixed, a.flows.failed)
@@ -1128,7 +1153,7 @@ func tfoFindings(ev *tfoEvidence, a *tfoAnalysis, mech string, loc *common.PathL
 		}
 		f = append(f, s+".")
 	}
-	if r := a.race; r != nil && r.Stalled > 0 && r.Healthy > 0 {
+	if r := a.race; r.separates() {
 		s := fmt.Sprintf("Race timing at the NIC: of the trials whose server data arrived less than %.0f us after the handshake ACK left, %d of %d stalled; of the later ones %d of %d stayed healthy, so the box sits about %.0f us (round trip) from this host",
 			r.ThresholdUs, r.BelowStalled, r.Below, r.AboveHealthy, r.Above, r.ThresholdUs)
 		if h1 := firstAnsweringHop(ev.Hops); h1 != nil && h1.RTTMs > 0 {
@@ -1331,6 +1356,9 @@ func tfoFixes(ev *tfoEvidence, a *tfoAnalysis, mech string, loc *common.PathLoca
 				"Check the server's net.ipv4.tcp_fastopen includes 0x2 (or upgrade it to a netsplain build that reports its TFO readiness).",
 				"If the server is TFO-ready, a box past the last hop that quotes the full SYN strips option 34: re-run with root for a capture.",
 			}
+		}
+		if a.cookieGrantedNow() {
+			return []string{"Run the tests again: with a cookie granted, the investigation looks into the SYN data.", clientWorkaround}
 		}
 		if a.early.Failures > 0 {
 			return []string{"Re-run with --investigate (as root for the packet-capture tier) to collect more trials.", clientWorkaround}

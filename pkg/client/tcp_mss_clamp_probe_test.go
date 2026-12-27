@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -625,5 +626,27 @@ func TestMSSClampRejectsInvalidServerPort(t *testing.T) {
 	}
 	if len(fake.probes) != 0 {
 		t.Error("no probe must be sent with an invalid port")
+	}
+}
+
+// A walk over silent hops takes up to 75 seconds; a cancel ends it at the
+// next hop.
+func TestMSSClampLoopStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake := useFakeMSSClampProber(t, func(p *mssProbe) (*mssProbeReply, error) {
+		if p.ttl == 3 {
+			cancel()
+		}
+		return nil, errors.New("no reply")
+	})
+	c := newMSSClampTestClient(5201)
+	c.SetContext(ctx)
+	_, err := c.RunMSSClampTest(common.MSSClampTestParams{OriginalMSS: 1460, MaxTTL: 30})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v, want %v", err, context.Canceled)
+	}
+	if len(fake.probes) != 3 || !fake.closed {
+		t.Fatalf("%d hops probed, prober closed %v; want 3 and true", len(fake.probes), fake.closed)
 	}
 }

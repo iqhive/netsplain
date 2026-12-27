@@ -23,10 +23,6 @@ var errDownloadRefused = errors.New("download refused by server (busy)")
 // would load the link for nothing.
 var errSiblingDownloadFailed = errors.New("aborted: another parallel stream's download failed")
 
-// tcpDownloadGrace is added to the requested download length for the
-// absolute bound on the leg, mirroring resultDeadline's grace on the upload.
-const tcpDownloadGrace = 15 * time.Second
-
 // tcpStreamResult is what one stream of a TCP run reports: the upload leg,
 // and the download leg or the reason it has none. A download failure after
 // a good upload result never fails the stream, because the upload was
@@ -167,7 +163,7 @@ func tcpDownloadReadError(err error, bytes int64, elapsed time.Duration, duratio
 	var ne net.Error
 	switch {
 	case errors.As(err, &ne) && ne.Timeout():
-		limit := time.Duration(durationSec)*time.Second + tcpDownloadGrace
+		limit := time.Duration(durationSec)*time.Second + common.TCPDownloadGrace
 		if elapsed >= limit {
 			return fmt.Errorf("download did not finish within %v (%d bytes received)", limit, bytes)
 		}
@@ -201,7 +197,7 @@ func runTCPDownloadLeg(ctx context.Context, conn net.Conn, dec *json.Decoder, te
 		Conn:     conn,
 		ctx:      ctx,
 		idle:     writeTimeout,
-		absolute: phaseStart.Add(time.Duration(dlSeconds)*time.Second + tcpDownloadGrace),
+		absolute: phaseStart.Add(time.Duration(dlSeconds)*time.Second + common.TCPDownloadGrace),
 	}
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	br := bufio.NewReaderSize(io.MultiReader(dec.Buffered(), rc), 64*1024)

@@ -462,8 +462,11 @@ func (r *tfoRunner) runMechanism() {
 	t := r.technique(techMechanismArms)
 	ef, _ := armCounts(r.trials, common.TFOArmEarly, r.criterion, -1)
 	switch {
-	case r.criterion == failCookie || r.noCookieSoFar():
+	case r.noCookieSoFar():
 		setTechnique(t, common.TechniqueNotApplicable, "no TFO cookie is granted, so the TFO variants cannot differ")
+		return
+	case r.criterion == failCookie:
+		setTechnique(t, common.TechniqueNotApplicable, "the problem was a TFO cookie that was not granted, which the TFO variants cannot tell apart")
 		return
 	case ef == 0:
 		setTechnique(t, common.TechniqueNotApplicable, "no TFO failure to explain")

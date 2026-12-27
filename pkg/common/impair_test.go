@@ -53,10 +53,34 @@ func TestParseImpairmentRejectsBadInput(t *testing.T) {
 		"delay=-5ms",
 		"delay=notanumber",
 		"bogus=1",
+		// Not a number, or one that no clock can wait for.
+		"loss=nan",
+		"reorder=NaN",
+		"loss=inf",
+		"delay=nan",
+		"delay=inf",
+		"delay=+Inf",
+		"delay=1e300",
+		"delay=1e9",
+		"delay=10001",
+		"delay=11s",
+		"delay=100h",
+		"jitter=inf",
+		"jitter=1h",
 	}
 	for _, spec := range cases {
 		if _, err := ParseImpairment(spec); err == nil {
 			t.Errorf("ParseImpairment(%q) should have failed", spec)
+		}
+	}
+}
+
+// The longest delay is accepted in either form.
+func TestParseImpairmentLongestDelay(t *testing.T) {
+	for _, spec := range []string{"delay=10s,jitter=10s", "delay=10000,jitter=10000"} {
+		cfg, err := ParseImpairment(spec)
+		if err != nil || cfg.DelayMs != 10000 || cfg.JitterMs != 10000 {
+			t.Errorf("ParseImpairment(%q) = %+v, %v; want 10 s of each", spec, cfg, err)
 		}
 	}
 }

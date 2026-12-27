@@ -16,6 +16,11 @@ const (
 	SO_PRIORITY = 12
 )
 
+// dscpMayBeIgnored: Windows accepts IP_TOS and IPV6_TCLASS and leaves the
+// packets as they are. Marks are its administrator's to set, with a QoS
+// policy.
+const dscpMayBeIgnored = true
+
 func (c *Client) setDSCP(conn *net.UDPConn, dscp int, network string) error {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
@@ -39,10 +44,7 @@ func (c *Client) setDSCP(conn *net.UDPConn, dscp int, network string) error {
 		return fmt.Errorf("failed to control raw connection: %w", err)
 	}
 	if setErr != nil {
-		if c.verbose {
-			fmt.Printf("Warning: Failed to set DSCP value %d on Windows: %v\n", dscp, setErr)
-		}
-		return nil
+		return fmt.Errorf("failed to set DSCP value: %w", setErr)
 	}
 
 	return nil

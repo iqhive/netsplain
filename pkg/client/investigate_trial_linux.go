@@ -316,9 +316,10 @@ func runTFOTrial(ctx context.Context, sp trialSpec) trialRun {
 		writeDone <- werr
 	}()
 	wch := writeDone
+	var writerErr error
 	waitWriter := func() {
 		if wch != nil {
-			<-wch
+			writerErr = <-wch
 			wch = nil
 		}
 	}
@@ -328,7 +329,6 @@ func runTFOTrial(ctx context.Context, sp trialSpec) trialRun {
 	lastAcked, lastProgress := baseAcked, readyAt
 	last := st
 	writerFinished := false
-	var writerErr error
 	verdict := ""
 	var endAt time.Time
 	timer := time.NewTimer(tfoTrialSampleEvery)

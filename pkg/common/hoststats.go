@@ -121,7 +121,8 @@ type HostCounterDelta struct {
 // HostDroppedPackets estimates packets that reached this host's IP layer
 // but were neither delivered locally nor forwarded (netfilter drops,
 // discards, header/address errors): IPInReceives - IPInDelivers -
-// IPForwDatagrams. Only meaningful on a quiet host.
+// IPForwDatagrams. Only meaningful on a quiet host, and for an IPv4
+// connection: the kernel counts IPv6 apart (/proc/net/snmp6).
 func (d *HostCounterDelta) HostDroppedPackets() int64 {
 	if d == nil {
 		return 0

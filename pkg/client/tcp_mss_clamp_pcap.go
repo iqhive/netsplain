@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
+	nspcap "github.com/iqhive/netsplain/pkg/pcap"
 )
 
 // pcapMSSClampProber sends SYN probes through a raw IP socket (so they carry
@@ -37,14 +39,20 @@ func newPlatformMSSClampProber(srcIP, dstIP net.IP, dstPort uint16) (mssClampPro
 	return &pcapMSSClampProber{sender: sender, handle: handle, srcIP: srcIP, dstIP: dstIP}, nil
 }
 
-// openMSSClampCapture opens a capture on the interface that owns srcIP,
+// openMSSClampCapture opens a capture on the interface that leads to dstIP,
 // filtered down to the packets a probe can elicit.
 func openMSSClampCapture(srcIP, dstIP net.IP, dstPort uint16) (*pcap.Handle, error) {
-	device, err := pcapDeviceForIP(srcIP)
+	device, err := pcapDeviceForPath(srcIP, dstIP)
 	if err != nil {
 		return nil, err
 	}
+	return openPromptCapture(device, fmt.Sprintf("icmp or icmp6 or (tcp and src host %s and src port %d)", dstIP, dstPort))
+}
 
+// openPromptCapture opens a capture that hands packets over as they arrive.
+// By default libpcap collects them for up to the read timeout, which is as
+// long as some callers look.
+func openPromptCapture(device, filter string) (*pcap.Handle, error) {
 	inactive, err := pcap.NewInactiveHandle(device)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open capture device %s: %w", device, err)
@@ -64,10 +72,9 @@ func openMSSClampCapture(srcIP, dstIP net.IP, dstPort uint16) (*pcap.Handle, err
 
 	handle, err := inactive.Activate()
 	if err != nil {
-		return nil, fmt.Errorf("failed to open capture on %s (MSS clamp detection needs root or CAP_NET_RAW): %w", device, err)
+		return nil, fmt.Errorf("failed to open capture on %s (this needs root or CAP_NET_RAW): %w", device, err)
 	}
 
-	filter := fmt.Sprintf("icmp or icmp6 or (tcp and src host %s and src port %d)", dstIP, dstPort)
 	if err := handle.SetBPFFilter(filter); err != nil {
 		handle.Close()
 		return nil, fmt.Errorf("failed to set BPF filter %q: %w", filter, err)
@@ -75,20 +82,15 @@ func openMSSClampCapture(srcIP, dstIP net.IP, dstPort uint16) (*pcap.Handle, err
 	return handle, nil
 }
 
-// pcapDeviceForIP returns the capture device that owns ip.
-func pcapDeviceForIP(ip net.IP) (string, error) {
-	devices, err := pcap.FindAllDevs()
-	if err != nil {
-		return "", fmt.Errorf("failed to list capture devices: %w", err)
+// pcapDeviceForPath returns the capture device that traffic from local to
+// remote goes through.
+func pcapDeviceForPath(local, remote net.IP) (string, error) {
+	from, ok := netip.AddrFromSlice(local)
+	to, ok2 := netip.AddrFromSlice(remote)
+	if !ok || !ok2 {
+		return "", fmt.Errorf("no capture device: %v to %v are not two IP addresses", local, remote)
 	}
-	for _, device := range devices {
-		for _, addr := range device.Addresses {
-			if addr.IP.Equal(ip) {
-				return device.Name, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("no capture device owns local address %s", ip)
+	return nspcap.DeviceForPath(from, to)
 }
 
 func (p *pcapMSSClampProber) probe(probe *mssProbe, timeout time.Duration) (*mssProbeReply, error) {

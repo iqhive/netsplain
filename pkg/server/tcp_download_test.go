@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
@@ -281,4 +283,73 @@ func TestTCPBidirRefusedWhenSlotsExhausted(t *testing.T) {
 	if s.dlGlobal != 0 {
 		t.Fatalf("dlGlobal = %d after a refused download, want 0", s.dlGlobal)
 	}
+}
+
+// slowPeer reads at most chunk bytes every pause.
+type slowPeer struct {
+	net.Conn
+	chunk int
+	pause time.Duration
+}
+
+func (p slowPeer) Read(b []byte) (int, error) {
+	time.Sleep(p.pause)
+	return p.Conn.Read(b[:min(len(b), p.chunk)])
+}
+
+// serveSlowPeer runs a one-second download leg for a peer that reads as p
+// says and returns how long the server was busy with it, in the test's
+// simulated time.
+func serveSlowPeer(t *testing.T, p slowPeer, receive func(*bufio.Reader)) time.Duration {
+	t.Helper()
+	s := &Server{dlCtx: context.Background()}
+	conn, peer := net.Pipe()
+	p.Conn = peer
+	received := make(chan struct{})
+	go func() {
+		defer close(received)
+		receive(bufio.NewReaderSize(p, p.chunk))
+	}()
+	start := time.Now()
+	s.tcpDownloadPhase(conn, common.TCPTestParams{}, common.TCPTest, 1, nil)
+	took := time.Since(start)
+	if held := heldDownloadSlots(s); held != 0 {
+		t.Errorf("%d download slots held after the leg", held)
+	}
+	conn.Close()
+	<-received
+	return took
+}
+
+// A peer that takes a byte before every write deadline makes each write look
+// like progress. It must not keep its download slot, one of a limited
+// number, past the time at which a client gives up on the leg.
+func TestTCPDownloadEndsForATricklingPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		took := serveSlowPeer(t, slowPeer{chunk: 1, pause: tcpDownloadWriteTimeout / 2}, func(r *bufio.Reader) {
+			_, _ = io.Copy(io.Discard, r)
+		})
+		if limit := time.Second + common.TCPDownloadGrace; took > limit {
+			t.Errorf("a one-second leg kept the server busy for %v, want at most %v", took, limit)
+		}
+	})
+}
+
+// A slow peer is still served to the end: the frame that was on its way when
+// the time was up, the end frame and the server's result.
+func TestTCPDownloadFinishesForASlowPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		took := serveSlowPeer(t, slowPeer{chunk: 64 << 10, pause: time.Second}, func(r *bufio.Reader) {
+			tally := readTCPDownloadFrames(t, r)
+			if tally.frames != 1 {
+				t.Errorf("%d frames, want the one that was started in time", tally.frames)
+			}
+			if result := readTCPDownloadResult(t, r); result.BytesSent != tally.bytes || result.Aborted != "" {
+				t.Errorf("result says %d bytes sent, aborted %q; %d bytes arrived", result.BytesSent, result.Aborted, tally.bytes)
+			}
+		})
+		if took < 2*time.Second {
+			t.Errorf("the leg took %v: the peer was too fast to be cut off", took)
+		}
+	})
 }

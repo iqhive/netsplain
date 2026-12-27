@@ -298,3 +298,25 @@ func TestDiagnosticsWireCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestServerConnOverIPv4(t *testing.T) {
+	for _, tt := range []struct {
+		info ServerConnInfo
+		want bool
+	}{
+		{ServerConnInfo{ClientAddr: "192.0.2.1:40000"}, true},
+		{ServerConnInfo{ClientAddr: "[::ffff:192.0.2.1]:40000"}, true},
+		{ServerConnInfo{ClientAddr: "192.0.2.1"}, true},
+		{ServerConnInfo{ClientAddr: "[2001:db8::1]:40000"}, false},
+		{ServerConnInfo{ClientAddr: "[fe80::1%eth0]:40000"}, false},
+		{ServerConnInfo{}, false},
+		// The SYN as it arrived decides.
+		{ServerConnInfo{ClientAddr: "[2001:db8::1]:40000", SYN: &SYNInfo{Family: 4}}, true},
+		{ServerConnInfo{ClientAddr: "192.0.2.1:40000", SYN: &SYNInfo{Family: 6}}, false},
+		{ServerConnInfo{ClientAddr: "192.0.2.1:40000", SYN: &SYNInfo{}}, true},
+	} {
+		if got := tt.info.OverIPv4(); got != tt.want {
+			t.Errorf("client %q, SYN %+v: OverIPv4 = %v, want %v", tt.info.ClientAddr, tt.info.SYN, got, tt.want)
+		}
+	}
+}

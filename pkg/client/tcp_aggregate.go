@@ -2,19 +2,20 @@ package client
 
 import (
 	"sort"
+	"time"
 
 	"github.com/iqhive/netsplain/pkg/common"
 )
 
 // aggregateTCPStreams combines one leg of a parallel TCP run. Upload
 // results and nested Download objects are aggregated independently.
-// Rate is the sum of receiver-measured stream rates, falling back to bytes
-// over the client-clock window when unavailable. Min/Median/Max use the
-// aggregate interval series, or equal the mean when there is no series.
+// Rate is the receiver-measured stream rates put together (combinedRate),
+// falling back to bytes over the client-clock window when unavailable.
+// Min/Median/Max use the aggregate interval series, or equal the mean when
+// there is no series.
 // requestSize supplies the payload unit; zero uses the first stream's size.
 func aggregateTCPStreams(streams []common.TestResult, intervals []common.IntervalMetric, d common.Direction, testType common.TestType, size common.TestSize, parallel int, requestSize int64) common.TestResult {
 	var total common.TestResult
-	var throughputs []float64
 	var latencies []float64
 	var ttfbs []float64
 	var ccs []*common.CongestionControl
@@ -35,7 +36,6 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 			receiverKnown = false
 		}
 
-		throughputs = append(throughputs, r.MeanThroughput)
 		if r.MeanLatency > 0 {
 			latencies = append(latencies, r.MeanLatency)
 		}
@@ -81,7 +81,7 @@ func aggregateTCPStreams(streams []common.TestResult, intervals []common.Interva
 
 	total.CapturePressure = common.MergeCapturePressure(pressure)
 
-	aggregate := sumFloat64(throughputs)
+	aggregate := combinedRate(streams)
 	if !receiverKnown {
 		moved := total.BytesSent
 		if d == common.DirectionDownload {
@@ -170,10 +170,34 @@ func applyFastOpenAggregate(total *common.TestResult, streams []common.TestResul
 	}
 }
 
-func sumFloat64(values []float64) float64 {
-	var sum float64
-	for _, v := range values {
-		sum += v
+// combinedRate is the mean rate of parallel streams over the time that any
+// of them ran. Streams side by side add up. One that was late to connect
+// runs on after the others have ended, with the link to itself, and counts
+// for as long as it ran: a plain sum would come to more than the link
+// carries.
+func combinedRate(streams []common.TestResult) float64 {
+	byStart := make([]*common.TestResult, len(streams))
+	for i := range streams {
+		byStart[i] = &streams[i]
 	}
-	return sum
+	sort.SliceStable(byStart, func(i, j int) bool { return byStart[i].StartTime.Before(byStart[j].StartTime) })
+
+	var sum, carried, covered float64 // Mbps, Mbit, seconds
+	var until time.Time
+	for _, r := range byStart {
+		sum += r.MeanThroughput
+		carried += r.MeanThroughput * r.EndTime.Sub(r.StartTime).Seconds()
+		from := r.StartTime
+		if from.Before(until) {
+			from = until
+		}
+		if r.EndTime.After(from) {
+			covered += r.EndTime.Sub(from).Seconds()
+			until = r.EndTime
+		}
+	}
+	if covered <= 0 {
+		return sum
+	}
+	return carried / covered
 }
