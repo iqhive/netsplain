@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/gopacket"
@@ -56,8 +59,12 @@ type PacketCapture struct {
 	batch recordBatch
 	file  *os.File
 	// ring is the rotating output when config.Rotation is set.
-	ring       *segmentRing
+	ring *segmentRing
+	// pinRing is ring for Pin, which does not wait for the mutex: a server's
+	// connections pin before they close, and a write can take seconds.
+	pinRing    atomic.Pointer[segmentRing]
 	maintained bool
+	remote     func(*os.File) bool // whether a file is on a network drive
 	ringBuffer []CapturedPacket
 	bufferIdx  int
 	mutex      sync.RWMutex
@@ -146,6 +153,7 @@ func NewPacketCapture(config CaptureConfig) (*PacketCapture, error) {
 		config:     config,
 		ringBuffer: make([]CapturedPacket, config.RingBufferSize),
 		linkType:   layers.LinkTypeEthernet,
+		remote:     isRemote,
 	}
 
 	return pc, nil
@@ -177,6 +185,7 @@ func (pc *PacketCapture) Start() error {
 			return err
 		}
 		pc.ring = ring
+		pc.pinRing.Store(ring)
 		pc.writtenBytes = 0
 
 	default:
@@ -207,6 +216,10 @@ func (pc *PacketCapture) Start() error {
 // beginFile makes file the output and queues its pcap file header.
 func (pc *PacketCapture) beginFile(file *os.File) error {
 	pc.batch.reset()
+	pc.batch.flush = nil
+	if pc.remote(file) {
+		pc.batch.flush = flush
+	}
 	writer := pcapgo.NewWriter(&pc.batch)
 	if err := writer.WriteFileHeader(uint32(pc.config.snapLen()), pc.linkType); err != nil {
 		return fmt.Errorf("failed to write pcap header: %w", err)
@@ -233,7 +246,7 @@ func (pc *PacketCapture) endFile() error {
 		// The next segment needs as much as this one. Full ones differ by less
 		// than an eighth.
 		if pc.ring != nil && pc.active && isDiskFull(cerr) {
-			pc.ring.makeRoom(pc.ring.cur.bytes * 7 / 8)
+			pc.ring.makeRoom(share{pc.ring.cur.bytes * 7 / 8, 1})
 		}
 	}
 	pc.file = nil
@@ -243,14 +256,25 @@ func (pc *PacketCapture) endFile() error {
 
 // commitBatch writes the batched records to the output file (mutex held).
 // Records that could not be written are lost, so they leave the totals too.
-// A rotating capture first deletes old segments when the volume is full. With
-// none left it tries once more, because its maintenance deletes some too.
+// A rotating capture first deletes old segments when the volume is full.
 func (pc *PacketCapture) commitBatch() error {
 	packets, size := pc.batch.packets, int64(pc.batch.size())
-	err := pc.batch.commit(pc.file)
-	for more := pc.ring != nil; more && isDiskFull(err); {
-		more = pc.ring.makeRoom(size)
+	if size == 0 {
+		return nil
+	}
+	ring := pc.ring
+	var err error
+	switch ring {
+	case nil:
 		err = pc.batch.commit(pc.file)
+	default:
+		err = ring.fit(share{size, 0}, 0, math.MaxInt, func() error {
+			if err := pc.batch.commit(pc.file); err != nil {
+				return err
+			}
+			ring.use(share{wholeBlocks(ring.cur.bytes) - wholeBlocks(ring.onDisk.bytes), 0})
+			return nil
+		})
 	}
 	switch {
 	case err != nil:
@@ -258,21 +282,21 @@ func (pc *PacketCapture) commitBatch() error {
 		pc.capturedPackets -= packets
 		pc.writtenBytes -= size
 		pc.writeFailed(err, packets)
-	case size > 0 && time.Since(pc.outage.failed) > outageEnd:
+	case time.Since(pc.outage.failed) > outageEnd:
 		pc.endOutage()
 	}
-	if pc.ring == nil {
+	if ring == nil {
 		return err
 	}
-	if err != nil {
-		pc.ring.cur = pc.ring.onDisk
-		pc.ring.full = isDiskFull(err)
-		pc.ring.publish(false)
-		return err
+	switch err {
+	case nil:
+		ring.onDisk = ring.cur
+	default:
+		ring.cur = ring.onDisk
+		ring.full = isDiskFull(err)
 	}
-	pc.ring.onDisk = pc.ring.cur
-	pc.ring.wrote.Add(size)
-	return nil
+	ring.publish(false)
+	return err
 }
 
 // writeFailed counts packets that are lost because the output cannot be
@@ -358,25 +382,28 @@ func (pc *PacketCapture) closeSegment() error {
 // stamped ts (mutex held). A name that is taken is passed over, and a full volume
 // is treated as in commitBatch.
 func (pc *PacketCapture) openSegment(ts time.Time) error {
-	r, more := pc.ring, true
-	for {
-		err := pc.createSegment(r.segmentPath(r.seq + 1))
-		switch {
-		case err == nil:
+	r := pc.ring
+	err := r.fit(share{pcapFileHeaderSize, 1}, 0, math.MaxInt, func() error {
+		for {
+			err := pc.createSegment(r.segmentPath(r.seq + 1))
+			if err == nil {
+				r.use(share{wholeBlocks(pcapFileHeaderSize), 1})
+			}
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
 			r.seq++
-			r.opened(&segment{path: pc.file.Name(), seq: r.seq, first: ts, last: ts, bytes: pcapFileHeaderSize, open: true}, ts)
-			pc.writtenBytes += pcapFileHeaderSize
-			return nil
-		case errors.Is(err, os.ErrExist):
-			r.seq++
-		case more && isDiskFull(err):
-			more = r.makeRoom(pcapFileHeaderSize)
-		default:
-			err = fmt.Errorf("failed to create capture segment: %w", err)
-			pc.writeFailed(err, 0)
-			return err
 		}
+	})
+	if err != nil {
+		err = fmt.Errorf("failed to create capture segment: %w", err)
+		pc.writeFailed(err, 0)
+		return err
 	}
+	r.seq++
+	r.opened(&segment{path: pc.file.Name(), seq: r.seq, first: ts, last: ts, bytes: pcapFileHeaderSize, open: true}, ts)
+	pc.writtenBytes += pcapFileHeaderSize
+	return nil
 }
 
 // createSegment creates a segment file and makes it the output (mutex held).
@@ -421,9 +448,7 @@ func (pc *PacketCapture) syncRing(now time.Time) {
 // the most loses the first. It is "" when nobody else can ask for pins. Pin
 // reports whether the capture rotates; on a single-file capture it does nothing.
 func (pc *PacketCapture) Pin(from, to time.Time, class PinClass, reason, source string) bool {
-	pc.mutex.RLock()
-	ring := pc.ring
-	pc.mutex.RUnlock()
+	ring := pc.pinRing.Load()
 	if ring == nil {
 		return false
 	}
@@ -524,12 +549,7 @@ func (pc *PacketCapture) FileFull() bool {
 }
 
 func (pc *PacketCapture) flushRingBuffer() error {
-	switch {
-	case pc.ring != nil:
-
-		defer pc.ring.publish(false)
-
-	case pc.writer == nil:
+	if pc.ring == nil && pc.writer == nil {
 		return fmt.Errorf("pcap writer not initialized")
 	}
 
@@ -635,6 +655,10 @@ type recordBatch struct {
 	packets int64
 	// committed is how much of the current file is on disk.
 	committed int64
+	// flush is set for a file on a network drive, where a write can succeed
+	// although there is no room for it. Without asking, only closing the file would
+	// say so, and there would be a hole in it by then.
+	flush func(*os.File) error
 }
 
 func (b *recordBatch) Write(p []byte) (int, error) {
@@ -656,8 +680,21 @@ func (b *recordBatch) empty() {
 	b.packets = 0
 }
 
+// flush waits until the server of a network drive has all that was written to f.
+// Opening the file with O_SYNC would not do: SMB on Linux loses some errors then.
+// Where a file system has no flush, the write must be good enough.
+func flush(f *os.File) error {
+	err := f.Sync()
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTTY) {
+		return nil
+	}
+	return err
+}
+
 // commit writes the batch to f. On a write error f is cut back to the last
-// whole record, where the next commit continues, and the batch stays.
+// whole record, where the next commit continues, and the batch stays. Without the
+// cut the next write would never return over NFS on Linux, which goes on trying to
+// write what the server had no room for.
 func (b *recordBatch) commit(f *os.File) error {
 	if len(b.buf) == 0 {
 		return nil
@@ -666,10 +703,14 @@ func (b *recordBatch) commit(f *os.File) error {
 		return fmt.Errorf("capture file not open")
 	}
 	n, err := f.Write(b.buf)
+	if err == nil && b.flush != nil {
+		err = b.flush(f)
+	}
 	if err != nil {
-		if n > 0 {
-			_ = f.Truncate(b.committed)
-			_, _ = f.Seek(b.committed, io.SeekStart)
+		_ = f.Truncate(b.committed)
+		_, _ = f.Seek(b.committed, io.SeekStart)
+		if b.flush != nil {
+			_ = b.flush(f) // over SMB the cut brings out the same error once more
 		}
 		return err
 	}

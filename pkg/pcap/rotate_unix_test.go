@@ -18,7 +18,7 @@ func TestRingAdoptsSetsOfDeadProcesses(t *testing.T) {
 	for pid, want := range map[int]int{os.Getpid(): 0, nobody: 1} {
 		dir := t.TempDir()
 		writeAgedFile(t, filepath.Join(dir, set+"_000001.pcap"), 100, 0)
-		if _, err := writeIndexFile(filepath.Join(dir, set+indexSuffix), RingIndex{Version: 1, Set: set, PID: pid}); err != nil {
+		if _, err := writeIndexFile(filepath.Join(dir, set+indexSuffix), RingIndex{Version: 1, Set: set, PID: pid}, isRemote); err != nil {
 			t.Fatal(err)
 		}
 		pc := startRing(t, dir, RotationConfig{Prefix: "netsplain_server_", SegmentBytes: 1500, BudgetBytes: 1 << 20})
@@ -84,7 +84,7 @@ func TestRingIsNotFooledByALock(t *testing.T) {
 				t.Skip(err)
 			}
 			// This process runs, and the index is new.
-			if _, err := writeIndexFile(filepath.Join(dir, set+indexSuffix), RingIndex{Version: 1, Set: set, PID: os.Getpid()}); err != nil {
+			if _, err := writeIndexFile(filepath.Join(dir, set+indexSuffix), RingIndex{Version: 1, Set: set, PID: os.Getpid()}, isRemote); err != nil {
 				t.Fatal(err)
 			}
 			writeAgedFile(t, filepath.Join(dir, set+"_000001.pcap"), 100, 0)
@@ -107,5 +107,52 @@ func TestRingIsNotFooledByALock(t *testing.T) {
 				t.Errorf("what was there is gone: %v", err)
 			}
 		})
+	}
+}
+
+// Whoever still has a deleted segment open loses what is in it. Nothing else does: not
+// what a link leads to, and not a segment that somebody has linked to keep it.
+func TestRemoveAndEmptyTouchesOnlyTheSegment(t *testing.T) {
+	const size = 5000
+	for _, tt := range []struct {
+		name string
+		put  func(file, path string) error
+		left int64
+	}{
+		{"a segment", os.Rename, 1},
+		{"one with a second name", os.Link, size},
+		{"a link", os.Symlink, size},
+	} {
+		dir := t.TempDir()
+		file, path := filepath.Join(dir, "file"), filepath.Join(dir, "segment")
+		writeAgedFile(t, file, size, 0)
+		if err := tt.put(file, path); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := removeAndEmpty(path); err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s is still there: %v", tt.name, err)
+		}
+		info, err := reader.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Size(); got != tt.left {
+			t.Errorf("%s has %d bytes for the program that reads it, want %d", tt.name, got, tt.left)
+		}
+		reader.Close()
+	}
+	pipe := filepath.Join(t.TempDir(), "pipe")
+	if err := unix.Mkfifo(pipe, 0o600); err != nil {
+		t.Skipf("no named pipes here: %v", err)
+	}
+	if err := removeAndEmpty(pipe); err != nil { // it does not wait for somebody to read it
+		t.Error(err)
 	}
 }

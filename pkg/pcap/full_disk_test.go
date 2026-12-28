@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -99,6 +100,76 @@ func TestPacketsLostToAFullDiskAreNotCounted(t *testing.T) {
 	check("with room again", 0, 1, 2, 7, 8)
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Over NFS a write can fail as a whole and leave a part of itself in the file. That
+// part goes, and the next write continues at the last whole record.
+func TestAFailedWriteLeavesNothingInTheFile(t *testing.T) {
+	for _, flag := range []int{0, os.O_APPEND} {
+		path := filepath.Join(t.TempDir(), "capture")
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|flag, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		var b recordBatch
+		_, _ = b.Write([]byte("header "))
+		if err := b.commit(f); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("header \x00\x00\x00\x00\x00\x00\x00\x00\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lift := limitFileSize(t, b.committed)
+		_, _ = b.Write([]byte("record"))
+		err = b.commit(f)
+		lift()
+		if data, _ := os.ReadFile(path); err == nil || string(data) != "header " {
+			t.Errorf("after the failed write (%v) the file has %q", err, data)
+		}
+		if err := b.commit(f); err != nil {
+			t.Fatal(err)
+		}
+		if data, _ := os.ReadFile(path); string(data) != "header record" {
+			t.Errorf("after the next write the file has %q", data)
+		}
+	}
+}
+
+// On a network drive a write can succeed although the server has no room for it.
+// Only the flush brings that out, and the packets count when the server has them.
+func TestARemoteFileIsWrittenOnceTheServerHasIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// The server is full at the second write, and says so again after the cut.
+	replies := []error{nil, syscall.ENOSPC, syscall.ENOSPC, nil}
+	b := recordBatch{flush: func(*os.File) error {
+		reply := replies[0]
+		replies = replies[1:]
+		return reply
+	}}
+	for _, tt := range []struct {
+		record, file string
+		full         bool
+	}{
+		{"first ", "first ", false},
+		{"second ", "first ", true},
+		{"third", "first second third", false},
+	} {
+		_, _ = b.Write([]byte(tt.record))
+		err := b.commit(f)
+		data, _ := os.ReadFile(path)
+		if isDiskFull(err) != tt.full || string(data) != tt.file || b.committed != int64(len(tt.file)) {
+			t.Errorf("after %q: %v, the file has %q and counts %d bytes, want %q", tt.record, err, data, b.committed, tt.file)
+		}
+	}
+	if len(replies) != 0 {
+		t.Errorf("%d flushes are missing", len(replies))
 	}
 }
 

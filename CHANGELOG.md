@@ -135,8 +135,15 @@ See the [feature guide](FEATURES.md) for the full list of measurements.
   example, logs a warning when it begins to lose them and later how many it
   lost. It used to lose them without a warning.
 - A capture ring on a volume with less room than `--pcap-ring-mb` deletes old
-  segments to go on. It used to stop recording for good once the volume was
-  full, and a server could not start its capture there again.
+  segments to go on, also on ZFS, which can take seconds to show the room of a
+  deleted file. It used to stop recording for good once the volume was full,
+  and a server could not start its capture there again.
+- A capture on a network drive (NFS or SMB) waits for the server with each
+  write. The system used to take writes that the server had no room for, which
+  left a hole in the file where the capture had counted packets.
+- A capture on a slow drive also has the last packets of a test. When a write
+  held it up at the end, they used to be missing from the file and from the
+  analysis.
 - A capture ring stays within `--pcap-ring-mb` while a segment fills up. It
   used to go over by the size of that segment.
 - A capture pins the right segments after the host's clock has been set.

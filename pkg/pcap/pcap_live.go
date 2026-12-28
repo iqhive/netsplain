@@ -62,6 +62,8 @@ type LiveCapture struct {
 	watchDone chan struct{}
 	// scanInterval is how often watchInterfaces looks for changes.
 	scanInterval time.Duration
+	// patience is for how long writes can hold up the end of the capture.
+	patience time.Duration
 	// observersMu guards observers: AddObserver is called while captureLoop
 	// is already iterating the slice (the bufferbloat test attaches its loss
 	// analyzer to a running capture), which raced without it.
@@ -116,6 +118,7 @@ func NewLiveCapture(config CaptureConfig) (*LiveCapture, error) {
 		PacketCapture: pc,
 		stopChan:      make(chan bool),
 		scanInterval:  tapScanInterval,
+		patience:      lateRoom,
 		leftOut:       map[string]bool{},
 	}
 
@@ -603,7 +606,7 @@ func (lc *LiveCapture) updateTaps() (took time.Duration) {
 		}
 	}
 	if len(stale) > 0 {
-		time.Sleep(deliveryTimeout)
+		lc.awaitLast(stale)
 		lc.retire(stale)
 	}
 	return took
@@ -667,10 +670,10 @@ func (lc *LiveCapture) StopLiveCapture() error {
 			<-lc.watchDone
 		}
 
-		time.Sleep(deliveryTimeout)
+		taps := lc.openTaps()
+		lc.awaitLast(taps)
 		lc.pressure.stop()
 
-		taps := lc.openTaps()
 		closeTaps(taps)
 		awaitEnd(taps)
 	})
@@ -694,7 +697,9 @@ func (lc *LiveCapture) Sync() ([]string, error) {
 	lc.mutex.RUnlock()
 	called := time.Now()
 	if started {
-		lc.awaitDelivery(called, deliveryTimeout)
+		// One whose interface is down would take all of the time.
+		reading := slices.DeleteFunc(lc.openTaps(), func(t *tap) bool { return t.failing.Load() })
+		lc.awaitDelivery(reading, called, deliveryTimeout)
 		if lc.merge != nil {
 			lc.merge.flush(called)
 		}
@@ -702,18 +707,33 @@ func (lc *LiveCapture) Sync() ([]string, error) {
 	return lc.PacketCapture.Sync()
 }
 
-// awaitDelivery returns once every loop has handed on a packet stamped at
-// or after since, or has exited, or limit has passed.
-func (lc *LiveCapture) awaitDelivery(since time.Time, limit time.Duration) {
-	deadline := time.NewTimer(limit)
-	defer deadline.Stop()
+// awaitLast gives the kernel the time to hand over what taps have taken before they
+// are closed. It can still do so where a read has failed, as when the interface is
+// gone.
+func (lc *LiveCapture) awaitLast(taps []*tap) {
+	lc.awaitDelivery(taps, time.Now().Add(deliveryTimeout), deliveryTimeout)
+}
+
+// awaitDelivery returns once the loops of taps have handed on a packet stamped at
+// or after since, or have exited, or limit has passed. A write can hold them up for
+// longer, on a slow drive or a full volume, while packets wait in the kernel. So that
+// time does not count until it is more than patience.
+func (lc *LiveCapture) awaitDelivery(taps []*tap, since time.Time, limit time.Duration) {
+	began := time.Now()
+	var heldUp time.Duration
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
-	for _, t := range lc.openTaps() {
-		for t.lastPacketNs.Load() < since.UnixNano() && !t.ended() && !t.failing.Load() {
-			select {
-			case <-deadline.C:
+	for _, t := range taps {
+		for t.lastPacketNs.Load() < since.UnixNano() && !t.ended() {
+			asked := time.Now()
+			active := lc.IsActive() // which waits for a write
+			if heldUp < lc.patience {
+				heldUp += time.Since(asked) // all of it: after a long one the loops need their time too
+			}
+			if !active || time.Since(began) > limit+heldUp {
 				return
+			}
+			select {
 			case <-t.done:
 			case <-tick.C:
 			}

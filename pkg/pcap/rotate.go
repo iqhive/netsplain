@@ -127,8 +127,22 @@ const (
 	// class.
 	maxPinSources = 16
 	// pinPause is how long pins keep what they have on a full volume where
-	// others take the room that the ring makes (see yieldPinsLocked).
+	// others take the room that the ring makes (see yieldPinLocked).
 	pinPause = 10 * time.Minute
+	// maxYields is how often in a row pins give up segments for writes that find no
+	// room where the volume shows some. A second time can help on ZFS, which needs more
+	// than a write takes.
+	maxYields = 4
+	// lastIndexTries is how often segments go for the index at the stop, after which it
+	// is not written again. ZFS can have taken more than fits, and need the room of the
+	// first ones itself.
+	lastIndexTries = 3
+	// lateRoom is how long to wait for the room of a deleted file. ZFS shows it
+	// after five seconds, and writing out the changes can take a while.
+	lateRoom = 10 * time.Second
+	// surelyPrompt is how often a volume has shown room at once when there is no use in
+	// waiting for it while there is more to delete. A few times can be by chance.
+	surelyPrompt = 4
 	// blockSize is what the smallest file takes on most file systems.
 	blockSize = 4 << 10
 	// legacyCaptureKeep bounds the number of single-file automatic captures
@@ -286,6 +300,12 @@ func (s *segment) pin() PinClass {
 	return PinNone
 }
 
+// holds returns how much counts for the budgets.
+func (s *segment) holds() share { return share{s.bytes, 1} }
+
+// takes returns how much of the volume the segment takes, in whole blocks.
+func (s *segment) takes() share { return share{wholeBlocks(s.bytes), 1} }
+
 // reason returns why the segment is pinned for a class, "" when it is not.
 func (s *segment) reason(class PinClass) string {
 	if len(s.pins[class]) == 0 {
@@ -315,11 +335,11 @@ type segmentRing struct {
 	indexPath string
 	started   time.Time
 	now       func() time.Time
+	remote    func(*os.File) bool // whether a file is on a network drive
 
 	// Writer state, guarded by the owning PacketCapture's mutex: the open
-	// segment and its running totals, published to mu-guarded fields at
-	// the end of every flush and at roll-over. onDisk is cur as of the last
-	// write that succeeded.
+	// segment and its running totals. onDisk is cur as of the last write that
+	// succeeded, and what the list of segments shows.
 	cur, onDisk struct {
 		seg            *segment
 		first, last    time.Time
@@ -340,18 +360,28 @@ type segmentRing struct {
 	dirty, grown bool
 	closed       bool
 	written      time.Time // last own index write
-	// short is set once the volume had no room for all that the ring may take.
-	short bool
-	// yielded is when pins last gave up segments for that, and taken whether
-	// others had got most of the room before then. The ring has made freed bytes
-	// of room from then on, and since is what wrote was (see yieldPinsLocked).
-	yielded      time.Time
-	taken        bool
-	freed, since int64
-	wrote        atomic.Int64 // bytes of packets that have reached the disk
-	// indexRoom is when segments last went for this capture's index. Only the
-	// maintenance uses it.
+	// used is what the segments have taken of the volume, in whole blocks.
+	used share
+
+	// short is set once the volume had no room for all that the ring may take. From
+	// then on room is held while a segment is written, as it always is for an index, so
+	// that the capture and its maintenance do not take the room that the other has made.
+	// It guards what follows, and is taken before mu.
+	short atomic.Bool
+	room  sync.Mutex
+	// made is the room that the ring has made by deleting segments, in whole blocks.
+	// yields are when pins last gave up some of theirs for packets, and for the index.
+	made   share
+	yields [2]yield
+	// late is set once the room of a deleted file did not show at once. patience is
+	// how long to wait for it, and prompt how often it did show at once since a wait
+	// last brought some.
+	late     bool
+	patience time.Duration
+	prompt   int
+	// indexRoom is when segments last went for this capture's index.
 	indexRoom time.Time
+
 	// lock shows other runs that this one is alive; nil without locks.
 	lock *os.File
 
@@ -372,11 +402,13 @@ var ringClock = time.Now
 func openSegmentRing(cfg RotationConfig) (*segmentRing, error) {
 	cfg = cfg.normalized()
 	r := &segmentRing{
-		cfg:  cfg,
-		now:  ringClock,
-		kick: make(chan struct{}, 1),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		cfg:      cfg,
+		now:      ringClock,
+		remote:   isRemote,
+		patience: lateRoom,
+		kick:     make(chan struct{}, 1),
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	r.started = r.now()
 
@@ -385,27 +417,29 @@ func openSegmentRing(cfg RotationConfig) (*segmentRing, error) {
 	}
 	r.adoptEarlier()
 
-	for tries := 1; ; tries++ {
-		err := r.createSet()
-		switch {
-		case err == nil:
-			r.written = r.started
-			r.signal() // earlier runs can have left more than there is room for
-			return r, nil
-		case errors.Is(err, os.ErrExist) && tries < 10:
-		case isDiskFull(err) && tries < 10 && r.makeRoom(1):
-			r.yielded = time.Time{} // the next file can need a pinned segment to go too
-		default:
-			return nil, fmt.Errorf("failed to create capture index: %w", err)
-		}
+	if err := r.fit(share{1, 2}, 0, 10, r.createSet); err != nil {
+		return nil, fmt.Errorf("failed to create capture index: %w", err)
 	}
+	r.written = r.started
+	r.signal() // earlier runs can have left more than there is room for
+	return r, nil
 }
 
-// createSet names this capture's segments and creates their index. Its lock
-// comes first: an index whose lock nobody holds is that of a capture that has
-// ended. In a shared directory others can only guess the name of the first. On
-// a full volume the index cannot be read until there is room for it.
-func (r *segmentRing) createSet() error {
+// createSet names this capture's segments and creates their index.
+func (r *segmentRing) createSet() (err error) {
+	for range 10 {
+		if err = r.createNamed(); !errors.Is(err, os.ErrExist) {
+			break
+		}
+	}
+	return err
+}
+
+// createNamed is createSet for one name, which can be taken. The lock comes
+// first: an index whose lock nobody holds is that of a capture that has ended. In
+// a shared directory others can only guess the name of the first. On a full volume
+// the index cannot be read until there is room for it.
+func (r *segmentRing) createNamed() error {
 	lock, err := os.CreateTemp(r.cfg.Dir, r.cfg.Prefix+r.started.UTC().Format("20060102T150405Z")+"-*"+lockSuffix)
 	if err != nil {
 		return err
@@ -424,11 +458,11 @@ func (r *segmentRing) createSet() error {
 	if err == nil {
 		_, err = f.Write(append(data, '\n'))
 	}
-	if isDiskFull(err) {
-		err, r.dirty = nil, true
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if isDiskFull(err) {
+		err, r.dirty = nil, true
 	}
 	if err != nil {
 		os.Remove(r.indexPath)
@@ -450,6 +484,7 @@ func (r *segmentRing) startMaintenance(sync func(now time.Time)) {
 				return
 			case <-ticker.C:
 				sync(r.now())
+				r.forgetGone()
 			case <-r.kick:
 			}
 			_ = r.maintain(false) // what it cannot write is tried again
@@ -477,6 +512,13 @@ func (r *segmentRing) signal() {
 // segmentPath names segment seq of this set.
 func (r *segmentRing) segmentPath(seq int) string {
 	return filepath.Join(r.cfg.Dir, fmt.Sprintf("%s_%06d.pcap", r.setID, seq))
+}
+
+// use notes what the segments take more of the volume than before.
+func (r *segmentRing) use(more share) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.used.add(more, 1)
 }
 
 // needsRoll reports whether a record of size recordSize stamped ts must go
@@ -518,11 +560,10 @@ func (r *segmentRing) noteWritten(ts time.Time, recordSize int64) {
 	c.packets++
 }
 
-// publish copies the writer's totals into the open segment and applies
-// pending pins to it; closing marks it closed. It runs at the end of every
-// flush, so the segment list is never more than one flush behind.
+// publish copies the totals of what is on disk into the open segment and applies
+// pending pins to it; closing marks it closed. It runs after every write.
 func (r *segmentRing) publish(closing bool) {
-	c := &r.cur
+	c := &r.onDisk
 	seg := c.seg
 	if seg == nil {
 		return
@@ -550,7 +591,7 @@ func (r *segmentRing) publish(closing bool) {
 	r.pins = kept
 	r.mu.Unlock()
 	if closing {
-		c.seg = nil
+		r.cur.seg, c.seg = nil, nil
 		r.signal()
 	}
 }
@@ -632,23 +673,34 @@ type indexWrite struct {
 // it when the capture kept nothing). It returns why this capture's index could
 // not be written.
 func (r *segmentRing) maintain(final bool) error {
-	room := r.cfg.BudgetBytes - r.cfg.SegmentBytes // the rest is for the open segment
+	most := r.cfg.BudgetBytes - r.cfg.SegmentBytes // the rest is for the open segment
 	r.mu.Lock()
 	if final {
-		room = r.cfg.BudgetBytes
+		most = r.cfg.BudgetBytes
 		r.closed = true
 		r.pins = nil
 	}
-	r.unpinLocked(r.cfg.PinnedBudgetBytes)
+	r.unpinLocked(share{r.cfg.PinnedBudgetBytes, maxSegments / 2}, nil)
 	r.mu.Unlock()
-	r.evict(room)
+	r.evict(most)
+	r.room.Lock()
 	size, err := r.writeIndexes(final)
+	if err == nil && size > 0 {
+		r.yields[1].times = 0 // as in fit
+	}
+	r.room.Unlock()
 	// An index goes to a new file first, and a full volume has no room for that.
-	// Others can take what is deleted for it, so it is not done at every try.
+	// Others can take what is deleted for it, so little goes at a time.
+	tries := 1
+	if final {
+		tries = lastIndexTries
+	}
 	if now := r.now(); isDiskFull(err) && len(r.ownPaths()) > 0 && (final || now.Sub(r.indexRoom) >= growthInterval) {
 		r.indexRoom = now
-		r.freeRoom(size, 1)
-		_, err = r.writeIndexes(final)
+		err = r.fit(share{size, 1}, 1, tries, func() error {
+			_, err := r.writeIndexes(final)
+			return err
+		})
 	}
 	if final {
 		r.releaseLock(err == nil)
@@ -656,91 +708,269 @@ func (r *segmentRing) maintain(final bool) error {
 	return err
 }
 
-// makeRoom deletes closed segments for size bytes of packets when the volume is
-// full: it can be smaller than the budget, or others fill it. It reports whether
-// it deleted any.
-func (r *segmentRing) makeRoom(size int64) bool {
-	r.mu.Lock()
-	first := !r.short
-	r.short = true
-	r.mu.Unlock()
-	if first {
-		iqlog.Warnf("Packet capture: %s has no room for the %d MB that the ring may take, so older segments go sooner", r.cfg.Dir, r.cfg.BudgetBytes>>20)
+// fit runs write, which takes size of the volume. That can be full: it can be
+// smaller than the budget, or others fill it. Segments go then (see freeRoom for
+// keep) and write runs again. Others can take the room that this makes, so it does
+// so up to tries times. With nothing left to delete write runs once more all the
+// same, because the capture and its maintenance both delete some.
+func (r *segmentRing) fit(size share, keep, tries int, write func() error) error {
+	if keep == 0 && !r.short.Load() {
+		if err := write(); !isDiskFull(err) {
+			return err
+		}
 	}
-	defer r.signal()
-	return r.freeRoom(size, 0)
+	r.room.Lock()
+	defer r.room.Unlock()
+	err := write()
+	for need, waits := size, false; isDiskFull(err); {
+		step := r.freeRoom(size, need, keep)
+		waits = waits || step.owed
+		err = write()
+		switch {
+		case !isDiskFull(err):
+			continue
+		case step.owed && !r.late:
+			r.late = true
+			continue // the next segment brings out the room of this one too (see removeAndEmpty)
+		case waits && (!step.gone || step.owed && r.prompt < surelyPrompt):
+			err = r.await(write)
+			waits = false
+			// The room of what a snapshot holds never comes, and it can hold the next
+			// segments too. So twice as much goes for packets before the next wait. An
+			// index is not worth that many segments.
+			if keep == 0 {
+				need[inBytes] = 2 * max(need[inBytes], step.made[inBytes])
+			}
+		}
+		if !step.gone || tries <= 1 {
+			break
+		}
+		tries--
+	}
+	if opens := keep == 0 && size[inFiles] > 0; err == nil && !opens { // a new segment can get no packets all the same
+		r.yields[keep].times = 0
+	}
+	return err
 }
 
-// freeRoom deletes closed segments for size bytes of room on the volume. The
-// newest ones stay, as many as keep says. It reports whether any is gone.
-func (r *segmentRing) freeRoom(size int64, keep int) bool {
-	gone := false
-	var stuck []*segment
-	for size > 0 {
-		s := r.nextToGo(size, keep, stuck)
+// await runs write again until the volume shows the room of what was deleted.
+// To delete more in the meantime would cost the ring all that it has.
+func (r *segmentRing) await(write func() error) error {
+	var before int64 // some can have come since write failed, so it runs at the first look
+	for end := time.Now().Add(r.patience); time.Now().Before(end); {
+		r.room.Unlock() // packets need not wait for the room of the index
+		time.Sleep(r.patience / 100)
+		r.room.Lock()
+		free, _, _ := volumeRoom(r.cfg.Dir)
+		if free > before {
+			if err := write(); !isDiskFull(err) {
+				r.prompt = 0
+				return err
+			}
+		}
+		before = free
+	}
+	return write()
+}
+
+// wholeBlocks returns what a file of size bytes takes on most file systems.
+func wholeBlocks(size int64) int64 {
+	return (size + blockSize - 1) / blockSize * blockSize
+}
+
+// roomStep is how the ring makes room for one write on a full volume.
+type roomStep struct {
+	keep  int        // how many of the newest segments with packets stay: one for the index
+	unit  int        // what the volume lacks: bytes or files
+	stuck []*segment // those that cannot be deleted
+	left  share      // the room that was there before, as far as is known
+	made  share      // the room that it has made
+	gone  bool       // some segments are gone
+	owed  bool       // the volume does not show the room of any of them
+	// taken is set when others have got more than three quarters of the room
+	// since pins last gave up some. If they had before that too, pins are paused.
+	taken, paused bool
+	yielded       bool // pins have given up some for this write
+}
+
+// yield is when pins last gave up segments, what made and used were then, and what
+// was left on the volume. taken is that of the step, and times how often in a row they
+// have for writes that found no room.
+type yield struct {
+	at               time.Time
+	taken            bool
+	times            int
+	made, used, left share
+}
+
+// nextStep begins to make room for a write that takes size and has found none.
+func (r *segmentRing) nextStep(size share, keep int) *roomStep {
+	_, left, known := volumeRoom(r.cfg.Dir)
+	left[inBytes] = max(left[inBytes], 0)
+	step := &roomStep{keep: keep, unit: inBytes, left: left}
+	step.left[inBytes] = min(left[inBytes], size[inBytes])
+	switch {
+	case !known:
+		left = size // all that is known is that the write did not fit
+	case left[inBytes] >= size[inBytes] && left[inFiles] < size[inFiles]:
+		step.unit = inFiles
+	}
+	last := r.yields[keep]
+	step.taken = r.othersTook(last, left, step.unit)
+	inVain := step.taken && last.taken
+	// A volume that shows room for the write hides who takes it, as with a quota.
+	if left[inBytes] >= size[inBytes] && left[inFiles] >= size[inFiles] {
+		inVain = inVain || last.times >= maxYields
+	}
+	step.paused = inVain && r.now().Sub(last.at) < pinPause
+	return step
+}
+
+// othersTook reports whether others have got more than three quarters of the room that
+// has gone since a yield, in bytes or in files. left is how much there still is at most.
+func (r *segmentRing) othersTook(since yield, left share, unit int) bool {
+	r.mu.Lock()
+	own := r.used[unit] - since.used[unit]
+	r.mu.Unlock()
+	made := r.made[unit] - since.made[unit]
+	others := since.left[unit] + made - left[unit] - own
+	// A little is always gone: the index grows, and the file system needs some.
+	return !since.at.IsZero() && made > 0 && others > 3*own && others*4 >= made
+}
+
+// makeRoom deletes segments for a write that takes size and will find no room.
+func (r *segmentRing) makeRoom(size share) {
+	r.room.Lock()
+	defer r.room.Unlock()
+	r.freeRoom(size, size, 0)
+}
+
+// freeRoom deletes closed segments until the volume has the room that a write needs,
+// after one that takes size has found none. The newest ones with packets stay, as many
+// as keep says.
+func (r *segmentRing) freeRoom(size, need share, keep int) *roomStep {
+	if !r.short.Swap(true) {
+		iqlog.Warnf("Packet capture: %s has no room for the %d MB that the ring may take, so older segments go sooner", r.cfg.Dir, r.cfg.BudgetBytes>>20)
+	}
+	step := r.nextStep(size, keep)
+	shown := false
+	unit := step.unit
+	for step.made[unit] < need[unit] {
+		s, last := r.nextToGo(step)
 		if s == nil {
 			break
 		}
-		err := remove(s)
+		room := s.takes()              // no bytes if a crash left it empty
+		linked := hasOtherName(s.path) // somebody keeps it
+		remove := os.Remove
+		if r.late && (last || step.made[unit]+room[unit] >= need[unit]) {
+			remove = removeAndEmpty // which brings out the room of all
+		}
+		before, _, known := volumeRoom(r.cfg.Dir)
+		err := remove(s.path)
+		after, _, _ := volumeRoom(r.cfg.Dir)
+		logRemoval(s, err)
 		if err != nil && !os.IsNotExist(err) {
-			stuck = append(stuck, s)
+			step.stuck = append(step.stuck, s)
 			continue
 		}
-		gone = true
-		r.mu.Lock()
-		if err == nil { // otherwise another run was faster, and has the room
-			size -= (s.bytes + blockSize - 1) / blockSize * blockSize // none if a crash left it empty
-			r.freed += s.bytes
+		step.gone = true
+		shown = shown || !known || after > before
+		if err == nil && (!linked || after > before) { // otherwise another run was faster, and has the room
+			step.made.add(room, 1)
+			r.made.add(room, 1)
 		}
+		r.mu.Lock()
 		r.forgetLocked([]*segment{s})
 		r.mu.Unlock()
 	}
-	return gone
+	if step.gone {
+		r.signal() // the index lists them still
+	}
+	if shown {
+		r.prompt++
+	}
+	step.owed = step.made[inBytes] > 0 && !shown
+	return step
 }
 
-// nextToGo returns the closed segment to delete next for a write of size bytes
-// that finds the volume full, or nil: the oldest that is neither stuck nor pinned.
-// Before a newer one goes in place of one with a pin, pins give up what they have
-// too much of.
-func (r *segmentRing) nextToGo(size int64, keep int, stuck []*segment) *segment {
+// nextToGo returns the closed segment to delete next on a full volume, or nil: the
+// oldest that is neither stuck nor pinned. Before a newer one goes in place of one
+// with a pin, pins give up what they have too much of. last says that no other one
+// can go after it.
+func (r *segmentRing) nextToGo(step *roomStep) (next *segment, last bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.unpinLocked(r.cfg.PinnedBudgetBytes) // pins can have come since the maintenance
-	closed := slices.DeleteFunc(slices.Clone(r.segs[:max(len(r.segs)-keep, 0)]), func(s *segment) bool {
-		return s.open || slices.Contains(stuck, s)
+	r.unpinLocked(share{r.cfg.PinnedBudgetBytes, maxSegments / 2}, nil) // pins can have come since the maintenance
+	kept := slices.Clone(step.stuck)
+	for _, s := range slices.Backward(r.segs) {
+		// The newest can have no packets where others keep the volume full.
+		if len(kept) < len(step.stuck)+step.keep && s.bytes > pcapFileHeaderSize {
+			kept = append(kept, s)
+		}
+	}
+	closed := slices.DeleteFunc(slices.Clone(r.segs), func(s *segment) bool {
+		return s.open || slices.Contains(kept, s)
 	})
 	if len(closed) > 0 && closed[0].pin() != PinNone {
-		r.yieldPinsLocked(size)
+		next = r.yieldPinLocked(step, kept)
 	}
+	last = true
 	for _, s := range closed {
-		if s.pin() == PinNone {
-			return s
+		switch {
+		case s == next || s.pin() != PinNone:
+		case next == nil:
+			next = s
+		default:
+			last = false
 		}
 	}
-	return nil
+	return next, last && (len(closed) == 1 || !r.pinsYieldLocked(step, next))
 }
 
-// yieldPinsLocked unpins segments on a full volume while pins have more than
-// half of what the ring has there: as many as a write of size bytes needs. When
-// others get more than three quarters of the room that the ring makes, twice in a
-// row, they would soon have that of every pin. So pins pause then.
-func (r *segmentRing) yieldPinsLocked(size int64) {
-	var all, pinned int64
+// pinsYieldLocked reports whether pins have more than half of what the ring has once
+// a segment is gone, and are not paused.
+func (r *segmentRing) pinsYieldLocked(step *roomStep, gone *segment) bool {
+	var all, pinned share
 	for _, s := range r.segs {
-		all += s.bytes
+		if s == gone {
+			continue
+		}
+		all.add(s.takes(), 1)
 		if s.pin() != PinNone {
-			pinned += s.bytes
+			pinned.add(s.takes(), 1)
 		}
 	}
-	size += blockSize // files take whole ones
-	now, wrote := r.now(), r.wrote.Load()
-	taken := (wrote-r.since)*4+size <= r.freed
-	if pinned <= all/2 || (taken && r.taken && now.Sub(r.yielded) < pinPause) {
-		return
+	return !step.paused && pinned[step.unit] > all[step.unit]/2
+}
+
+// yieldPinLocked unpins a segment on a full volume and returns it, or nil: pins
+// keep half of what the ring has there. When others get more than three quarters
+// of the room that the ring makes, twice in a row, they would soon have that of
+// every pin. So pins pause then. Packets and the index are judged apart: a little
+// room for packets would hide what becomes of the much that the index needs. Where
+// the volume does not tell what others take, pins pause after maxYields. Those in
+// kept stay, so they keep their pins too.
+func (r *segmentRing) yieldPinLocked(step *roomStep, kept []*segment) *segment {
+	if !r.pinsYieldLocked(step, nil) {
+		return nil
 	}
-	r.yielded, r.taken = now, taken
-	r.since, r.freed = wrote, 0
-	r.unpinLocked(max(all/2, pinned-size))
+	var held share
+	for _, s := range r.segs {
+		if s.pin() != PinNone {
+			held.add(s.holds(), 1)
+		}
+	}
+	held[step.unit]-- // one has to go
+	s := r.unpinLocked(held, kept)
+	if s != nil && !step.yielded {
+		step.yielded = true
+		last := &r.yields[step.keep]
+		made := r.made
+		made.add(step.made, -1)
+		*last = yield{at: r.now(), taken: step.taken, times: last.times + 1, made: made, used: r.used, left: step.left}
+	}
+	return s
 }
 
 // evict deletes the oldest closed segments without a pin until the closed ones
@@ -759,7 +989,9 @@ func (r *segmentRing) evict(room int64) {
 		}
 		var gone []*segment
 		for _, s := range evict {
-			if err := remove(s); err != nil && !os.IsNotExist(err) {
+			err := os.Remove(s.path)
+			logRemoval(s, err)
+			if err != nil && !os.IsNotExist(err) {
 				stuck = append(stuck, s)
 				continue
 			}
@@ -771,16 +1003,14 @@ func (r *segmentRing) evict(room int64) {
 	}
 }
 
-// remove deletes the file of a closed segment. Windows refuses while another
-// program reads it.
-func remove(s *segment) error {
-	err := os.Remove(s.path)
+// logRemoval notes that the file of a closed segment was deleted, or why not.
+// Windows refuses while another program reads it.
+func logRemoval(s *segment, err error) {
 	if err != nil {
 		iqlog.Debugf("capture ring: could not remove %s: %v", s.path, err)
-		return err
+		return
 	}
 	iqlog.Debugf("capture ring: removed %s", s.path)
-	return nil
 }
 
 // writeIndexes rewrites the indexes that need it and removes those of sets that
@@ -798,7 +1028,7 @@ func (r *segmentRing) writeIndexes(final bool) (size int64, failed error) {
 				return os.IsNotExist(err)
 			})
 		}
-		written, err := writeIndexFile(w.path, w.index)
+		written, err := writeIndexFile(w.path, w.index, r.remote)
 		if err != nil {
 			iqlog.Debugf("capture ring: could not write index %s: %v", w.path, err)
 			r.mu.Lock()
@@ -827,26 +1057,27 @@ func (r *segmentRing) writeIndexes(final bool) (size int64, failed error) {
 	return size, failed
 }
 
-// unpinLocked unpins what there is no room for, in bytes or in segments: the
-// oldest closed ones, and those with loss before those of an investigation. Any
-// client can call its connection one, so past half of the room they come first.
-// It can also have loss for hours, so the source with the most pinned segments
-// loses its oldest. One that others share with it stays pinned for them.
-func (r *segmentRing) unpinLocked(budget int64) {
+// unpinLocked unpins what is over limit, in bytes or in segments: the oldest closed
+// ones, and those with loss before those of an investigation. Any client can call its
+// connection one, so past half of the room they come first. It can also have loss for
+// hours, so the source with the most pinned segments loses its oldest. One that others
+// share with it stays pinned for them, and those in kept stay pinned too. It returns
+// the last segment that has no pin any more, nil when there is none.
+func (r *segmentRing) unpinLocked(limit share, kept []*segment) (last *segment) {
 	var all, trials share
 	for _, s := range r.segs {
 		if s.pin() != PinNone {
-			all.add(s, 1)
+			all.add(s.holds(), 1)
 		}
 		if len(s.pins[PinInvestigation]) > 0 {
-			trials.add(s, 1)
+			trials.add(s.holds(), 1)
 		}
 	}
-	for unit, most := range (share{budget, maxSegments / 2}) {
+	for unit, most := range limit {
 		if all[unit] <= most {
 			continue
 		}
-		loss, trial := r.claimsLocked(PinLoss, unit), r.claimsLocked(PinInvestigation, unit)
+		loss, trial := r.claimsLocked(PinLoss, unit, kept), r.claimsLocked(PinInvestigation, unit, kept)
 		for all[unit] > most && len(loss)+len(trial) > 0 {
 			var c claim
 			if len(trial) > 0 && (len(loss) == 0 || trials[unit] > most/2) {
@@ -857,22 +1088,33 @@ func (r *segmentRing) unpinLocked(budget int64) {
 			iqlog.Debugf("capture ring: pinned budget exceeded, %s is no longer pinned for %s: %s", c.seg.path, c.class, c.pin.reason)
 			c.seg.pins[c.class] = slices.DeleteFunc(c.seg.pins[c.class], func(p pinned) bool { return p == c.pin })
 			if c.class == PinInvestigation && len(c.seg.pins[c.class]) == 0 {
-				trials.add(c.seg, -1)
+				trials.add(c.seg.holds(), -1)
 			}
 			if c.seg.pin() == PinNone {
-				all.add(c.seg, -1)
+				all.add(c.seg.holds(), -1)
+				last = c.seg
 			}
 			r.markChanged(c.seg)
 		}
 	}
+	return last
 }
 
-// share is how much is pinned, in bytes and in segments.
+// share is an amount in bytes and in files.
 type share [2]int64
 
-func (h *share) add(s *segment, times int64) {
-	h[0] += times * s.bytes
-	h[1] += times
+const (
+	inBytes = iota
+	inFiles
+)
+
+// anyFiles is how many files fit where the system names no limit.
+const anyFiles int64 = 1 << 40
+
+func (h *share) add(more share, times int64) {
+	for unit := range h {
+		h[unit] += times * more[unit]
+	}
 }
 
 // claim is the pin that one source has on a segment.
@@ -885,9 +1127,9 @@ type claim struct {
 	has share
 }
 
-// claimsLocked returns the pins of a class on closed segments, in the order in
-// which they go when there are too many in a unit of share.
-func (r *segmentRing) claimsLocked(class PinClass, unit int) []claim {
+// claimsLocked returns the pins of a class on closed segments other than those in
+// kept, in the order in which they go when there are too many in a unit of share.
+func (r *segmentRing) claimsLocked(class PinClass, unit int, kept []*segment) []claim {
 	var claims []claim
 	sources := map[string]share{}
 	for _, s := range slices.Backward(r.segs) {
@@ -896,17 +1138,24 @@ func (r *segmentRing) claimsLocked(class PinClass, unit int) []claim {
 			if p.source == "" {
 				has = share{} // one that is not known stands for itself
 			}
-			has.add(s, 1)
+			has.add(s.holds(), 1)
 			sources[p.source] = has
-			if !s.open {
+			if !s.open && !slices.Contains(kept, s) {
 				claims = append(claims, claim{s, class, p, has})
 			}
 		}
 	}
 	slices.Reverse(claims)
-	// Sizes differ by less than a packet, so they are compared in segments. Of
-	// sources with as much as each other, the oldest pin goes first.
-	size := share{r.cfg.SegmentBytes, 1}[unit]
+	if len(claims) == 0 {
+		return nil
+	}
+	// Full segments differ by less than a packet, so sizes are compared in average
+	// segments. Of sources with as much as each other, the oldest pin goes first.
+	var sum share
+	for _, c := range claims {
+		sum.add(c.seg.holds(), 1)
+	}
+	size := max(sum[unit]/int64(len(claims)), 1)
 	slices.SortStableFunc(claims, func(a, b claim) int {
 		return cmp.Compare((b.has[unit]+size/2)/size, (a.has[unit]+size/2)/size)
 	})
@@ -935,6 +1184,27 @@ func (r *segmentRing) overBudgetLocked(room int64, stuck []*segment) []*segment 
 		}
 	}
 	return evict
+}
+
+// forgetGone forgets the pinned segments of earlier runs that another run has
+// deleted. They would count against this run's own pins. It comes across those
+// without a pin when it wants to delete them.
+func (r *segmentRing) forgetGone() {
+	var pinned []*segment
+	r.mu.Lock()
+	for _, s := range r.segs {
+		if s.set != nil && s.pin() != PinNone {
+			pinned = append(pinned, s)
+		}
+	}
+	r.mu.Unlock()
+	gone := slices.DeleteFunc(pinned, func(s *segment) bool {
+		_, err := os.Lstat(s.path)
+		return !os.IsNotExist(err)
+	})
+	r.mu.Lock()
+	r.forgetLocked(gone)
+	r.mu.Unlock()
 }
 
 // forgetLocked takes segments whose files are gone out of the ring. The capture
@@ -1100,8 +1370,9 @@ func (r *segmentRing) summary() *RingSummary {
 // writeIndexFile replaces path with idx atomically: a crash leaves either
 // the old index or the new one, never a torn file. The temp file is created
 // O_EXCL with a random name, and rename replaces a planted symlink rather
-// than writing through it. It returns the size of the new index.
-func writeIndexFile(path string, idx RingIndex) (int64, error) {
+// than writing through it. On a network drive it is flushed. It returns the size of
+// the new index.
+func writeIndexFile(path string, idx RingIndex, remote func(*os.File) bool) (int64, error) {
 	data, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return 0, err
@@ -1112,7 +1383,11 @@ func writeIndexFile(path string, idx RingIndex) (int64, error) {
 	if err != nil {
 		return size, err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	_, err = tmp.Write(data)
+	if err == nil && remote(tmp) {
+		err = flush(tmp)
+	}
+	if err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
 		return size, err

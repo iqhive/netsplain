@@ -623,6 +623,7 @@ func TestPacketsAroundAChange(t *testing.T) {
 	}{
 		{"just before", -time.Microsecond, true, false},
 		{"held up by the kernel", -deliveryTimeout, true, false},
+		{"held up by a slow drive", -lateRoom, true, true}, // the new one was not open then
 		{"at the change", 0, false, true},
 		{"after it", time.Hour, false, true},
 		{"after the clock was set back", -time.Hour, false, true},

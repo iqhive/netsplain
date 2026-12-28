@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -36,6 +38,26 @@ func ip(t *testing.T, args string) {
 	t.Helper()
 	if out, err := exec.Command("ip", strings.Fields(args)...).CombinedOutput(); err != nil {
 		skipLiveCapture(t, "ip %s: %v: %s", args, err, out)
+	}
+	if strings.HasSuffix(args, " up") {
+		awaitLinks(t)
+	}
+}
+
+// awaitLinks returns once all links that are up and connected take packets. The kernel
+// gets them ready a moment after that, also the far end of a cable, and drops what is
+// sent by them until then.
+func awaitLinks(t *testing.T) {
+	t.Helper()
+	notReady := regexp.MustCompile(`[<,]LOWER_UP\b.* state (DOWN|LOWERLAYERDOWN) `)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		out, err := exec.Command("ip", "-o", "link", "show").CombinedOutput()
+		if err == nil && !notReady.Match(out) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a link is not ready yet: %v: %s", err, out)
+		}
 	}
 }
 
@@ -206,6 +228,8 @@ type serverRun struct {
 	lc   *LiveCapture
 	out  string
 	sent map[uint32]string
+	// crossing says of which datagrams one can be recorded twice.
+	crossing string
 }
 
 func startServerRun(t *testing.T, scanInterval time.Duration) *serverRun {
@@ -361,9 +385,13 @@ func (r *serverRun) stop() {
 		}
 		last = info.Timestamp
 	}
-	wrong := map[string]int{}
+	wrong, crossed := map[string]int{}, false
 	for id, what := range r.sent {
-		if got[id] != 1 {
+		switch {
+		case got[id] == 1:
+		case got[id] == 2 && what == r.crossing && !crossed:
+			crossed = true
+		default:
 			wrong[fmt.Sprintf("%s was recorded %d times, want once", what, got[id])]++
 		}
 	}
@@ -787,7 +815,11 @@ func TestLiveCaptureThroughChangesSmoke(t *testing.T) {
 		ip(t, "link set other name wan")
 	})
 	if bridge {
-		r.around(wire{from: "nic-far", to: "nic"}, "10.81.0.1", "the NIC joins a bridge, which takes its address", func() {
+		const joining = "the NIC joins a bridge, which takes its address"
+		// The kernel stamps a packet on the NIC and then on the bridge. The capture can
+		// change over in between.
+		r.crossing = "a request while " + joining
+		r.around(wire{from: "nic-far", to: "nic"}, "10.81.0.1", joining, func() {
 			ip(t, "link set bridge0 address 02:00:00:00:00:81")
 			ip(t, "link set nic master bridge0")
 			ip(t, "addr del 10.81.0.1/24 dev nic")
@@ -1059,6 +1091,55 @@ func TestLiveCaptureStopKeepsTheLastPacketsSmoke(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	r.stop()
+}
+
+// A slow drive holds up the capture for longer than the kernel takes to hand over
+// packets, again and again. A stop still waits for all that have arrived.
+func TestLiveCaptureStopOnASlowDriveSmoke(t *testing.T) {
+	if !inOwnNetwork(t) {
+		return
+	}
+	ip(t, "link set lo up")
+	cable(t, "near", "10.77.0.1/24")
+	for name, config := range map[string]CaptureConfig{
+		"one interface":  {Peer: "10.77.0.2"},
+		"all interfaces": {Listen: "0.0.0.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config.Filter, config.RingBufferSize = "udp port 5201", 100 // it writes when this is full
+			config.Rotation = &RotationConfig{Dir: t.TempDir(), Prefix: "netsplain_test_", SegmentBytes: 4 << 10, BudgetBytes: 4 << 20}
+			lc, err := NewLiveCapture(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writing := make(chan struct{})
+			began := sync.OnceFunc(func() { close(writing) })
+			lc.remote = func(*os.File) bool { // it is asked for each segment
+				began()
+				time.Sleep(deliveryTimeout)
+				return false
+			}
+			if err := lc.StartLiveCapture(); err != nil {
+				skipLiveCapture(t, "live capture unavailable here: %v", err)
+			}
+			send, hangUp := wire{from: "near-far", to: "near"}.datagrams(t)
+			defer hangUp()
+			const first, more = 300, 100
+			for id := range uint32(first) {
+				send(id, "10.77.0.1")
+			}
+			<-writing
+			for id := range uint32(more) {
+				send(first+id, "10.77.0.1")
+			}
+			if err := lc.StopLiveCapture(); err != nil {
+				t.Fatal(err)
+			}
+			if n, _ := lc.GetStats(); n != first+more {
+				t.Errorf("%d packets are written, want all %d", n, first+more)
+			}
+		})
+	}
 }
 
 // A stop waits for the scan that is going on. Otherwise that could open an

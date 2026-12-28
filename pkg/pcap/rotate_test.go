@@ -338,12 +338,88 @@ func TestRingMakesRoomWhereAnotherRunHasDeleted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	room := pc.ring.makeRoom(1)
-	if left, asked := pc.RingSummary().Earlier, len(pc.ring.kick); !room || left != 0 || asked != 1 {
-		t.Errorf("it found room: %v, it counts %d deleted segments, and the maintenance has %d things to do; want true, 0 and 1", room, left, asked)
+	step := pc.ring.freeRoom(share{1, 0}, share{1, 0}, 0)
+	if left, asked := pc.RingSummary().Earlier, len(pc.ring.kick); !step.gone || step.owed || left != 0 || asked != 1 {
+		t.Errorf("some are gone: %v, the volume owes their room: %v, it counts %d deleted segments, and the maintenance has %d things to do; want true, false, 0 and 1", step.gone, step.owed, left, asked)
 	}
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Some systems do not say how much room there is. Whether it comes late cannot be told
+// there, so the ring does not wait for any.
+func TestRingWhereNobodyKnowsTheRoom(t *testing.T) {
+	dir := t.TempDir()
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(10)})
+	pc.ring.stopMaintenance(true)
+	writeSegments(t, pc, 0, 3, testEpoch)
+	pc.ring.cfg.Dir = filepath.Join(dir, "none") // nobody knows how much there is where nothing is
+	step := pc.ring.freeRoom(share{1, 0}, share{1, 0}, 0)
+	pc.ring.cfg.Dir = dir
+	if left := len(segmentFiles(t, dir)); left != 2 || step.made[inBytes] == 0 || step.owed {
+		t.Errorf("%d of 3 segments are left, and the volume owes the room of the others: %v; want one gone, and false", left, step.owed)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Somebody can keep a segment under a second name. Its room does not come back when
+// the ring deletes it.
+func TestHasOtherName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "segment")
+	check := func(when string, want bool) {
+		t.Helper()
+		if got := hasOtherName(path); got != want {
+			t.Errorf("%s: it has a second name: %v, want %v", when, got, want)
+		}
+	}
+	check("before there is a file", false)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("a new file", false)
+	if err := os.Link(path, path+".kept"); err != nil {
+		t.Fatal(err)
+	}
+	check("after it was linked", true)
+	if err := os.Remove(path + ".kept"); err != nil {
+		t.Fatal(err)
+	}
+	check("after the link has gone", false)
+}
+
+// Two runs can have taken in the same earlier one. The pinned segments of it that
+// the other run deletes do not count against this run's own pins.
+func TestRingForgetsPinsThatAnotherRunHasDeleted(t *testing.T) {
+	dir := t.TempDir()
+	rot := RotationConfig{SegmentBytes: 1500, BudgetBytes: ringOf(12), PinnedBudgetBytes: 5 * testSegBytes}
+	earlier := startRing(t, dir, rot)
+	writeSegments(t, earlier, 0, 5, testEpoch)
+	earlier.Pin(testEpoch, testEpoch.Add(time.Hour), PinLoss, "", "a client")
+	if err := earlier.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	pc := startRing(t, dir, rot)
+	for _, path := range segmentFiles(t, dir) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for end := time.Now().Add(time.Minute); pc.RingSummary().Earlier > 0; time.Sleep(syncInterval / 20) {
+		if time.Now().After(end) {
+			t.Fatalf("the ring still counts %d segments that another run has deleted", pc.RingSummary().Earlier)
+		}
+	}
+	now := testEpoch.Add(time.Hour)
+	writeSegments(t, pc, 100, 5, now)
+	pc.Pin(now, now.Add(time.Hour), PinLoss, "", "another client")
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pc.RingSummary(); got.Pinned != 5 || got.Segments != 5 {
+		t.Errorf("%d of %d segments are pinned, want all 5", got.Pinned, got.Segments)
 	}
 }
 
@@ -408,6 +484,32 @@ func TestRingKeepsRoomForTheOpenSegment(t *testing.T) {
 	}
 	if err := pc.Stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A server pins as a connection ends, before it closes it. That does not wait until
+// a full or slow disk has taken the packets.
+func TestRingPinDoesNotWaitForTheDisk(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{})
+	capture(t, pc, 1, 1000, testEpoch)
+	pc.mutex.Lock() // as the write does
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pc.Pin(testEpoch, testEpoch, PinLoss, "", "")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the pin waits for the write")
+	}
+	pc.mutex.Unlock()
+	<-done
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pc.RingSummary().Pinned; got != 1 {
+		t.Errorf("%d segments are pinned, want 1", got)
 	}
 }
 
@@ -615,92 +717,321 @@ func TestRingBoundsTheSourcesOfAPin(t *testing.T) {
 func TestRingPinsGiveUpRoomInSteps(t *testing.T) {
 	const kb = 1 << 10
 	now := testEpoch
-	r := &segmentRing{cfg: RotationConfig{SegmentBytes: 100 * kb}, now: func() time.Time { return now }}
-	for i := range 30 {
+	r := &segmentRing{
+		// Nobody knows how much room there is where nothing is.
+		cfg: RotationConfig{Dir: filepath.Join(t.TempDir(), "none"), SegmentBytes: 100 * kb, PinnedBudgetBytes: 1 << 30},
+		now: func() time.Time { return now },
+	}
+	for i := range 52 {
 		s := &segment{seq: i, bytes: 100 * kb}
-		if i < 26 {
+		if i < 36 {
 			s.pins[PinLoss] = []pinned{{reason: "loss"}}
 		}
 		r.segs = append(r.segs, s)
 	}
-	for i, step := range []struct {
-		freed, wrote int64
-		passed       time.Duration
-		needs        int64
-		pinned       int
+	for i, tt := range []struct {
+		uses   int64 // what the ring gets of the room before the volume is full again
+		left   int64 // room that is still there, not enough for the write
+		passed time.Duration
+		index  int // 1 for the index
+		goes   int // how many segments the write needs
+		pinned int // how many of those left are
 	}{
-		{needs: 10 * kb, pinned: 25},
-		{freed: 100 * kb, needs: 10 * kb, pinned: 24}, // others have it all
-		{freed: 100 * kb, needs: 10 * kb, pinned: 24}, // and again
-		{wrote: 21 * kb, needs: 10 * kb, pinned: 24},
-		{wrote: 1 * kb, needs: 10 * kb, pinned: 23}, // four times 22 KB, and 14
-		{needs: 10 * kb, pinned: 22},                // nothing could be deleted
-		{freed: 100 * kb, needs: 10 * kb, pinned: 21},
-		{freed: 100 * kb, passed: pinPause - 1, needs: 10 * kb, pinned: 21},
-		{passed: 1, needs: 10 * kb, pinned: 20},
-		{freed: 100 * kb, passed: pinPause - 1, needs: 10 * kb, pinned: 20},
-		{passed: 1, needs: 10 * kb, pinned: 19},
-		{freed: 100 * kb, wrote: 100 * kb, needs: 250 * kb, pinned: 16}, // the ring has it
-		{freed: 300 * kb, wrote: 300 * kb, needs: 250 * kb, pinned: 15}, // half of all
-		{freed: 200 * kb, wrote: 200 * kb, needs: 250 * kb, pinned: 15},
+		{goes: 1, pinned: 35},
+		{goes: 1, pinned: 34},                       // others have it all
+		{goes: 1, pinned: 34},                       // and again
+		{uses: 48 * kb, goes: 1, pinned: 34},        // a quarter of the last two is too little
+		{uses: 28 * kb, goes: 1, pinned: 33},        // and 76 KB of the last three are enough
+		{goes: 9, pinned: 24},                       // others have it all, whatever the write needs
+		{goes: 9, pinned: 24},                       // and again
+		{passed: pinPause - 1, goes: 1, pinned: 24}, // for so long
+		{passed: 1, goes: 1, pinned: 23},            // and then for one write more
+		{goes: 1, pinned: 23},
+		{index: 1, goes: 1, pinned: 22},       // the index is judged by itself
+		{index: 1, goes: 1, pinned: 21},       // others have it all
+		{index: 1, goes: 1, pinned: 21},       // and again
+		{left: 52 * kb, goes: 1, pinned: 21},  // what is left is not the ring's yet
+		{left: 600 * kb, goes: 1, pinned: 20}, // but others have a seventh now, and no more
 	} {
-		now = now.Add(step.passed)
-		r.freed += step.freed
-		r.wrote.Add(step.wrote)
-		r.yieldPinsLocked(step.needs)
-		if got := len(r.claimsLocked(PinLoss, 0)); got != step.pinned {
-			t.Errorf("step %d: %d segments are pinned, want %d", i+1, got, step.pinned)
+		now = now.Add(tt.passed)
+		r.used[inBytes] += tt.uses
+		step := r.nextStep(share{tt.left, 0}, tt.index)
+		for range tt.goes {
+			s, _ := r.nextToGo(step)
+			if s == nil {
+				t.Fatalf("write %d: there is nothing to delete", i+1)
+			}
+			step.made.add(s.holds(), 1)
+			r.made.add(s.holds(), 1)
+			r.forgetLocked([]*segment{s})
+		}
+		r.yields[tt.index].times = 0 // the write has found room now
+		if got := len(r.claimsLocked(PinLoss, 0, nil)); got != tt.pinned {
+			t.Errorf("write %d: %d segments are pinned, want %d", i+1, got, tt.pinned)
+		}
+	}
+}
+
+// A write can take segments without a pin first. They count as room that the ring has
+// made too, so others are judged by all that went for the write.
+func TestRingJudgesWholeWrites(t *testing.T) {
+	const kb = 1 << 10
+	r := &segmentRing{
+		// Nobody knows how much room there is where nothing is.
+		cfg: RotationConfig{Dir: filepath.Join(t.TempDir(), "none"), SegmentBytes: 100 * kb, PinnedBudgetBytes: 1 << 30},
+		now: func() time.Time { return testEpoch },
+	}
+	for i := range 20 {
+		s := &segment{seq: i, bytes: 100 * kb}
+		if i%2 == 1 || i > 6 {
+			s.pins[PinLoss] = []pinned{{reason: "loss"}}
+		}
+		r.segs = append(r.segs, s)
+	}
+	for i, paused := range []bool{false, false, true} {
+		step := r.nextStep(share{}, 0)
+		if step.paused != paused {
+			t.Errorf("write %d: pins are paused: %v, want %v", i+1, step.paused, paused)
+		}
+		for range 2 {
+			if s, _ := r.nextToGo(step); s != nil {
+				step.made.add(s.holds(), 1)
+				r.made.add(s.holds(), 1)
+				r.forgetLocked([]*segment{s})
+			}
+		}
+		r.used[inBytes] += 40 * kb // others have four fifths
+	}
+}
+
+// The list of segments, and with it the index, shows what is on disk. So a segment
+// is not pinned for packets that could not be written: it can be without any.
+func TestRingPinsWhatIsOnDisk(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	pc.Pin(testEpoch, testEpoch, PinLoss, "", "")
+	want := func(packets int64, pinned int, when string) {
+		t.Helper()
+		if sum := pc.RingSummary(); sum.Packets != packets || sum.Pinned != pinned || sum.Segments != 1 {
+			t.Errorf("%s the ring lists %d packets and %d of %d segments are pinned, want %d and %d of one", when, sum.Packets, sum.Pinned, sum.Segments, packets, pinned)
+		}
+	}
+	batch := func() {
+		t.Helper()
+		capture(t, pc, 0, 100, testEpoch)
+		if err := pc.flushRingBuffer(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch()
+	want(0, 0, "before the write")
+	file := pc.file
+	pc.file = nil // so that the write fails
+	if _, err := pc.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.commitBatch(); err == nil {
+		t.Fatal("a packet can be written without a file")
+	}
+	want(0, 0, "after a failed write")
+	pc.file = file
+	batch()
+	if _, err := pc.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	want(1, 1, "after the next write")
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Pins pause after some writes in a row that find no room all the same. One that
+// finds it begins a new row, for packets and for the index by themselves. A new
+// segment does not: there can be no room for its packets.
+func TestRingYieldsInARow(t *testing.T) {
+	r := &segmentRing{}
+	r.short.Store(true)
+	for _, tt := range []struct {
+		name          string
+		size          share
+		index         int // 1 for the index
+		err           error
+		before, after int // in how many writes in a row
+	}{
+		{"packets", share{1000, 0}, 0, nil, 3, 0},
+		{"the index", share{1000, 1}, 1, nil, 3, 0},
+		{"a new segment", share{pcapFileHeaderSize, 1}, 0, nil, 3, 3},
+		{"packets that cannot be written", share{1000, 0}, 0, os.ErrPermission, 3, 3},
+	} {
+		r.yields = [2]yield{{times: tt.before}, {times: tt.before}}
+		if err := r.fit(tt.size, tt.index, 1, func() error { return tt.err }); !errors.Is(err, tt.err) {
+			t.Errorf("%s: %v, want %v", tt.name, err, tt.err)
+		}
+		if got, other := r.yields[tt.index].times, r.yields[1-tt.index].times; got != tt.after || other != tt.before {
+			t.Errorf("after %s it was %d times in a row, and %d for the other; want %d and %d", tt.name, got, other, tt.after, tt.before)
+		}
+	}
+}
+
+// The capture and its maintenance do not take the room that the other has just made.
+// Until the volume has been full, the capture does not wait for an index either.
+func TestRingHoldsRoomForAWrite(t *testing.T) {
+	for _, tt := range []struct {
+		what        string
+		keep        int
+		short, held bool
+	}{
+		{"packets", 0, false, false},
+		{"packets", 0, true, true},
+		{"an index", 1, false, true},
+		{"an index", 1, true, true},
+	} {
+		r, held := &segmentRing{}, true
+		r.short.Store(tt.short)
+		err := r.fit(share{1, 0}, tt.keep, 1, func() error {
+			if r.room.TryLock() {
+				held = false
+				r.room.Unlock()
+			}
+			return nil
+		})
+		if err != nil || held != tt.held {
+			t.Errorf("writing %s, on a volume that has been full %v: room is held %v (%v), want %v", tt.what, tt.short, held, err, tt.held)
+		}
+	}
+}
+
+// The maintenance writes the index first and makes room only when that fails. An index
+// that finds room there ends the row too, and none to write does not.
+func TestRingYieldsEndWithAnIndex(t *testing.T) {
+	pc := startRing(t, t.TempDir(), RotationConfig{})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	capture(t, pc, 0, 100, testEpoch)
+	if _, err := pc.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	maintain(t, pc)
+	for _, tt := range []struct {
+		name  string
+		dirty bool
+		want  int
+	}{{"no index", false, 3}, {"an index", true, 0}} {
+		pc.ring.yields = [2]yield{{times: 3}, {times: 3}}
+		pc.ring.dirty = tt.dirty
+		maintain(t, pc)
+		if packets, index := pc.ring.yields[0].times, pc.ring.yields[1].times; packets != 3 || index != tt.want {
+			t.Errorf("after %s it was %d times in a row for the index, and %d for packets; want %d and 3", tt.name, index, packets, tt.want)
+		}
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Others have taken the room when they have more than three quarters of what has gone
+// since pins last gave up some, and that is a quarter of what the ring has made or
+// more. What was there before counts too, and what is still there does not.
+func TestRingJudgesWhatOthersTook(t *testing.T) {
+	const made = 100
+	for _, tt := range []struct {
+		before, used, left int64
+		want               bool
+	}{
+		{0, 0, 0, true},
+		{0, 0, 75, true},
+		{0, 0, 76, false},
+		{0, 24, 0, true},
+		{0, 25, 0, false},
+		{90, 47, 0, true}, // they have 143
+		{90, 48, 0, false},
+		{90, 0, 165, true},
+		{90, 0, 166, false},
+	} {
+		for _, unit := range []int{inBytes, inFiles} {
+			var since yield
+			r := &segmentRing{}
+			since.at, since.left[unit] = testEpoch, tt.before
+			since.made[unit], since.used[unit] = 1000, 2000 // from earlier on
+			r.made[unit], r.used[unit] = 1000+made, 2000+tt.used
+			var left share
+			left[unit] = tt.left
+			if got := r.othersTook(since, left, unit); got != tt.want {
+				t.Errorf("unit %d: %d were left and %d are made; of those the ring has used %d and %d are left: others took them %v, want %v",
+					unit, tt.before, made, tt.used, tt.left, got, tt.want)
+			}
+			since.at = time.Time{}
+			if r.othersTook(since, left, unit) {
+				t.Error("others took what was made before pins ever gave up any")
+			}
 		}
 	}
 }
 
 // For a write on a full volume the oldest segment goes first. A pin protects one
 // unless pins have more than half, and those with none go before newer pinned ones.
+// The newest ones that are kept for the index are those with packets.
 func TestRingDeletesTheOldestForAFullVolume(t *testing.T) {
 	for _, tt := range []struct {
-		segments string // P pinned, - not, o open
+		segments string // P pinned, - not, o open; e without packets, x open without any
 		keep     int
 		stuck    int // how many of the oldest
 		next     int // -1 for none
+		last     bool
 		after    string
 	}{
-		{"PP--o", 0, 0, 2, "PP--o"},
-		{"PPP-o", 0, 0, 0, "-PP-o"},
-		{"-PPPo", 0, 0, 0, "-PPPo"},
-		{"-PPPo", 0, 1, 1, "--PPo"},
-		{"--PPPPo", 0, 2, 2, "---PPPo"},
-		{"P-Po", 0, 0, 1, "P-Po"},
-		{"P-PPo", 0, 0, 0, "--PPo"},
-		{"Po", 0, 0, -1, "Po"},
-		{"o", 0, 0, -1, "o"},
-		{"--", 1, 0, 0, "--"},
-		{"-", 1, 0, -1, "-"},
+		{"PP--o", 0, 0, 2, false, "PP--o"},
+		{"PPP-o", 0, 0, 0, false, "-PP-o"},
+		{"-PPPo", 0, 0, 0, false, "-PPPo"}, // a pin goes next
+		{"-PPo", 0, 0, 0, false, "-PPo"},
+		{"-Po", 0, 0, 0, true, "-Po"}, // pins have no more than half then
+		{"-PPPo", 0, 1, 1, true, "--PPo"},
+		{"--PPPPo", 0, 2, 2, true, "---PPPo"},
+		{"P-Po", 0, 0, 1, false, "P-Po"},
+		{"P-PPo", 0, 0, 0, false, "--PPo"},
+		{"Po", 0, 0, -1, false, "Po"},
+		{"o", 0, 0, -1, false, "o"},
+		{"-o", 0, 0, 0, true, "-o"},
+		{"--", 1, 0, 0, true, "--"},
+		{"---", 1, 0, 0, false, "---"},
+		{"-", 1, 0, -1, false, "-"},
+		{"PPPo", 0, 1, 1, false, "P-Po"}, // one that stays keeps its pin
+		{"PPP", 1, 1, 1, true, "P-P"},
+		{"PP", 1, 1, -1, false, "PP"},
+		{"-e", 1, 0, 1, true, "-e"},
+		{"-x", 1, 0, -1, false, "-x"},
+		{"Pex", 1, 0, 1, true, "Pex"},
+		{"--ex", 1, 0, 0, false, "--ex"},
+		{"-eo", 1, 0, 0, false, "-eo"},
+		{"-e", 0, 0, 0, false, "-e"},
 	} {
 		r := &segmentRing{cfg: RotationConfig{SegmentBytes: 1 << 20, PinnedBudgetBytes: 1 << 30}, now: time.Now}
 		for i, kind := range tt.segments {
-			s := &segment{seq: i, bytes: 1 << 20, open: kind == 'o'}
+			s := &segment{seq: i, bytes: 1 << 20, open: kind == 'o' || kind == 'x'}
+			if kind == 'e' || kind == 'x' {
+				s.bytes = pcapFileHeaderSize
+			}
 			if kind == 'P' {
 				s.pins[PinLoss] = []pinned{{reason: "loss"}}
 			}
 			r.segs = append(r.segs, s)
 		}
 		next := -1
-		if s := r.nextToGo(1, tt.keep, r.segs[:tt.stuck]); s != nil {
+		s, last := r.nextToGo(&roomStep{keep: tt.keep, stuck: r.segs[:tt.stuck]})
+		if s != nil {
 			next = s.seq
 		}
 		after := ""
-		for _, s := range r.segs {
-			switch {
-			case s.open:
-				after += "o"
-			case s.pin() == PinNone:
+		for i, s := range r.segs {
+			switch kind := tt.segments[i]; {
+			case kind == 'P' && s.pin() == PinNone:
 				after += "-"
 			default:
-				after += "P"
+				after += string(kind)
 			}
 		}
-		if next != tt.next || after != tt.after {
-			t.Errorf("%s, %d to keep, %d stuck: %d goes next and it is %s then; want %d and %s", tt.segments, tt.keep, tt.stuck, next, after, tt.next, tt.after)
+		if next != tt.next || after != tt.after || (s != nil && last != tt.last) {
+			t.Errorf("%s with %d stuck, and %d for the index: segment %d goes next (the last one: %v) and leaves %s; want %d, %v and %s",
+				tt.segments, tt.stuck, tt.keep, next, last, after, tt.next, tt.last, tt.after)
 		}
 	}
 }
@@ -1318,7 +1649,7 @@ func TestRingAdoptsAbandonedSets(t *testing.T) {
 	seg := filepath.Join(dir, prefix+"20000101T000000Z-1_000001.pcap")
 	writeAgedFile(t, seg, 2000, 48*time.Hour)
 	if _, err := writeIndexFile(crashed, RingIndex{Version: 1, Set: prefix + "20000101T000000Z-1", PID: os.Getpid(),
-		Segments: []IndexSegment{{File: filepath.Base(seg), Seq: 1, Bytes: 2000, Packets: 1, Open: true}}}); err != nil {
+		Segments: []IndexSegment{{File: filepath.Base(seg), Seq: 1, Bytes: 2000, Packets: 1, Open: true}}}, isRemote); err != nil {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-48 * time.Hour)
@@ -1326,7 +1657,7 @@ func TestRingAdoptsAbandonedSets(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := filepath.Join(dir, prefix+"20000102T000000Z-2"+indexSuffix)
-	if _, err := writeIndexFile(empty, RingIndex{Version: 1, Closed: true}); err != nil {
+	if _, err := writeIndexFile(empty, RingIndex{Version: 1, Closed: true}, isRemote); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1976,7 +2307,7 @@ func TestRingAdoptsALargeIndex(t *testing.T) {
 		idx.Segments = append(idx.Segments, s)
 	}
 	indexPath := filepath.Join(dir, set+indexSuffix)
-	if _, err := writeIndexFile(indexPath, idx); err != nil {
+	if _, err := writeIndexFile(indexPath, idx, isRemote); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(indexPath); err != nil || info.Size() <= 8<<20 {
@@ -2018,7 +2349,7 @@ func TestFullIndexCanBeReadBack(t *testing.T) {
 		segs[i].pins[PinLoss], segs[i].pins[PinInvestigation] = []pinned{{reason: why}}, []pinned{{reason: why}}
 	}
 	path := filepath.Join(t.TempDir(), "full"+indexSuffix)
-	if _, err := writeIndexFile(path, RingIndex{Segments: indexSegments(segs)}); err != nil {
+	if _, err := writeIndexFile(path, RingIndex{Segments: indexSegments(segs)}, isRemote); err != nil {
 		t.Fatal(err)
 	}
 	idx, err := ReadRingIndex(path)

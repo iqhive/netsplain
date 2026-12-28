@@ -35,11 +35,17 @@ func inOwnMounts(t *testing.T) bool {
 // volume mounts a volume with room for size bytes and returns its directory.
 func volume(t *testing.T, size int) string {
 	t.Helper()
+	return volumeOf(t, size, volumeFiles)
+}
+
+// volumeOf is volume for a number of files.
+func volumeOf(t *testing.T, size, files int) string {
+	t.Helper()
 	dir := t.TempDir()
 	// Without this, root's mounts can show up outside too.
 	err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, "")
 	if err == nil {
-		err = syscall.Mount("tmpfs", dir, "tmpfs", 0, fmt.Sprintf("size=%d,nr_inodes=%d", size, volumeFiles))
+		err = syscall.Mount("tmpfs", dir, "tmpfs", 0, fmt.Sprintf("size=%d,nr_inodes=%d", size, files))
 	}
 	if err != nil {
 		skipLiveCapture(t, "cannot mount a volume here: %v", err)
@@ -442,25 +448,35 @@ func TestFullVolumeWithEverythingPinned(t *testing.T) {
 	}
 }
 
-// failToClose has the system say that the volume is full when f is closed. It
+// argument is one of a system call, by its place, and which values of it count.
+type argument struct {
+	place       uint32
+	least, most uint32
+}
+
+// failCalls has a system call fail with errno where all of the arguments count. It
 // applies to the whole process from then on.
-func failToClose(t *testing.T, f *os.File) {
+func failCalls(t *testing.T, call uint32, errno unix.Errno, arguments ...argument) {
 	t.Helper()
 	const load, equal, result = unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, unix.BPF_RET | unix.BPF_K
-	rules := []unix.SockFilter{ // of struct seccomp_data: the number of the call, and its first argument
-		{Code: load, K: 0}, {Code: equal, K: unix.SYS_CLOSE, Jf: 3},
-		{Code: load, K: 16}, {Code: equal, K: uint32(f.Fd()), Jf: 1},
-		{Code: result, K: unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSPC)},
-		{Code: result, K: unix.SECCOMP_RET_ALLOW},
+	const least, above = unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, unix.BPF_JMP | unix.BPF_JGT | unix.BPF_K
+	// They read struct seccomp_data. left is how many follow until the call fails.
+	left := uint8(3 * len(arguments))
+	rules := []unix.SockFilter{{Code: load, K: 0}, {Code: equal, K: call, Jf: left + 1}}
+	for _, a := range arguments {
+		left -= 3
+		rules = append(rules, unix.SockFilter{Code: load, K: 16 + 8*a.place},
+			unix.SockFilter{Code: least, K: a.least, Jf: left + 2}, unix.SockFilter{Code: above, K: a.most, Jt: left + 1})
 	}
+	rules = append(rules, unix.SockFilter{Code: result, K: unix.SECCOMP_RET_ERRNO | uint32(errno)}, unix.SockFilter{Code: result, K: unix.SECCOMP_RET_ALLOW})
 	program := unix.SockFprog{Len: uint16(len(rules)), Filter: &rules[0]}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		skipLiveCapture(t, "cannot make closing a file fail here: %v", err)
+		skipLiveCapture(t, "cannot make calls fail here: %v", err)
 	}
 	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program))); errno != 0 {
-		skipLiveCapture(t, "cannot make closing a file fail here: %v", errno)
+		skipLiveCapture(t, "cannot make calls fail here: %v", errno)
 	}
 }
 
@@ -498,7 +514,8 @@ func TestFullVolumeFoundWhenASegmentIsClosed(t *testing.T) {
 				}
 				id += packets
 			}
-			failToClose(t, pc.file)
+			fd := uint32(pc.file.Fd())
+			failCalls(t, unix.SYS_CLOSE, unix.ENOSPC, argument{0, fd, fd})
 			if !tt.stop {
 				if err := pc.closeSegment(); !errors.Is(err, syscall.ENOSPC) {
 					t.Errorf("closing a segment: %v", err)
@@ -587,6 +604,47 @@ func TestFullVolumeWithAPinnedFileInUse(t *testing.T) {
 	_ = pc.Stop() // the index can fail to find room
 }
 
+// All files can be in use for a while, as when a virus scanner reads them. Whatever
+// pins give up cannot go then. They do not pause for that, since the volume shows that
+// nobody takes room. So the ring goes on as soon as it can delete some.
+func TestFullVolumeOnceNoFileIsInUse(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	for name, use := range map[string]func(t *testing.T, dir string) func(){"bytes": fill, "files": useUpFiles} {
+		t.Run("no "+name+" left", func(t *testing.T) {
+			dir := volume(t, 1<<20)
+			pc := startRing(t, dir, fullVolumeRing)
+			pc.ring.stopMaintenance(true) // it is done here instead
+			writeKilobytes(t, pc, 0, 500)
+			var unblock []func()
+			for _, s := range pc.ring.segs {
+				unblock = append(unblock, blockRemoval(t, s.path))
+			}
+			use(t, dir)
+			pinAll := func() { pc.Pin(testEpoch, testEpoch.Add(time.Hour), PinLoss, "", "") }
+			for range 2 * maxYields {
+				pinAll()
+				if lost := writeAtOnce(t, pc, 60); lost == 0 {
+					t.Fatal("packets can be written while the volume is full and every file in use")
+				}
+			}
+			for _, f := range unblock {
+				f()
+			}
+			use(t, dir)
+			pinAll()
+			if _, err := pc.Sync(); err != nil {
+				t.Errorf("writing once no file is in use: %v", err)
+			}
+			if lost := writeAtOnce(t, pc, 60); lost > 0 {
+				t.Errorf("%d of 60 packets are lost once no file is in use", lost)
+			}
+			_ = pc.Stop() // the index can fail to find room
+		})
+	}
+}
+
 // The capture can close a segment while its maintenance makes room for the index.
 // No other one goes for that.
 func TestFullVolumeWhereASegmentClosesMeanwhile(t *testing.T) {
@@ -606,7 +664,7 @@ func TestFullVolumeWhereASegmentClosesMeanwhile(t *testing.T) {
 			}
 		}
 	}))
-	pc.ring.freeRoom(1, 1)
+	pc.ring.freeRoom(share{1, 0}, share{1, 0}, 1)
 	if got := pc.RingSummary(); !closed || got.Segments != 3 || got.Evicted != 1 {
 		t.Errorf("%d segments are left and %d have gone, want 3 and 1", got.Segments, got.Evicted)
 	}
@@ -616,17 +674,18 @@ func TestFullVolumeWhereASegmentClosesMeanwhile(t *testing.T) {
 }
 
 // Another program can take whatever the ring deletes. The pins do not all go
-// that way: they give up two segments, and then one after each pause.
+// that way: they give up two segments, and then one after each pause. The index
+// can have as many.
 func TestFullVolumeThatOthersKeepFull(t *testing.T) {
 	if !inOwnMounts(t) {
 		return
 	}
-	dir := volume(t, 1<<20)
+	dir := volume(t, 2<<20)
 	pc := startRing(t, dir, fullVolumeRing)
 	pc.ring.stopMaintenance(true) // it is done here instead
-	const pinned = 350            // packets
+	const pinned = 1000           // packets
 	pc.Pin(testEpoch, testEpoch.Add(pinned*100*time.Millisecond), PinLoss, "", "")
-	writeKilobytes(t, pc, 0, 700)
+	writeKilobytes(t, pc, 0, 1500)
 	before := pc.RingSummary().Pinned
 	for pauses := range 3 {
 		pc.ring.now = func() time.Time { return testEpoch.Add(time.Duration(pauses) * pinPause) }
@@ -636,13 +695,412 @@ func TestFullVolumeThatOthersKeepFull(t *testing.T) {
 			_, _ = pc.Sync()
 			_ = pc.ring.maintain(false)
 		}
-		if got := pc.RingSummary().Pinned; got != before-2-pauses {
-			t.Errorf("after %d pauses %d of %d segments are pinned, want two fewer and one for each pause", pauses, got, before)
+		if gone := before - pc.RingSummary().Pinned; gone < 2+pauses || gone > 2*(2+pauses) {
+			t.Errorf("after %d pauses %d of %d pins are gone, want two and one for each pause, and as many for the index at most", pauses, gone, before)
 		}
 	}
 	wantPackets(t, dir, pinned-50, 50)
-	if err := pc.Stop(); !errors.Is(err, syscall.ENOSPC) {
-		t.Errorf("stopping with pinned segments and a full volume: %v", err)
+	_ = pc.Stop() // it can find no room
+}
+
+// smallSegments has a ring close segments of a number of kilobytes, a minute
+// apart, as on a server with little traffic. client says who pins each.
+func smallSegments(t *testing.T, pc *PacketCapture, count, kilobytes int, client func(i int) string) {
+	t.Helper()
+	for i := range count {
+		at := testEpoch.Add(time.Duration(i) * time.Minute)
+		for range kilobytes {
+			capture(t, pc, uint32(i), 1000, at)
+		}
+		if _, err := pc.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		pc.Pin(at, at, PinLoss, "", client(i))
+	}
+	if err := pc.closeSegment(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeAtOnce has the ring write a batch of kilobytes that belongs to a later
+// segment, and returns how many packets are lost.
+func writeAtOnce(t *testing.T, pc *PacketCapture, kilobytes int) (lost int) {
+	t.Helper()
+	before, _ := pc.GetStats()
+	for range kilobytes {
+		if err := pc.CapturePacket(packet(0, 1000), testEpoch.Add(1000*time.Hour)); err != nil {
+			lost++ // the buffer is full
+		}
+	}
+	_, _ = pc.Sync()
+	after, _ := pc.GetStats()
+	return kilobytes - (after - before)
+}
+
+// A log that grows slowly gets all of the room too. What is left of it when a write
+// fails, as by the index that needs much at once, is not the ring's yet.
+func TestFullVolumePinsPauseBesideASlowLog(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	const segments, blocks, perMinute = 300, 16, 60 // in kilobytes
+	dir := volumeOf(t, 8<<20, 1000)
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 64 << 20, RotateInterval: 30 * time.Second})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	now := testEpoch
+	pc.ring.now = func() time.Time { return now }
+	smallSegments(t, pc, segments, 14, func(int) string { return "client" })
+	writeAtOnce(t, pc, 1) // what follows goes to the same segment
+	maintain(t, pc)
+	empty := fill(t, dir)
+	before := pc.RingSummary().Pinned
+	minutes := func(count, kilobytes int) (gone int) {
+		pinned := pc.RingSummary().Pinned
+		for range count {
+			now = now.Add(time.Minute)
+			writeAtOnce(t, pc, 1)
+			_ = pc.ring.maintain(false)
+			take(t, dir, kilobytes<<10)
+		}
+		return pinned - pc.RingSummary().Pinned
+	}
+	if gone, wants := minutes(60, perMinute), 60*perMinute/blocks; before != segments || gone == 0 || gone > wants/3 {
+		t.Errorf("%d of %d pins are gone after an hour, want less than a third of the %d that would give the log all it wants", gone, before, wants)
+	}
+	empty()
+	if gone := minutes(30, 0); gone > 0 {
+		t.Errorf("%d pins are gone after half an hour with room", gone)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Pins pause after two steps, also when a write needs many segments, and when the
+// index needs more of them than the packets.
+func TestFullVolumePinsPauseForAnyWrite(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	for _, tt := range []struct {
+		name                string
+		segments, kilobytes int
+		batches             []int // in kilobytes, 0 for the index
+		most                int   // pins that go
+	}{
+		{"one large batch", 40, 18, []int{90}, 2 * 5},
+		{"the index between packets", 200, 3, []int{1, 0, 1, 0, 1, 0, 1, 0, 1, 0}, 2 * 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := volumeOf(t, 1<<20, 1000)
+			pc := startRing(t, dir, RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+			pc.ring.stopMaintenance(true) // it is done here instead
+			now := testEpoch
+			pc.ring.now = func() time.Time { return now }
+			smallSegments(t, pc, tt.segments, tt.kilobytes, func(i int) string { return fmt.Sprint(i == 0) })
+			writeAtOnce(t, pc, 1) // the next batch goes to the same segment
+			maintain(t, pc)
+			fill(t, dir)
+			iqlog.SetLevel(iqlog.LevelDebug)
+			logTo(t, onLog(func(line string) {
+				if strings.Contains(line, "capture ring: removed") {
+					fill(t, dir)
+				}
+			}))
+			before := pc.RingSummary().Pinned
+			for _, kilobytes := range tt.batches {
+				switch kilobytes {
+				case 0:
+					now = now.Add(growthInterval)
+					pc.ring.dirty = true // as after a pin
+					_ = pc.ring.maintain(false)
+				default:
+					writeAtOnce(t, pc, kilobytes)
+				}
+			}
+			if got := before - pc.RingSummary().Pinned; before != tt.segments || got == 0 || got > tt.most {
+				t.Errorf("%d of %d pins are gone, want 1 to %d", got, before, tt.most)
+			}
+			_ = pc.Stop() // it finds no room
+		})
+	}
+}
+
+// quietMinutes has the maintenance run once a minute with something new to write.
+func quietMinutes(pc *PacketCapture, count int) {
+	now := pc.ring.now()
+	pc.ring.now = func() time.Time { return now }
+	for range count {
+		now = now.Add(growthInterval)
+		pc.ring.dirty = true // as after a pin
+		_ = pc.ring.maintain(false)
+	}
+}
+
+// Others can use up the files that the volume can have, and then take each one that
+// the ring gives back. Pins do not all go for that.
+func TestFullVolumePinsPauseWithoutRoomForFiles(t *testing.T) {
+	if !inOwnMounts(t) { // the level of the log is for the whole process
+		return
+	}
+	const segments = 60
+	dir := volumeOf(t, 16<<20, segments+10)
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	smallSegments(t, pc, segments, 14, func(int) string { return "a client" })
+	maintain(t, pc)
+	made := 0
+	useUp := func() {
+		for os.WriteFile(filepath.Join(dir, fmt.Sprintf("of others %d", made)), nil, 0o600) == nil {
+			made++
+		}
+	}
+	useUp()
+	iqlog.SetLevel(iqlog.LevelDebug)
+	logTo(t, onLog(func(line string) {
+		if strings.Contains(line, "capture ring: removed") {
+			useUp()
+		}
+	}))
+	for range 3 {
+		writeAtOnce(t, pc, 1)
+	}
+	forPackets := segments - pc.RingSummary().Pinned
+	quietMinutes(pc, 9)
+	if all := segments - pc.RingSummary().Pinned; forPackets != 2 || all != 4 {
+		t.Errorf("%d pins are gone for packets and %d for the index, want two each", forPackets, all-forPackets)
+	}
+	_ = pc.Stop() // it finds no room
+}
+
+// A quota does not always show how much of it is left. The ring sees only that its
+// writes find no room, and pins do not all go for that either. A new segment can
+// still have room for its header, which is of no use to its packets.
+func TestFullVolumePinsPauseWithAQuota(t *testing.T) {
+	if !inOwnMounts(t) { // writing fails for the whole process
+		return
+	}
+	const segments, atOnce = 200, 6 // segments for a write
+	dir := volumeOf(t, 16<<20, 1000)
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	smallSegments(t, pc, segments, 14, func(int) string { return "a client" })
+	maintain(t, pc)
+	any := argument{0, uint32(pc.ring.lock.Fd()), math.MaxInt32}
+	failCalls(t, unix.SYS_WRITE, unix.EDQUOT, any, argument{2, 1000, math.MaxInt32})
+	for range 3 {
+		if lost := writeAtOnce(t, pc, 90); lost != 90 {
+			t.Fatalf("%d packets are lost, want all 90", lost)
+		}
+		pc.syncRing(testEpoch) // there is nothing to write, so it proves nothing either
+	}
+	forPackets := segments - pc.RingSummary().Pinned
+	quietMinutes(pc, 9)
+	all := segments - pc.RingSummary().Pinned
+	if want := maxYields * atOnce; forPackets != want {
+		t.Errorf("%d pins are gone for packets, want %d: what %d writes need", forPackets, want, maxYields)
+	}
+	if forIndex, times := all-forPackets, pc.ring.yields[1].times; times != maxYields || forIndex < maxYields || forIndex > maxYields*atOnce {
+		t.Errorf("%d pins are gone for the index in %d writes, want at least one in each of %d", forIndex, times, maxYields)
+	}
+	_ = pc.Stop() // it finds no room
+}
+
+// A quota can also be one of files, and some volumes do not show that they can have no
+// more of them. Each of the small segments here takes the place of a large one with a
+// pin. Most of the room that this makes stays free, but others have not taken it, so
+// pins do not pause.
+func TestRingWithALimitOfFiles(t *testing.T) {
+	for _, full := range []error{unix.EDQUOT, unix.ENOSPC} {
+		t.Run(full.Error(), func(t *testing.T) {
+			dir := t.TempDir()
+			pc := startRing(t, dir, RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 64 << 20, RotateInterval: 30 * time.Second})
+			pc.ring.stopMaintenance(true) // it is done here instead
+			const large = 20
+			smallSegments(t, pc, large, 200, func(int) string { return "a client" })
+			for i := range large / 2 {
+				// This is what openSegment does then, and after it commitBatch.
+				err := pc.ring.fit(share{pcapFileHeaderSize, 1}, 0, math.MaxInt, func() error {
+					if len(segmentFiles(t, dir)) >= large {
+						return full
+					}
+					return os.WriteFile(pc.ring.segmentPath(1000+i), nil, 0o600)
+				})
+				if err != nil {
+					t.Fatalf("small segment %d: %v, and there are %d with pins", i, err, pc.RingSummary().Pinned)
+				}
+				pc.ring.use(share{blockSize, 1})
+				if err := pc.ring.fit(share{1000, 0}, 0, math.MaxInt, func() error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := pc.Stop(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Alone on the volume a write takes no more pins than segments, whoever has the
+// oldest.
+func TestFullVolumePinsGiveUpWhatAWriteNeeds(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	for _, clients := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d clients", clients), func(t *testing.T) {
+			dir := volume(t, 1<<20)
+			pc := startRing(t, dir, RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+			pc.ring.stopMaintenance(true) // it is done here instead
+			smallSegments(t, pc, 40, 18, func(i int) string { return fmt.Sprint(i == 0 && clients == 2) })
+			fill(t, dir)
+			before := pc.RingSummary()
+			lost := writeAtOnce(t, pc, 180)
+			after := pc.RingSummary()
+			gone, pins := after.Evicted-before.Evicted, before.Pinned-after.Pinned
+			if lost > 0 || gone < 9 || gone > 11 || pins != gone {
+				t.Errorf("%d packets are lost, %d segments are gone and %d pins; want none, 9 to 11 and as many", lost, gone, pins)
+			}
+			if err := pc.Stop(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// What a write is about to add does not count for the half that pins keep: it is not
+// on the volume, and has no room there unless they give up some.
+func TestFullVolumePinsYieldToALargeWrite(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	dir := volume(t, 256<<10)
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 1 << 20, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	smallSegments(t, pc, 1, 150, func(int) string { return "a client" })
+	writeAtOnce(t, pc, 20)
+	if lost := writeAtOnce(t, pc, 140); lost > 0 {
+		t.Errorf("%d packets are lost, and pins have %d KB of the volume", lost, pc.RingSummary().PinnedBytes>>10)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The newest segment never goes for the index, so it does not lose its pin for it. An
+// older one goes, pinned or not.
+func TestFullVolumeIndexLeavesTheNewestPin(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	for _, clients := range []string{"a-b", "aab"} { // who has each segment pinned
+		t.Run(clients, func(t *testing.T) {
+			dir := volume(t, 1<<20)
+			pc := startRing(t, dir, RotationConfig{SegmentBytes: 512 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+			pc.ring.stopMaintenance(true) // it is done here instead
+			for i, client := range clients {
+				at := testEpoch.Add(time.Duration(i) * time.Minute)
+				for range []int{10, 10, 200}[i] {
+					capture(t, pc, uint32(i), 1000, at)
+				}
+				if _, err := pc.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				if client != '-' {
+					pc.Pin(at, at, PinLoss, "", "")
+				}
+			}
+			maintain(t, pc)
+			fill(t, dir)
+			if err := pc.Stop(); err != nil {
+				t.Errorf("stopping: %v", err)
+			}
+			idx := mustIndex(t, pc)
+			if left := sequence(pc); !idx.Closed || !slices.Equal(left, []int{2, 3}) || idx.Segments[1].Pinned != "loss" {
+				t.Errorf("segments %v are left and the index says closed %v, and %+v of the newest; want 2 and 3, true, and that it is pinned", left, idx.Closed, idx.Segments[len(idx.Segments)-1])
+			}
+		})
+	}
+}
+
+// The capture and its maintenance do not take the room that the other has just made.
+// It would look as if the volume showed that late, and as if others had it: a write
+// would wait for nothing, and pins would pause.
+func TestFullVolumeBesideItsOwnIndex(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	pc := startRing(t, volumeOf(t, 1<<20, 1000), RotationConfig{SegmentBytes: 64 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+	for write := range 1500 {
+		at := testEpoch.Add(time.Duration(write) * time.Minute)
+		for range 1 + write%2*20 {
+			capture(t, pc, uint32(write), 1000, at)
+		}
+		if _, err := pc.Sync(); err != nil {
+			t.Fatalf("write %d: %v", write, err)
+		}
+		pc.Pin(at, at, PinLoss, "", "") // the maintenance writes the index
+		pc.ring.room.Lock()
+		late, taken := pc.ring.late, pc.ring.yields[0].taken || pc.ring.yields[1].taken
+		pc.ring.room.Unlock()
+		if late || taken {
+			t.Fatalf("alone on the volume, after write %d: the room of a segment comes late: %v, others have taken some: %v", write, late, taken)
+		}
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A small segment takes a whole block. When it goes into the room of a larger one,
+// that is not others taking it, and pins do not pause.
+func TestFullVolumeWithLittleTrafficAlone(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	pc := startRing(t, volumeOf(t, 512<<10, 1000), RotationConfig{SegmentBytes: 256 << 10, BudgetBytes: 16 << 20, RotateInterval: 30 * time.Second})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	smallSegments(t, pc, 25, 18, func(int) string { return "a client" })
+	const quiet = 200
+	for i := range quiet {
+		at := testEpoch.Add(time.Duration(100+i) * time.Minute)
+		pc.Pin(at, at, PinLoss, "", "a client")
+		capture(t, pc, uint32(i), 100, at)
+		if _, err := pc.Sync(); err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+		_ = pc.ring.maintain(false) // the index can fail to find room
+	}
+	if lost := writeAtOnce(t, pc, 100); lost > 0 {
+		t.Errorf("%d packets are lost", lost)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// On a volume with room for much less than the budget, a client that has loss for
+// hours does not take the pins of others either.
+func TestFullVolumeOfAClientWithLossForHours(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	rot := DefaultServerRotation()
+	rot.Prefix, rot.RotateInterval = "", 30*time.Second
+	pc := startRing(t, volume(t, 1<<20), rot)
+	pc.ring.stopMaintenance(true) // it is done here instead
+	smallSegments(t, pc, 200, 18, func(i int) string { return fmt.Sprint(min(i, 3)) })
+	var left []int
+	for _, s := range pc.ring.segs {
+		if s.seq <= 3 {
+			left = append(left, s.seq)
+		}
+	}
+	if sum := pc.RingSummary(); !slices.Equal(left, []int{1, 2, 3}) || sum.Evicted == 0 || sum.Packets+int64(18*sum.Evicted) != 200*18 {
+		t.Errorf("of the three clients that had loss once, segments %v are left, want all; %d are deleted, %d packets are left", left, sum.Evicted, sum.Packets)
+	}
+	if err := pc.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -720,7 +1178,7 @@ func TestFullVolumeOfAQuietServer(t *testing.T) {
 				}
 			}
 			next := startRing(t, dir, rot)
-			if got := len(next.ring.claimsLocked(PinLoss, 0)); got != 1 {
+			if got := len(next.ring.claimsLocked(PinLoss, 0, nil)); got != 1 {
 				t.Errorf("%d segments are pinned in the next run, want 1", got)
 			}
 			if err := next.Stop(); err != nil {
@@ -762,6 +1220,51 @@ func TestFullVolumeThatOthersKeepFromTheIndex(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Others can take all that goes for an index. So one segment goes for it a minute, and
+// at the stop, where there is no next time, three. A start gives up after ten.
+func TestFullVolumeWhereNoIndexFits(t *testing.T) {
+	if !inOwnMounts(t) { // it is so for the whole process
+		return
+	}
+	dir := volume(t, 4<<20)
+	pc := startRing(t, dir, RotationConfig{SegmentBytes: 64 << 10, BudgetBytes: 4 << 20})
+	pc.ring.stopMaintenance(true) // it is done here instead
+	writeKilobytes(t, pc, 0, 2000)
+	const newFile = unix.O_CLOEXEC | unix.O_CREAT | unix.O_EXCL
+	failCalls(t, unix.SYS_OPENAT, unix.ENOSPC, argument{2, newFile, newFile | unix.O_ACCMODE})
+	left := len(segmentFiles(t, dir))
+	want := func(gone int, when string) {
+		t.Helper()
+		now := len(segmentFiles(t, dir))
+		if now != left-gone {
+			t.Errorf("%d segments are gone %s, want %d", left-now, when, gone)
+		}
+		left = now
+	}
+	for minute := range 3 {
+		pc.ring.now = func() time.Time { return testEpoch.Add(time.Duration(minute+1) * growthInterval) }
+		for range 5 {
+			pc.ring.dirty = true // as after a pin
+			if err := pc.ring.maintain(false); !isDiskFull(err) {
+				t.Fatalf("writing the index: %v", err)
+			}
+		}
+		want(1, "in a minute")
+	}
+	if err := pc.Stop(); !isDiskFull(err) {
+		t.Errorf("stopping: %v", err)
+	}
+	want(3, "at the stop")
+	next, err := NewPacketCapture(CaptureConfig{Rotation: &RotationConfig{Dir: dir, Prefix: "netsplain_test_", BudgetBytes: 4 << 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Start(); !isDiskFull(err) {
+		t.Errorf("starting: %v", err)
+	}
+	want(10, "at the start")
 }
 
 // A server with little traffic has many small segments, and an index that is
@@ -949,6 +1452,37 @@ func TestFullVolumeWithAnEmptySegment(t *testing.T) {
 			}
 			_ = next.Stop() // the index can fail to find room
 		})
+	}
+}
+
+// A volume that others keep full can have room for the file of a new segment and for no
+// packet. The last segment that has some does not go for the index then, but at the stop
+// the empty one can.
+func TestFullVolumeWithoutPacketsInTheNewestSegment(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+	dir := volume(t, 1<<20)
+	pc := startRing(t, dir, fullVolumeRing)
+	pc.ring.stopMaintenance(true) // it is done here instead
+	writeKilobytes(t, pc, 0, 50)
+	if err := pc.closeSegment(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.openSegment(testEpoch.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, dir)
+	if err := pc.ring.maintain(false); !isDiskFull(err) {
+		t.Errorf("writing the index: %v, want no room for it", err)
+	}
+	wantPackets(t, dir, 0, 50)
+	if err := pc.Stop(); err != nil {
+		t.Errorf("stopping: %v", err)
+	}
+	wantPackets(t, dir, 0, 50)
+	if idx := mustIndex(t, pc); !idx.Closed || len(idx.Segments) != 1 || idx.Segments[0].Packets != 50 {
+		t.Errorf("the index says closed %v and lists %+v, want the segment with 50 packets", idx.Closed, idx.Segments)
 	}
 }
 

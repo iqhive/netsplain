@@ -3,6 +3,9 @@
 package pcap
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -100,4 +103,55 @@ func TestDefaultConfig(t *testing.T) {
 	if pc.config.MaxFileSize != expectedMaxSize {
 		t.Errorf("Expected default MaxFileSize %d, got %d", expectedMaxSize, pc.config.MaxFileSize)
 	}
+}
+
+func TestVolumeRoom(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{dir, dir + `\`, filepath.VolumeName(dir)} {
+		if free, usable, known := volumeRoom(path); !known || usable[inBytes] <= 0 || usable[inBytes] > free || usable[inFiles] != anyFiles {
+			t.Errorf("%s: %d bytes are free, and %d of them and %d files are for us (known %v)", path, free, usable[inBytes], usable[inFiles], known)
+		}
+	}
+	if _, _, known := volumeRoom(dir + `\none`); known {
+		t.Error("there is room where nothing is")
+	}
+}
+
+// A capture is on a network drive when its file is, whatever the path to it says.
+func TestNetworkDrive(t *testing.T) {
+	check := func(dir string, want bool) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, "segment"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if got := isRemote(f); got != want {
+			t.Errorf("%s is on a network drive: %v, want %v", f.Name(), got, want)
+		}
+	}
+	dir := t.TempDir()
+	check(dir, false)
+	link := filepath.Join(t.TempDir(), "link")
+	err := os.Symlink(dir, link) // only some users can make one
+	if err == nil {
+		_, err = os.Stat(link) // and Wine does not follow it
+	}
+	if err != nil {
+		t.Skipf("no links here: %v", err)
+	}
+	check(link, false)
+	share := `\\localhost\` + strings.Replace(dir, ":", "$", 1)
+	if _, err := os.Stat(share); err != nil {
+		t.Skipf("only an administrator can use the share: %v", err)
+	}
+	if _, _, known := volumeRoom(share); !known {
+		t.Errorf("%s: the room is not known", share)
+	}
+	check(share, true)
+	remote := filepath.Join(t.TempDir(), "remote")
+	if err := os.Symlink(share, remote); err != nil {
+		t.Fatal(err)
+	}
+	check(remote, true)
 }

@@ -71,7 +71,8 @@ type hostViews struct {
 	now, before *hostView
 	// since is when now took over. What came in earlier is still judged by
 	// before: a packet can show on an interface that is about to be closed
-	// and on the one that has taken its place.
+	// and on the one that has taken its place. The kernel stamps it on each in
+	// turn, so one that is on its way at that very moment can count on both.
 	since time.Time
 	// asked holds what the kernel answered about addresses that neither view
 	// has, and ranges what it accepts around them. An address can have moved
@@ -119,11 +120,14 @@ const maxHeld = time.Second
 // records reports whether to record an Ethernet frame that t read, and that
 // came in at stamped.
 func (v *hostViews) records(t *tap, stamped time.Time, ethernet []byte) bool {
-	view := v.now
-	if held := v.since.Sub(stamped); held > 0 && held < maxHeld {
-		view = v.before
+	scope, ok := v.now.scopes[t]
+	longest := maxHeld
+	if !ok {
+		longest += lateRoom // it is about to be closed, and awaitLast waits for a slow drive
 	}
-	scope, ok := view.scopes[t]
+	if held := v.since.Sub(stamped); held > 0 && held < longest {
+		scope, ok = v.before.scopes[t]
+	}
 	if !ok || scope == allPackets {
 		return ok
 	}
